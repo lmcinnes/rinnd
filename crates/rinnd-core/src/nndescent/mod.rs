@@ -38,6 +38,9 @@ pub struct NNDescentStats {
     pub join_pairs: Vec<usize>,
     /// Update records written to destination buckets per iteration.
     pub emitted_updates: Vec<usize>,
+    /// Update application load imbalance per iteration: summed over rounds,
+    /// the busiest owner thread's records over the mean (1 = balanced).
+    pub apply_imbalance: Vec<f64>,
     /// Distinct unordered pairs among `join_pairs`, per iteration; only
     /// measured with `bench-internals` and `RINND_DISTINCT_PAIRS=1`.
     pub distinct_join_pairs: Vec<usize>,
@@ -282,6 +285,7 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
     let mut updates = Vec::with_capacity(params.n_iters);
     let mut join_pairs = Vec::with_capacity(params.n_iters);
     let mut emitted_updates = Vec::with_capacity(params.n_iters);
+    let mut apply_imbalance = Vec::with_capacity(params.n_iters);
     #[allow(unused_mut)]
     let mut distinct_join_pairs: Vec<usize> = Vec::new();
     let mut actual_iters = 0;
@@ -317,9 +321,10 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
             }
 
             let t_upd_start = Instant::now();
-            let (n_changes, generation_seconds, application_seconds, emitted) =
+            let (n_changes, generation_seconds, application_seconds, emitted, imbalance) =
                 update_iteration_counted($graph, &candidates, $source, params.one_sided_updates);
             emitted_updates.push(emitted);
+            apply_imbalance.push(imbalance);
             update_seconds.push(t_upd_start.elapsed().as_secs_f64());
             update_generation_seconds.push(generation_seconds);
             update_application_seconds.push(application_seconds);
@@ -456,6 +461,7 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         updates,
         join_pairs,
         emitted_updates,
+        apply_imbalance,
         distinct_join_pairs,
         code_seconds,
         approximate_iterations,
@@ -499,7 +505,7 @@ fn initialize_from_leaves<D: Distance<f32> + Sync>(
     let max_leaf_size = leaves.iter().map(|l| l.len()).max().unwrap_or(0);
     let updates_per_thread = leaf_update_capacity(block_size, max_leaf_size, n_threads);
 
-    let vertex_block_size = (n_points + n_threads - 1) / n_threads;
+    let ownership = Ownership::from_env(n_points, n_threads);
 
     // Process leaves in blocks
     for block_start in (0..n_leaves).step_by(block_size) {
@@ -596,7 +602,7 @@ fn initialize_from_leaves<D: Distance<f32> + Sync>(
             })
             .collect();
 
-        apply_leaf_updates(graph, &updates, vertex_block_size);
+        apply_leaf_updates(graph, &updates, ownership);
     }
 }
 
@@ -611,28 +617,18 @@ fn leaf_chunks(leaves: &[Vec<i32>], leaf_size: usize) -> Vec<&[i32]> {
         .collect()
 }
 
-/// Push leaf-join updates into both endpoints' rows, in parallel by vertex block.
-fn apply_leaf_updates(graph: &mut NeighborHeap, updates: &[Vec<(i32, i32, f32)>], vertex_block_size: usize) {
-    let n_points = graph.n_points;
-    let n_threads = updates.len();
-    (0..n_threads).into_par_iter().for_each(|t| {
-        let v_block_start = t * vertex_block_size;
-        let v_block_end = (v_block_start + vertex_block_size).min(n_points);
-
-        // SAFETY: Each thread writes to disjoint vertex blocks
-        let graph_ptr = graph as *const NeighborHeap as *mut NeighborHeap;
-        let graph_mut = unsafe { &mut *graph_ptr };
-
+/// Push leaf-join updates into both endpoints' rows, in parallel by vertex owner.
+fn apply_leaf_updates(graph: &mut NeighborHeap, updates: &[Vec<(i32, i32, f32)>], ownership: Ownership) {
+    let rows = RawRows::new(graph);
+    (0..ownership.n_owners).into_par_iter().for_each(|owner| {
         for thread_updates in updates {
             for &(p, q, d) in thread_updates {
-                let p_usize = p as usize;
-                let q_usize = q as usize;
-
-                if p_usize >= v_block_start && p_usize < v_block_end {
-                    graph_mut.checked_flagged_push(p_usize, q, d, true);
+                // SAFETY: only this thread writes rows it owns.
+                if ownership.owns(owner, p as usize) {
+                    unsafe { rows.push(p as usize, q, d) };
                 }
-                if q_usize >= v_block_start && q_usize < v_block_end {
-                    graph_mut.checked_flagged_push(q_usize, p, d, true);
+                if ownership.owns(owner, q as usize) {
+                    unsafe { rows.push(q as usize, p, d) };
                 }
             }
         }
@@ -653,7 +649,7 @@ pub(crate) fn initialize_from_leaves_source<S: PairSource>(
     let block_size = (n_threads * 64).max(128);
     let max_leaf_size = leaves.iter().map(|leaf| leaf.len()).max().unwrap_or(0);
     let updates_per_thread = leaf_update_capacity(block_size, max_leaf_size, n_threads);
-    let vertex_block_size = n_points.div_ceil(n_threads).max(1);
+    let ownership = Ownership::from_env(n_points, n_threads);
     for leaf_block in leaves.chunks(block_size) {
         let graph_ref = &*graph;
         let leaves_per_thread = leaf_block.len().div_ceil(n_threads);
@@ -683,7 +679,97 @@ pub(crate) fn initialize_from_leaves_source<S: PairSource>(
                 thread_updates
             })
             .collect();
-        apply_leaf_updates(graph, &updates, vertex_block_size);
+        apply_leaf_updates(graph, &updates, ownership);
+    }
+}
+
+/// Which thread applies graph updates to each vertex.
+///
+/// Updates are applied by the thread owning their destination vertex, so no
+/// locks are needed. Contiguous blocks of n / threads vertices are the
+/// default. On data whose order groups similar points (sorted by class,
+/// source or time) neighbours have nearby ids, so a round of updates from
+/// consecutive rows lands almost entirely in one block and one thread applies
+/// it alone. Striped ownership deals out stripes of 64 consecutive vertices to
+/// threads by a multiplicative hash instead (as lmcinnes/pynndescent#309).
+/// Each vertex still receives its updates in producer order, so the graph does
+/// not depend on the scheme. `RINND_STRIPED_OWNERS=1` selects stripes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Ownership {
+    n_owners: usize,
+    block_size: usize,
+    striped: bool,
+}
+
+impl Ownership {
+    const STRIPE_SHIFT: u32 = 6;
+
+    pub(crate) fn new(n_points: usize, n_owners: usize, striped: bool) -> Self {
+        let n_owners = n_owners.max(1);
+        Self { n_owners, block_size: n_points.div_ceil(n_owners).max(1), striped }
+    }
+
+    pub(crate) fn from_env(n_points: usize, n_owners: usize) -> Self {
+        let striped = std::env::var("RINND_STRIPED_OWNERS").is_ok_and(|value| value == "1");
+        Self::new(n_points, n_owners, striped)
+    }
+
+    /// The thread that applies updates to vertex `v`.
+    #[inline(always)]
+    pub(crate) fn owner(&self, v: usize) -> usize {
+        if self.striped {
+            // multiply-shift range reduction of a 32-bit hash: no division
+            let hash = ((v >> Self::STRIPE_SHIFT) as u64).wrapping_mul(2_654_435_761) & 0xFFFF_FFFF;
+            ((hash * self.n_owners as u64) >> 32) as usize
+        } else {
+            v / self.block_size
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn owns(&self, owner: usize, v: usize) -> bool {
+        if self.striped {
+            self.owner(v) == owner
+        } else {
+            v >= owner * self.block_size && v < (owner + 1) * self.block_size
+        }
+    }
+}
+
+/// Raw view of a graph's rows for parallel writes to rows owned by one thread.
+#[derive(Clone, Copy)]
+struct RawRows {
+    indices: *mut i32,
+    distances: *mut f32,
+    flags: *mut u8,
+    degree: usize,
+}
+
+unsafe impl Send for RawRows {}
+unsafe impl Sync for RawRows {}
+
+impl RawRows {
+    fn new(graph: &mut NeighborHeap) -> Self {
+        Self {
+            indices: graph.indices.as_mut_ptr(),
+            distances: graph.distances.as_mut_ptr(),
+            flags: graph.flags.as_mut_ptr(),
+            degree: graph.k,
+        }
+    }
+
+    /// SAFETY: `row` must be in bounds and written by no other thread meanwhile.
+    #[inline(always)]
+    unsafe fn push(self, row: usize, neighbor: i32, distance: f32) -> bool {
+        let start = row * self.degree;
+        NeighborHeap::checked_flagged_push_row(
+            std::slice::from_raw_parts_mut(self.indices.add(start), self.degree),
+            std::slice::from_raw_parts_mut(self.distances.add(start), self.degree),
+            std::slice::from_raw_parts_mut(self.flags.add(start), self.degree),
+            neighbor,
+            distance,
+            true,
+        )
     }
 }
 
@@ -760,16 +846,16 @@ fn bucket_update<Record: UpdateRecord>(
     point_slot: usize,
     neighbor_slot: usize,
     neighbor_is_old: bool,
-    vertex_block_size: usize,
+    ownership: &Ownership,
 ) {
-    let point_block = update.point as usize / vertex_block_size;
+    let point_block = ownership.owner(update.point as usize);
     let record = Record::encode(
         update, row_offset, point_slot, neighbor_slot, neighbor_is_old,
     );
     buckets[point_block].push(record);
     // A one-sided update (negative `neighbor`) only goes to `point`'s heap.
     if update.neighbor >= 0 {
-        let neighbor_block = update.neighbor as usize / vertex_block_size;
+        let neighbor_block = ownership.owner(update.neighbor as usize);
         if point_block != neighbor_block {
             buckets[neighbor_block].push(record);
         }
@@ -966,7 +1052,9 @@ pub(crate) fn update_iteration_source<S: PairSource>(
 }
 
 /// [`update_iteration_source`] that also returns the number of update records
-/// written to destination buckets, optionally sending updates only to the
+/// written to destination buckets and the application load imbalance (summed
+/// over rounds, the largest owner's records over the mean owner's: 1 is
+/// perfectly balanced, the thread count fully serial), optionally sending updates only to the
 /// endpoints whose heaps can take them (`one_sided`; ignored by the packed
 /// record format).
 pub(crate) fn update_iteration_counted<S: PairSource>(
@@ -974,24 +1062,36 @@ pub(crate) fn update_iteration_counted<S: PairSource>(
     candidates: &CandidateSets,
     source: &S,
     one_sided: bool,
-) -> (usize, f64, f64, usize) {
-    fn count<Record>(emitted: &mut usize) -> impl FnMut(&[Vec<Vec<Record>>], usize) + '_ {
+) -> (usize, f64, f64, usize, f64) {
+    #[derive(Default)]
+    struct Load {
+        emitted: usize,
+        max_sum: usize,
+        mean_sum: f64,
+    }
+    fn count<Record>(load: &mut Load) -> impl FnMut(&[Vec<Vec<Record>>], usize) + '_ {
         move |buckets, _| {
-            *emitted += buckets.iter().flatten().map(Vec::len).sum::<usize>();
+            let n_owners = buckets.first().map_or(0, Vec::len);
+            let per_owner = (0..n_owners).map(|owner| buckets.iter().map(|producer| producer[owner].len()).sum::<usize>());
+            let (total, max) = per_owner.fold((0, 0), |(total, max), records| (total + records, max.max(records)));
+            load.emitted += total;
+            load.max_sum += max;
+            load.mean_sum += total as f64 / n_owners.max(1) as f64;
         }
     }
-    let mut emitted = 0;
+    let mut load = Load::default();
+    let imbalance = |load: &Load| if load.mean_sum > 0.0 { load.max_sum as f64 / load.mean_sum } else { 1.0 };
     #[cfg(feature = "packed-updates")]
     if CandidateRefUpdate::supports(UPDATE_BLOCK_SIZE, candidates.max_candidates) {
         let (changes, generation, application) = update_iteration_observed_source::<S, CandidateRefUpdate>(
-            graph, candidates, source, one_sided, count(&mut emitted),
+            graph, candidates, source, one_sided, count(&mut load),
         );
-        return (changes, generation, application, emitted);
+        return (changes, generation, application, load.emitted, imbalance(&load));
     }
     let (changes, generation, application) = update_iteration_observed_source::<S, PotentialUpdate>(
-        graph, candidates, source, one_sided, count(&mut emitted),
+        graph, candidates, source, one_sided, count(&mut load),
     );
-    (changes, generation, application, emitted)
+    (changes, generation, application, load.emitted, imbalance(&load))
 }
 
 #[allow(dead_code)]
@@ -1025,6 +1125,18 @@ fn update_iteration_observed_source<S: PairSource, Record: UpdateRecord>(
     mut observe: impl FnMut(&[Vec<Vec<Record>>], usize),
 ) -> (usize, f64, f64) {
     let one_sided = one_sided && Record::ONE_SIDED;
+    let ownership = Ownership::from_env(graph.n_points, rayon::current_num_threads());
+    update_iteration_owned::<S, Record>(graph, candidates, source, one_sided, ownership, observe)
+}
+
+fn update_iteration_owned<S: PairSource, Record: UpdateRecord>(
+    graph: &mut NeighborHeap,
+    candidates: &CandidateSets,
+    source: &S,
+    one_sided: bool,
+    ownership: Ownership,
+    mut observe: impl FnMut(&[Vec<Vec<Record>>], usize),
+) -> (usize, f64, f64) {
     use std::time::Instant;
 
     let mut generation_seconds = 0.0;
@@ -1044,10 +1156,9 @@ fn update_iteration_observed_source<S: PairSource, Record: UpdateRecord>(
         / n_threads)
         + 1024;
 
-    // Per-thread, per-destination-block update buckets
-    // thread_buckets[gen_thread][dest_block] = Vec<Record>
-    let vertex_block_size = n_points.div_ceil(n_threads).max(1);
-    let n_vertex_blocks = n_points.div_ceil(vertex_block_size);
+    // Per-thread, per-destination-owner update buckets
+    // thread_buckets[gen_thread][dest_owner] = Vec<Record>
+    let n_vertex_blocks = ownership.n_owners;
 
     #[cfg(feature = "candidate-workspace")]
     let mut thread_buckets: Vec<Vec<Vec<Record>>> = (0..n_threads)
@@ -1125,7 +1236,7 @@ fn update_iteration_observed_source<S: PairSource, Record: UpdateRecord>(
                             } else {
                                 return;
                             };
-                            bucket_update(local_buckets, update, i - block_start, j, slot_base + slot, skip_self, vertex_block_size);
+                            bucket_update(local_buckets, update, i - block_start, j, slot_base + slot, skip_self, &ownership);
                         });
                     }
                 }
@@ -1135,41 +1246,25 @@ fn update_iteration_observed_source<S: PairSource, Record: UpdateRecord>(
         generation_seconds += generation_started.elapsed().as_secs_f64();
         observe(&thread_buckets, block_start);
 
-        // Apply updates - each thread only reads buckets destined for its vertex block
+        // Apply updates - each thread only reads buckets destined for the vertices it owns
         let thread_buckets_apply = &thread_buckets;
 
         let application_started = Instant::now();
-        let degree = graph.k;
-        let entries_per_block = vertex_block_size * degree;
-        total_changes += graph.indices.par_chunks_mut(entries_per_block)
-            .zip(graph.distances.par_chunks_mut(entries_per_block))
-            .zip(graph.flags.par_chunks_mut(entries_per_block))
-            .enumerate()
-            .map(|(block, ((indices, distances), flags))| {
-                let vertex_start = block * vertex_block_size;
-                let vertex_end = vertex_start + indices.len() / degree;
+        let rows = RawRows::new(graph);
+        total_changes += (0..n_vertex_blocks)
+            .into_par_iter()
+            .map(|owner| {
                 let mut local_changes = 0usize;
-
                 for producer in thread_buckets_apply {
-                    for update in &producer[block] {
+                    for update in &producer[owner] {
                         let update = update.decode(candidates, block_start);
                         let two_sided = update.neighbor >= 0;
                         let other = if two_sided { update.neighbor } else { !update.neighbor };
                         let sides = [(update.point as usize, other), (other as usize, update.point)];
                         for &(point, neighbor) in &sides[..1 + two_sided as usize] {
-                            if point >= vertex_start && point < vertex_end {
-                                let start = (point - vertex_start) * degree;
-                                let end = start + degree;
-                                if NeighborHeap::checked_flagged_push_row(
-                                    &mut indices[start..end],
-                                    &mut distances[start..end],
-                                    &mut flags[start..end],
-                                    neighbor,
-                                    update.distance,
-                                    true,
-                                ) {
-                                    local_changes += 1;
-                                }
+                            // SAFETY: only this thread writes rows it owns.
+                            if ownership.owns(owner, point) && unsafe { rows.push(point, neighbor, update.distance) } {
+                                local_changes += 1;
                             }
                         }
                     }
@@ -1598,8 +1693,8 @@ mod tests {
                     let candidates = CandidateSets::build_from_graph(&mut two_sided, k, &mut FastRng::new(seed));
                     let same = CandidateSets::build_from_graph(&mut one_sided, k, &mut FastRng::new(seed));
                     assert_eq!(candidates.new_indices, same.new_indices);
-                    let (changes, _, _, emitted) = update_iteration_counted(&mut two_sided, &candidates, &pairs, false);
-                    let (one_changes, _, _, one_emitted) = update_iteration_counted(&mut one_sided, &candidates, &pairs, true);
+                    let (changes, _, _, emitted, _) = update_iteration_counted(&mut two_sided, &candidates, &pairs, false);
+                    let (one_changes, _, _, one_emitted, _) = update_iteration_counted(&mut one_sided, &candidates, &pairs, true);
                     assert_eq!(two_sided.indices, one_sided.indices);
                     assert_eq!(two_sided.distances, one_sided.distances);
                     assert_eq!(two_sided.flags, one_sided.flags);
@@ -1637,6 +1732,69 @@ mod tests {
         assert!(uncapped > 0.95, "uncapped recall {uncapped}");
         assert!(capped > uncapped - 0.02, "capped recall {capped} vs {uncapped}");
         assert_eq!((both, both_pairs), (capped, capped_pairs));
+    }
+
+    #[test]
+    fn striped_ownership_preserves_graph() {
+        let (n, dim, k) = (3001, 8, 12);
+        let data = random_data(n, dim, 21);
+        let pairs = FloatPairs { data: &data, dim, distance: &SquaredEuclidean };
+        let distance = |p: usize, q: usize| SquaredEuclidean.distance(&data[p * dim..(p + 1) * dim], &data[q * dim..(q + 1) * dim]);
+        for threads in [1, 3, 8] {
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+                let owners = [Ownership::new(n, threads, false), Ownership::new(n, threads, true)];
+                // Leaf-style updates between nearby ids, as on sorted data.
+                let mut rng = FastRng::new(3);
+                let updates: Vec<Vec<(i32, i32, f32)>> = (0..threads)
+                    .map(|_| {
+                        (0..4000)
+                            .map(|_| {
+                                let p = rng.next_index(n);
+                                let q = (p + 1 + rng.next_index(200)) % n;
+                                (p as i32, q as i32, distance(p, q))
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let mut graphs = [NeighborHeap::new(n, k), NeighborHeap::new(n, k)];
+                for (graph, ownership) in graphs.iter_mut().zip(owners) {
+                    apply_leaf_updates(graph, &updates, ownership);
+                }
+                assert_eq!(graphs[0].indices, graphs[1].indices);
+                assert_eq!(graphs[0].distances, graphs[1].distances);
+
+                for _ in 0..3 {
+                    let seed = rng.next_u64();
+                    let mut changes = [0; 2];
+                    for ((graph, ownership), changes) in graphs.iter_mut().zip(owners).zip(&mut changes) {
+                        let candidates = CandidateSets::build_from_graph(graph, k, &mut FastRng::new(seed));
+                        *changes = update_iteration_owned::<_, PotentialUpdate>(
+                            graph, &candidates, &pairs, true, ownership, |_, _| {},
+                        ).0;
+                    }
+                    assert_eq!(changes[0], changes[1]);
+                    assert_eq!(graphs[0].indices, graphs[1].indices);
+                    assert_eq!(graphs[0].distances, graphs[1].distances);
+                    assert_eq!(graphs[0].flags, graphs[1].flags);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn striped_owners_are_in_range_and_spread_runs_of_ids() {
+        for threads in [1, 3, 8] {
+            let ownership = Ownership::new(200_000, threads, true);
+            let owners: Vec<usize> = (0..200_000).map(|v| ownership.owner(v)).collect();
+            assert!(owners.iter().enumerate().all(|(v, &owner)| owner < threads && ownership.owns(owner, v)));
+            // constant within stripes of 64
+            assert!(owners.chunks(64).all(|stripe| stripe.iter().all(|&owner| owner == stripe[0])));
+            // a run of 16384 consecutive ids is spread over all owners
+            let mut load = vec![0usize; threads];
+            owners[50_000..66_384].iter().for_each(|&owner| load[owner] += 1);
+            let mean = 16384.0 / threads as f64;
+            assert!(*load.iter().max().unwrap() as f64 <= 1.25 * mean, "{load:?}");
+        }
     }
 
     #[test]

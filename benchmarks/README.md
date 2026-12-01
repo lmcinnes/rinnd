@@ -6,6 +6,46 @@ Graph delivery and single-query throughput are separate workloads. The current
 priority is full-corpus graph delivery, especially for large datasets; query timing
 is not an adoption gate for lossless construction changes with identical graphs.
 
+## Striped vertex ownership (2026-12-01, opt-in via `RINND_STRIPED_OWNERS=1`)
+
+Update application and leaf-join application are done by the thread owning
+each destination vertex. Ownership was contiguous blocks of n / threads ids.
+NN-descent generates updates from 16,384 consecutive rows at a time, so on data
+whose order groups similar points the updates of a round land almost entirely
+in one block and one thread applies them. imagenet-clip is stored sorted by
+class: 70.6% of exact neighbours lie in the same eighth of the id range (12.5%
+random; yi 22%, the other VIBE sets 12.4-12.6%), and update application cost
+24 ns per record against 5-7 ns on the other datasets.
+
+`RINND_STRIPED_OWNERS=1` deals out stripes of 64 consecutive vertices to threads
+by a multiplicative hash (as lmcinnes/pynndescent#309), for both update and leaf
+application. Each vertex still receives its updates in producer order, so the
+graph is identical (tested; output graphs byte-identical on yi and imagenet,
+recall deltas exactly 0 on all datasets). `NNDescentStats::apply_imbalance`
+records, per iteration, the busiest owner's update records over the mean.
+
+Same protocol as below (8 threads, interleaved, 3 seeds x 2 replicates, paired
+95% CIs); the host was busier than for the cap runs, so baselines are 4-7%
+slower. Mean wall seconds and paired deltas:
+
+| dataset | baseline | striped | cap 1.5 + one-sided | cap 1.5 + one-sided + striped | imbalance (base → striped) |
+|---|---|---|---|---|---|
+| yi | 3.71 | 3.34 (-10.1%) | 3.06 (-17.6%) | 2.84 (**-23.6%**) | 1.53 → 1.05 |
+| yandex | 26.76 | 25.99 (-2.9%) | 24.41 (-8.8%) | 24.01 (**-10.3%**) | 1.04 → 1.03 |
+| imagenet-clip | 54.76 | 38.09 (**-30.4%**) | 43.57 (-20.4%) | 33.10 (**-39.6%**) | 4.62 → 1.07 |
+| arxiv | 50.13 | 48.83 (-2.6%) | 44.90 (-10.4%) | 44.10 (**-12.0%**) | 1.08 → 1.07 |
+| agnews | 31.73 | 30.91 (-2.6%) | 28.36 (-10.6%) | 27.87 (**-12.1%**) | 1.07 → 1.06 |
+
+CIs were ±0.2-0.6%. On imagenet update application fell 21.6 → 5.9 s (3.6 s
+with the cap and one-sided updates). Leaf initialization was 9-16% faster on
+every dataset (imagenet 5.44 → 4.58 s, yandex 3.76 → 3.35 s), including those
+without id locality. Striped ownership writes more update records where ids are
+local (yi +4.7%, imagenet +48%): a two-sided update whose endpoints shared a
+block was written once, and now usually goes to two owners. Even so, imagenet's
+application time fell by 73%; the other datasets write the same records. It is
+lossless and was faster everywhere; recommendation: make it the default
+together with the candidate cap and one-sided updates.
+
 ## Candidate cap and one-sided updates (2026-12-01, opt-in, not default)
 
 Ports of two build changes from lmcinnes/pynndescent#309, both off by default:

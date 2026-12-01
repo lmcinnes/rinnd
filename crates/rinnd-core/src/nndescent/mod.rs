@@ -33,6 +33,14 @@ pub struct NNDescentStats {
     pub update_generation_seconds: Vec<f64>,
     pub update_application_seconds: Vec<f64>,
     pub updates: Vec<usize>,
+    /// Local-join pairs per iteration: sum over vertices of nn(nn-1)/2 + nn*no
+    /// for nn new and no old candidates (an upper bound on distances computed).
+    pub join_pairs: Vec<usize>,
+    /// Update records written to destination buckets per iteration.
+    pub emitted_updates: Vec<usize>,
+    /// Distinct unordered pairs among `join_pairs`, per iteration; only
+    /// measured with `bench-internals` and `RINND_DISTINCT_PAIRS=1`.
+    pub distinct_join_pairs: Vec<usize>,
     /// Encoding the progressive build's 8-bit codes (zero without one).
     pub code_seconds: f64,
     /// Iterations (the first ones) run on the codes.
@@ -78,6 +86,13 @@ pub struct NNDescentParams {
     /// Whether the (breadth-first) forest splits 8-bit codes (see
     /// [`CODE_TREE_MIN_DIM`]).
     pub code_trees: bool,
+    /// Keep each point in about `candidate_cap_multiplier * max_candidates`
+    /// new-candidate lists per iteration at most (see
+    /// [`CandidateSets::build_from_graph_capped`]); 0 disables the cap.
+    pub candidate_cap_multiplier: f32,
+    /// Send each local-join update only to the endpoints whose heaps can take
+    /// it, instead of to both.
+    pub one_sided_updates: bool,
 }
 
 impl Default for NNDescentParams {
@@ -94,6 +109,8 @@ impl Default for NNDescentParams {
             verbose: false,
             progressive: ProgressiveBuild::Auto,
             code_trees: true,
+            candidate_cap_multiplier: 0.0,
+            one_sided_updates: false,
         }
     }
 }
@@ -263,6 +280,10 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
     let mut update_generation_seconds = Vec::with_capacity(params.n_iters);
     let mut update_application_seconds = Vec::with_capacity(params.n_iters);
     let mut updates = Vec::with_capacity(params.n_iters);
+    let mut join_pairs = Vec::with_capacity(params.n_iters);
+    let mut emitted_updates = Vec::with_capacity(params.n_iters);
+    #[allow(unused_mut)]
+    let mut distinct_join_pairs: Vec<usize> = Vec::new();
     let mut actual_iters = 0;
     #[cfg(feature = "candidate-workspace")]
     let mut candidate_workspace = candidates::CandidateWorkspace::default();
@@ -279,16 +300,26 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
             #[cfg(feature = "candidate-workspace")]
             let (candidates, phases) = CandidateSets::build_from_graph_reusing(
                 $graph, effective_max_candidates, rng, &mut candidate_workspace,
+                params.candidate_cap_multiplier,
             );
             #[cfg(not(feature = "candidate-workspace"))]
             let (candidates, phases) =
-                CandidateSets::build_from_graph_profiled($graph, effective_max_candidates, rng);
+                CandidateSets::build_from_graph_profiled(
+                    $graph, effective_max_candidates, rng, params.candidate_cap_multiplier,
+                );
             candidate_seconds.push(t_cand_start.elapsed().as_secs_f64());
             candidate_phases.push(phases);
 
+            join_pairs.push(candidates.join_pairs());
+            #[cfg(feature = "bench-internals")]
+            if std::env::var("RINND_DISTINCT_PAIRS").is_ok_and(|v| v == "1") {
+                distinct_join_pairs.push(candidates.distinct_join_pairs());
+            }
+
             let t_upd_start = Instant::now();
-            let (n_changes, generation_seconds, application_seconds) =
-                update_iteration_source($graph, &candidates, $source);
+            let (n_changes, generation_seconds, application_seconds, emitted) =
+                update_iteration_counted($graph, &candidates, $source, params.one_sided_updates);
+            emitted_updates.push(emitted);
             update_seconds.push(t_upd_start.elapsed().as_secs_f64());
             update_generation_seconds.push(generation_seconds);
             update_application_seconds.push(application_seconds);
@@ -423,6 +454,9 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         update_generation_seconds,
         update_application_seconds,
         updates,
+        join_pairs,
+        emitted_updates,
+        distinct_join_pairs,
         code_seconds,
         approximate_iterations,
         rescore_seconds,
@@ -690,6 +724,9 @@ fn prefetch_hub(candidates: &CandidateSets, hub: usize, data: &[f32], dim: usize
 }
 
 trait UpdateRecord: Copy + Send + Sync {
+    /// Whether the record can carry one-sided updates (`neighbor` stored as `!neighbor`).
+    const ONE_SIDED: bool;
+
     fn encode(
         update: PotentialUpdate,
         row_offset: usize,
@@ -702,6 +739,8 @@ trait UpdateRecord: Copy + Send + Sync {
 }
 
 impl UpdateRecord for PotentialUpdate {
+    const ONE_SIDED: bool = true;
+
     #[inline(always)]
     fn encode(update: Self, _: usize, _: usize, _: usize, _: bool) -> Self {
         update
@@ -724,13 +763,16 @@ fn bucket_update<Record: UpdateRecord>(
     vertex_block_size: usize,
 ) {
     let point_block = update.point as usize / vertex_block_size;
-    let neighbor_block = update.neighbor as usize / vertex_block_size;
     let record = Record::encode(
         update, row_offset, point_slot, neighbor_slot, neighbor_is_old,
     );
     buckets[point_block].push(record);
-    if point_block != neighbor_block {
-        buckets[neighbor_block].push(record);
+    // A one-sided update (negative `neighbor`) only goes to `point`'s heap.
+    if update.neighbor >= 0 {
+        let neighbor_block = update.neighbor as usize / vertex_block_size;
+        if point_block != neighbor_block {
+            buckets[neighbor_block].push(record);
+        }
     }
 }
 
@@ -788,6 +830,8 @@ impl CandidateRefUpdate {
 
 #[cfg(any(feature = "packed-updates", feature = "bench-internals", test))]
 impl UpdateRecord for CandidateRefUpdate {
+    const ONE_SIDED: bool = false;
+
     #[inline(always)]
     fn encode(
         update: PotentialUpdate,
@@ -916,9 +960,38 @@ pub(crate) fn update_iteration_source<S: PairSource>(
 ) -> (usize, f64, f64) {
     #[cfg(feature = "packed-updates")]
     if CandidateRefUpdate::supports(UPDATE_BLOCK_SIZE, candidates.max_candidates) {
-        return update_iteration_observed_source::<S, CandidateRefUpdate>(graph, candidates, source, |_, _| {});
+        return update_iteration_observed_source::<S, CandidateRefUpdate>(graph, candidates, source, false, |_, _| {});
     }
-    update_iteration_observed_source::<S, PotentialUpdate>(graph, candidates, source, |_, _| {})
+    update_iteration_observed_source::<S, PotentialUpdate>(graph, candidates, source, false, |_, _| {})
+}
+
+/// [`update_iteration_source`] that also returns the number of update records
+/// written to destination buckets, optionally sending updates only to the
+/// endpoints whose heaps can take them (`one_sided`; ignored by the packed
+/// record format).
+pub(crate) fn update_iteration_counted<S: PairSource>(
+    graph: &mut NeighborHeap,
+    candidates: &CandidateSets,
+    source: &S,
+    one_sided: bool,
+) -> (usize, f64, f64, usize) {
+    fn count<Record>(emitted: &mut usize) -> impl FnMut(&[Vec<Vec<Record>>], usize) + '_ {
+        move |buckets, _| {
+            *emitted += buckets.iter().flatten().map(Vec::len).sum::<usize>();
+        }
+    }
+    let mut emitted = 0;
+    #[cfg(feature = "packed-updates")]
+    if CandidateRefUpdate::supports(UPDATE_BLOCK_SIZE, candidates.max_candidates) {
+        let (changes, generation, application) = update_iteration_observed_source::<S, CandidateRefUpdate>(
+            graph, candidates, source, one_sided, count(&mut emitted),
+        );
+        return (changes, generation, application, emitted);
+    }
+    let (changes, generation, application) = update_iteration_observed_source::<S, PotentialUpdate>(
+        graph, candidates, source, one_sided, count(&mut emitted),
+    );
+    (changes, generation, application, emitted)
 }
 
 #[allow(dead_code)]
@@ -941,15 +1014,17 @@ fn update_iteration_observed<D: Distance<f32> + Sync, Record: UpdateRecord>(
     distance: &D,
     observe: impl FnMut(&[Vec<Vec<Record>>], usize),
 ) -> (usize, f64, f64) {
-    update_iteration_observed_source::<_, Record>(graph, candidates, &FloatPairs { data, dim, distance }, observe)
+    update_iteration_observed_source::<_, Record>(graph, candidates, &FloatPairs { data, dim, distance }, false, observe)
 }
 
 fn update_iteration_observed_source<S: PairSource, Record: UpdateRecord>(
     graph: &mut NeighborHeap,
     candidates: &CandidateSets,
     source: &S,
+    one_sided: bool,
     mut observe: impl FnMut(&[Vec<Vec<Record>>], usize),
 ) -> (usize, f64, f64) {
+    let one_sided = one_sided && Record::ONE_SIDED;
     use std::time::Instant;
 
     let mut generation_seconds = 0.0;
@@ -1032,14 +1107,25 @@ fn update_iteration_observed_source<S: PairSource, Record: UpdateRecord>(
                         [(&new_cands[j + 1..], j + 1, false), (old_cands, 0, true)]
                     {
                         source.distances(p, neighbors, skip_self, |slot, neighbor, value| {
-                            let neighbor_index = neighbor as usize;
-                            if value <= thresh_p.max(graph.max_distance(neighbor_index)) {
-                                bucket_update(local_buckets, PotentialUpdate {
-                                    point: p,
-                                    neighbor,
-                                    distance: value,
-                                }, i - block_start, j, slot_base + slot, skip_self, vertex_block_size);
-                            }
+                            let thresh_q = graph.max_distance(neighbor as usize);
+                            let update = if one_sided {
+                                // Heap thresholds only fall until the update is
+                                // applied, and heaps reject d >= threshold, so a
+                                // side failing `<` now is certain to be rejected.
+                                let to_p = value < thresh_p;
+                                let to_q = value < thresh_q;
+                                match (to_p, to_q) {
+                                    (true, true) => PotentialUpdate { point: p, neighbor, distance: value },
+                                    (true, false) => PotentialUpdate { point: p, neighbor: !neighbor, distance: value },
+                                    (false, true) => PotentialUpdate { point: neighbor, neighbor: !p, distance: value },
+                                    (false, false) => return,
+                                }
+                            } else if value <= thresh_p.max(thresh_q) {
+                                PotentialUpdate { point: p, neighbor, distance: value }
+                            } else {
+                                return;
+                            };
+                            bucket_update(local_buckets, update, i - block_start, j, slot_base + slot, skip_self, vertex_block_size);
                         });
                     }
                 }
@@ -1067,10 +1153,10 @@ fn update_iteration_observed_source<S: PairSource, Record: UpdateRecord>(
                 for producer in thread_buckets_apply {
                     for update in &producer[block] {
                         let update = update.decode(candidates, block_start);
-                        for (point, neighbor) in [
-                            (update.point as usize, update.neighbor),
-                            (update.neighbor as usize, update.point),
-                        ] {
+                        let two_sided = update.neighbor >= 0;
+                        let other = if two_sided { update.neighbor } else { !update.neighbor };
+                        let sides = [(update.point as usize, other), (other as usize, update.point)];
+                        for &(point, neighbor) in &sides[..1 + two_sided as usize] {
                             if point >= vertex_start && point < vertex_end {
                                 let start = (point - vertex_start) * degree;
                                 let end = start + degree;
@@ -1468,6 +1554,91 @@ mod tests {
         data
     }
 
+    fn random_data(n: usize, dim: usize, seed: u64) -> Vec<f32> {
+        let mut rng = FastRng::new(seed);
+        (0..n * dim).map(|_| rng.next_float()).collect()
+    }
+
+    fn exact_neighbors(data: &[f32], n: usize, dim: usize, k: usize) -> Vec<Vec<i32>> {
+        (0..n)
+            .map(|i| {
+                let mut row: Vec<(f32, i32)> = (0..n)
+                    .filter(|&j| j != i)
+                    .map(|j| (SquaredEuclidean.distance(&data[i * dim..(i + 1) * dim], &data[j * dim..(j + 1) * dim]), j as i32))
+                    .collect();
+                row.sort_by(|a, b| a.0.total_cmp(&b.0));
+                row.into_iter().take(k).map(|(_, j)| j).collect()
+            })
+            .collect()
+    }
+
+    // Packed update records are always two-sided.
+    #[cfg(not(feature = "packed-updates"))]
+    #[test]
+    fn one_sided_updates_preserve_graph() {
+        let (n, dim, k) = (1500, 8, 12);
+        let data = random_data(n, dim, 5);
+        let pairs = FloatPairs { data: &data, dim, distance: &SquaredEuclidean };
+        for threads in [1, 4] {
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+                let mut rng = FastRng::new(11);
+                let mut two_sided = NeighborHeap::new(n, k);
+                for point in 0..n {
+                    for _ in 0..k {
+                        let neighbor = rng.next_index(n);
+                        if neighbor != point {
+                            let d = SquaredEuclidean.distance(&data[point * dim..(point + 1) * dim], &data[neighbor * dim..(neighbor + 1) * dim]);
+                            two_sided.checked_flagged_push(point, neighbor as i32, d, true);
+                        }
+                    }
+                }
+                let mut one_sided = two_sided.clone();
+                for _ in 0..4 {
+                    let seed = rng.next_u64();
+                    let candidates = CandidateSets::build_from_graph(&mut two_sided, k, &mut FastRng::new(seed));
+                    let same = CandidateSets::build_from_graph(&mut one_sided, k, &mut FastRng::new(seed));
+                    assert_eq!(candidates.new_indices, same.new_indices);
+                    let (changes, _, _, emitted) = update_iteration_counted(&mut two_sided, &candidates, &pairs, false);
+                    let (one_changes, _, _, one_emitted) = update_iteration_counted(&mut one_sided, &candidates, &pairs, true);
+                    assert_eq!(two_sided.indices, one_sided.indices);
+                    assert_eq!(two_sided.distances, one_sided.distances);
+                    assert_eq!(two_sided.flags, one_sided.flags);
+                    assert_eq!(changes, one_changes);
+                    assert!(one_emitted <= emitted);
+                    if changes > 0 {
+                        assert!(one_emitted < emitted);
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn capped_candidates_keep_recall() {
+        let (n, dim, k) = (2000, 6, 10);
+        let data = random_data(n, dim, 9);
+        let truth = exact_neighbors(&data, n, dim, k);
+        let recall = |multiplier: f32, one_sided: bool| {
+            let params = NNDescentParams {
+                n_neighbors: k, n_trees: 2, leaf_size: 20, max_candidates: k, n_iters: 12,
+                progressive: ProgressiveBuild::Never, candidate_cap_multiplier: multiplier,
+                one_sided_updates: one_sided, ..Default::default()
+            };
+            let (graph, stats) = nn_descent(&data, n, dim, &SquaredEuclidean, &params, &mut FastRng::new(42));
+            assert_eq!(stats.join_pairs.len(), stats.updates.len());
+            let hits: usize = (0..n)
+                .map(|i| graph.get_row(i).0.iter().filter(|j| truth[i].contains(j)).count())
+                .sum();
+            (hits as f64 / (n * k) as f64, stats.join_pairs.iter().sum::<usize>())
+        };
+        let (uncapped, _) = recall(0.0, false);
+        let (capped, capped_pairs) = recall(1.5, false);
+        let (both, both_pairs) = recall(1.5, true);
+        assert!(uncapped > 0.95, "uncapped recall {uncapped}");
+        assert!(capped > uncapped - 0.02, "capped recall {capped} vs {uncapped}");
+        assert_eq!((both, both_pairs), (capped, capped_pairs));
+    }
+
     #[test]
     fn leaf_update_reserve_is_bounded_for_degenerate_leaves() {
         assert_eq!(leaf_update_capacity(512, 64, 8), 131072);
@@ -1578,6 +1749,7 @@ mod tests {
                     n_iters: 5, delta: 0.001, angular, max_depth: 100, verbose: false,
                     progressive: ProgressiveBuild::Never,
                     code_trees: true,
+                    ..Default::default()
                 };
                 for threads in [1, 4] {
                     rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
@@ -1628,6 +1800,7 @@ mod tests {
             verbose: false,
             progressive: ProgressiveBuild::Never,
             code_trees: true,
+            ..Default::default()
         };
 
         let (graph, _stats) = nn_descent(&data, n_points, dim, &distance, &params, &mut rng);

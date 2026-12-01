@@ -762,6 +762,8 @@ pub struct NNDescentBuilder<'a> {
     search_tree_leaf_size: Option<usize>,
     progressive: ProgressiveBuild,
     code_trees: bool,
+    candidate_cap_multiplier: f32,
+    one_sided_updates: bool,
     breadth_first_batch_width: Option<usize>,
 }
 
@@ -795,6 +797,8 @@ impl<'a> NNDescentBuilder<'a> {
             search_tree_leaf_size: None,
             progressive: ProgressiveBuild::Auto,
             code_trees: true,
+            candidate_cap_multiplier: 0.0,
+            one_sided_updates: false,
             breadth_first_batch_width: Some(6),
         }
     }
@@ -823,6 +827,8 @@ impl<'a> NNDescentBuilder<'a> {
             search_tree_leaf_size: None,
             progressive: ProgressiveBuild::Auto,
             code_trees: true,
+            candidate_cap_multiplier: 0.0,
+            one_sided_updates: false,
             breadth_first_batch_width: Some(6),
         }
     }
@@ -957,6 +963,24 @@ impl<'a> NNDescentBuilder<'a> {
         self
     }
 
+    /// Keep each point in about `multiplier * max_candidates` new-candidate
+    /// lists per NN-descent iteration at most (default 0: no cap). Points that
+    /// many vertices would sample (hubs, dense clusters) otherwise repeat much
+    /// the same pairs across many local joins. Not applied by the opt-in
+    /// `blocked-candidates` builder.
+    pub fn candidate_cap_multiplier(mut self, multiplier: f32) -> Self {
+        self.candidate_cap_multiplier = multiplier;
+        self
+    }
+
+    /// Send each local-join update only to the endpoints whose heaps can take
+    /// it (default false: to both endpoints). The opt-in `packed-updates`
+    /// record format always sends updates to both.
+    pub fn one_sided_updates(mut self, enabled: bool) -> Self {
+        self.one_sided_updates = enabled;
+        self
+    }
+
     /// Set how prepared indexes number their points (default: tree order).
     pub fn vertex_order(mut self, order: VertexOrder) -> Self {
         self.vertex_order = order;
@@ -1021,6 +1045,8 @@ impl<'a> NNDescentBuilder<'a> {
             verbose: self.verbose,
             progressive: self.progressive,
             code_trees: self.code_trees,
+            candidate_cap_multiplier: self.candidate_cap_multiplier,
+            one_sided_updates: self.one_sided_updates,
         };
         let mut rng = FastRng::new(self.random_seed);
         let (mut neighbor_heap, nn_descent_stats) = nn_descent_graph(
@@ -1122,6 +1148,8 @@ impl<'a> NNDescentBuilder<'a> {
             verbose: self.verbose,
             progressive: self.progressive,
             code_trees: self.code_trees,
+            candidate_cap_multiplier: self.candidate_cap_multiplier,
+            one_sided_updates: self.one_sided_updates,
         };
 
         let mut rng = FastRng::new(self.random_seed);

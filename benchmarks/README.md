@@ -6,6 +6,58 @@ Graph delivery and single-query throughput are separate workloads. The current
 priority is full-corpus graph delivery, especially for large datasets; query timing
 is not an adoption gate for lossless construction changes with identical graphs.
 
+## Candidate cap and one-sided updates (2026-12-01, opt-in, not default)
+
+Ports of two build changes from lmcinnes/pynndescent#309, both off by default:
+
+- **Candidate cap** (`NNDescentParams::candidate_cap_multiplier`, builder
+  `.candidate_cap_multiplier(m)`, `RINND_CANDIDATE_CAP` in `graph_bench`). Each
+  iteration counts how many new-candidate lists each point could enter; a point
+  in more than `m * max_candidates` lists is kept in each with probability
+  `cap / occurrences` (hashed, so all passes agree), and dropped occurrences lose
+  their new flag. Applies to the sequential, parallel and active candidate
+  builders, not to the opt-in `blocked-candidates` builder.
+- **One-sided updates** (`NNDescentParams::one_sided_updates`,
+  `.one_sided_updates(true)`, `RINND_ONE_SIDED=1`). A local-join update is only
+  bucketed for the endpoints whose heap threshold it beats; one-sided records are
+  stored as `(target, !other)`. Heaps reject `d >= threshold` and thresholds only
+  fall before application, so the graph is identical (tested; recall deltas were
+  exactly 0 on all datasets). The `packed-updates` format stays two-sided.
+
+`NNDescentStats` now records per-iteration `join_pairs` and `emitted_updates`, and
+`CandidateBuildStats::occurrence_seconds`; with `bench-internals` and
+`RINND_DISTINCT_PAIRS=1`, `distinct_join_pairs`.
+
+Measurement: `graph_bench`, k=30, default forest, 8 threads pinned to 8 cores of
+a shared 64-core host, arms interleaved per seed, seeds 42/43/44 x 2 replicates.
+Recall against exact k=30 neighbours of 2,000 sampled rows (seed 20260930) of the
+full VIBE `train` set (cosine/normalized sets L2-normalized; yi built as a
+euclidean graph). Paired deltas vs baseline, mean ± 95% CI (n=6). imagenet,
+arxiv and agnews use the progressive (sq8) path.
+
+| dataset (n x d) | base wall s | cap 1.0 | cap 1.5 | cap 2.0 | cap 3.0 | one-sided | cap 1.5 + one-sided |
+|---|---|---|---|---|---|---|---|
+| yi 188K x 128 | 3.46 | -19.4% | -11.9% | -5.9% | -0.7% | -7.3% | **-17.8%** |
+| yandex 1M x 200 | 25.3 | -9.7% | -4.3% | -1.1% | +1.0% | -4.9% | **-8.7%** |
+| imagenet-clip 1.28M x 512 | 52.9 | -18.9% | -12.6% | -8.2% | -3.2% | -10.6% | **-20.8%** |
+| arxiv 1.34M x 768 | 47.8 | -12.5% | -7.2% | -3.5% | -0.2% | -3.9% | **-10.4%** |
+| agnews 769K x 1024 | 30.5 | -13.6% | -7.6% | -3.5% | +0.0% | -3.4% | **-10.3%** |
+| recall@30 delta (range) | | -0.0003..-0.0026 | -0.0000..+0.0008 | +0.0003..+0.0010 | -0.0003..+0.0007 | 0 exactly | -0.0000..+0.0008 |
+
+Wall-time CIs were ±0.1-0.5%. At cap 1.5 local-join pairs fell 7-17% and emitted
+update records 16-29%; with one-sided updates as well, records fell 38-50%.
+Iteration counts were unchanged except arxiv, which converged in 7 instead of 8
+iterations with the cap. Counting occurrences cost 0.03-0.25 s per build. On yi,
+49% of local-join pairs repeated a pair joined elsewhere in the same iteration
+(59% in iteration 2); cap 1.5 removed 45.3M pairs but only 6.7M distinct ones,
+so about 85% of the removed work was duplicate.
+
+Cap 1.0 is fastest but loses 0.001-0.003 recall@30 on four of five datasets; cap
+1.5 (PyNNDescent's default) is faster everywhere with equal or better recall, and
+one-sided updates are a lossless 3-11% on their own. Recommendation: cap 1.5 plus
+one-sided updates as the default, pending a decision; search QPS was not
+measured.
+
 ## Current default decision (2026-11-28, progressive builds, SQ8 forests, hub search trees)
 
 Three changes, each screened with interleaved A/Bs (graph builds with `graph_bench`

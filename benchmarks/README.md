@@ -6,6 +6,131 @@ Graph delivery and single-query throughput are separate workloads. The current
 priority is full-corpus graph delivery, especially for large datasets; query timing
 is not an adoption gate for lossless construction changes with identical graphs.
 
+## Leaf-join update routing (2026-12-01)
+
+The last part of lmcinnes/pynndescent#309, for the RP-forest leaf join, which
+initializes the graph (12-20% of a build):
+
+- **Owner buckets (always on).** Each producer thread writes its leaf updates
+  into per-owner buckets (reused across leaf blocks), so an owner reads only the
+  updates for its vertices; before, every owner scanned every thread's updates.
+- **One-sided leaf updates** (with `one_sided_updates`). A leaf update only goes
+  to the endpoints whose threshold it beats, written `(target, !other, d)`.
+
+Both keep each vertex's updates in producer order, so graphs are identical
+(tested against the ordered reference at 1-8 threads, and one-sided on/off for
+exact and progressive builds; byte-identical output on yi and imagenet; recall
+deltas exactly 0).
+
+Interleaved A/B of the binaries before and after (8 threads, 3 seeds x 2
+replicates). The host was heavily loaded (load average 15-18), with occasional
+3-5 s spikes, so paired medians are reported rather than mean ± CI:
+
+| dataset | default flags: leaf init | default flags: wall | cap 1.5 + one-sided + striped: leaf init | cap 1.5 + one-sided + striped: wall |
+|---|---|---|---|---|
+| yi | 0.63 → 0.56 s (-12.0%) | -1.9% | 0.56 → 0.50 s (-10.7%) | -1.7% |
+| yandex | 3.76 → 3.21 s (-14.7%) | -1.9% | 3.36 → 2.98 s (-11.3%) | -1.6% |
+| imagenet-clip | 5.50 → 5.46 s (-0.9%) | +0.6% | 4.63 → 4.17 s (-10.1%) | -0.7% |
+| arxiv | 5.90 → 5.24 s (-11.1%) | -2.2% | 5.27 → 4.93 s (-6.8%) | -0.6% |
+| agnews | 3.60 → 3.33 s (-7.9%) | -0.5% | 3.29 → 3.13 s (-4.5%) | -0.5% |
+
+Leaf init was faster in 58 of 60 paired runs. With contiguous block ownership on
+class-sorted imagenet, leaf updates already mostly stay within one owner, so
+bucketing alone gains nothing there. Whole-build effects are about 0.5-2%,
+within this run's noise on the larger datasets.
+
+## Striped vertex ownership (2026-12-01, opt-in via `RINND_STRIPED_OWNERS=1`)
+
+Update application and leaf-join application are done by the thread owning
+each destination vertex. Ownership was contiguous blocks of n / threads ids.
+NN-descent generates updates from 16,384 consecutive rows at a time, so on data
+whose order groups similar points the updates of a round land almost entirely
+in one block and one thread applies them. imagenet-clip is stored sorted by
+class: 70.6% of exact neighbours lie in the same eighth of the id range (12.5%
+random; yi 22%, the other VIBE sets 12.4-12.6%), and update application cost
+24 ns per record against 5-7 ns on the other datasets.
+
+`RINND_STRIPED_OWNERS=1` deals out stripes of 64 consecutive vertices to threads
+by a multiplicative hash (as lmcinnes/pynndescent#309), for both update and leaf
+application. Each vertex still receives its updates in producer order, so the
+graph is identical (tested; output graphs byte-identical on yi and imagenet,
+recall deltas exactly 0 on all datasets). `NNDescentStats::apply_imbalance`
+records, per iteration, the busiest owner's update records over the mean.
+
+Same protocol as below (8 threads, interleaved, 3 seeds x 2 replicates, paired
+95% CIs); the host was busier than for the cap runs, so baselines are 4-7%
+slower. Mean wall seconds and paired deltas:
+
+| dataset | baseline | striped | cap 1.5 + one-sided | cap 1.5 + one-sided + striped | imbalance (base → striped) |
+|---|---|---|---|---|---|
+| yi | 3.71 | 3.34 (-10.1%) | 3.06 (-17.6%) | 2.84 (**-23.6%**) | 1.53 → 1.05 |
+| yandex | 26.76 | 25.99 (-2.9%) | 24.41 (-8.8%) | 24.01 (**-10.3%**) | 1.04 → 1.03 |
+| imagenet-clip | 54.76 | 38.09 (**-30.4%**) | 43.57 (-20.4%) | 33.10 (**-39.6%**) | 4.62 → 1.07 |
+| arxiv | 50.13 | 48.83 (-2.6%) | 44.90 (-10.4%) | 44.10 (**-12.0%**) | 1.08 → 1.07 |
+| agnews | 31.73 | 30.91 (-2.6%) | 28.36 (-10.6%) | 27.87 (**-12.1%**) | 1.07 → 1.06 |
+
+CIs were ±0.2-0.6%. On imagenet update application fell 21.6 → 5.9 s (3.6 s
+with the cap and one-sided updates). Leaf initialization was 9-16% faster on
+every dataset (imagenet 5.44 → 4.58 s, yandex 3.76 → 3.35 s), including those
+without id locality. Striped ownership writes more update records where ids are
+local (yi +4.7%, imagenet +48%): a two-sided update whose endpoints shared a
+block was written once, and now usually goes to two owners. Even so, imagenet's
+application time fell by 73%; the other datasets write the same records. It is
+lossless and was faster everywhere; recommendation: make it the default
+together with the candidate cap and one-sided updates.
+
+## Candidate cap and one-sided updates (2026-12-01, opt-in, not default)
+
+Ports of two build changes from lmcinnes/pynndescent#309, both off by default:
+
+- **Candidate cap** (`NNDescentParams::candidate_cap_multiplier`, builder
+  `.candidate_cap_multiplier(m)`, `RINND_CANDIDATE_CAP` in `graph_bench`). Each
+  iteration counts how many new-candidate lists each point could enter; a point
+  in more than `m * max_candidates` lists is kept in each with probability
+  `cap / occurrences` (hashed, so all passes agree), and dropped occurrences lose
+  their new flag. Applies to the sequential, parallel and active candidate
+  builders, not to the opt-in `blocked-candidates` builder.
+- **One-sided updates** (`NNDescentParams::one_sided_updates`,
+  `.one_sided_updates(true)`, `RINND_ONE_SIDED=1`). A local-join update is only
+  bucketed for the endpoints whose heap threshold it beats; one-sided records are
+  stored as `(target, !other)`. Heaps reject `d >= threshold` and thresholds only
+  fall before application, so the graph is identical (tested; recall deltas were
+  exactly 0 on all datasets). The `packed-updates` format stays two-sided.
+
+`NNDescentStats` now records per-iteration `join_pairs` and `emitted_updates`, and
+`CandidateBuildStats::occurrence_seconds`; with `bench-internals` and
+`RINND_DISTINCT_PAIRS=1`, `distinct_join_pairs`.
+
+Measurement: `graph_bench`, k=30, default forest, 8 threads pinned to 8 cores of
+a shared 64-core host, arms interleaved per seed, seeds 42/43/44 x 2 replicates.
+Recall against exact k=30 neighbours of 2,000 sampled rows (seed 20260930) of the
+full VIBE `train` set (cosine/normalized sets L2-normalized; yi built as a
+euclidean graph). Paired deltas vs baseline, mean ± 95% CI (n=6). imagenet,
+arxiv and agnews use the progressive (sq8) path.
+
+| dataset (n x d) | base wall s | cap 1.0 | cap 1.5 | cap 2.0 | cap 3.0 | one-sided | cap 1.5 + one-sided |
+|---|---|---|---|---|---|---|---|
+| yi 188K x 128 | 3.46 | -19.4% | -11.9% | -5.9% | -0.7% | -7.3% | **-17.8%** |
+| yandex 1M x 200 | 25.3 | -9.7% | -4.3% | -1.1% | +1.0% | -4.9% | **-8.7%** |
+| imagenet-clip 1.28M x 512 | 52.9 | -18.9% | -12.6% | -8.2% | -3.2% | -10.6% | **-20.8%** |
+| arxiv 1.34M x 768 | 47.8 | -12.5% | -7.2% | -3.5% | -0.2% | -3.9% | **-10.4%** |
+| agnews 769K x 1024 | 30.5 | -13.6% | -7.6% | -3.5% | +0.0% | -3.4% | **-10.3%** |
+| recall@30 delta (range) | | -0.0003..-0.0026 | -0.0000..+0.0008 | +0.0003..+0.0010 | -0.0003..+0.0007 | 0 exactly | -0.0000..+0.0008 |
+
+Wall-time CIs were ±0.1-0.5%. At cap 1.5 local-join pairs fell 7-17% and emitted
+update records 16-29%; with one-sided updates as well, records fell 38-50%.
+Iteration counts were unchanged except arxiv, which converged in 7 instead of 8
+iterations with the cap. Counting occurrences cost 0.03-0.25 s per build. On yi,
+49% of local-join pairs repeated a pair joined elsewhere in the same iteration
+(59% in iteration 2); cap 1.5 removed 45.3M pairs but only 6.7M distinct ones,
+so about 85% of the removed work was duplicate.
+
+Cap 1.0 is fastest but loses 0.001-0.003 recall@30 on four of five datasets; cap
+1.5 (PyNNDescent's default) is faster everywhere with equal or better recall, and
+one-sided updates are a lossless 3-11% on their own. Recommendation: cap 1.5 plus
+one-sided updates as the default, pending a decision; search QPS was not
+measured.
+
 ## Current default decision (2026-11-28, progressive builds, SQ8 forests, hub search trees)
 
 Three changes, each screened with interleaved A/Bs (graph builds with `graph_bench`

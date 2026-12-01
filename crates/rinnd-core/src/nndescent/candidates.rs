@@ -6,10 +6,13 @@
 use crate::heap::NeighborHeap;
 use crate::rng::FastRng;
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 #[derive(Clone, Debug, Default)]
 pub struct CandidateBuildStats {
+    /// Counting new-candidate occurrences for the candidate cap (zero without one).
+    pub occurrence_seconds: f64,
     pub initialization_seconds: f64,
     pub forward_seconds: f64,
     pub reverse_seconds: f64,
@@ -56,6 +59,79 @@ fn unpack_reverse_candidate(record: ReverseCandidate) -> (usize, i32, f32, bool)
     }
     #[cfg(not(feature = "compact-candidates"))]
     record
+}
+
+/// Limit on how many new-candidate lists a point enters in one iteration.
+///
+/// A point just inserted into many heaps (hubs, dense clusters) is a new
+/// candidate of many vertices, and each of those local joins pairs it with
+/// much the same points, so many distances repeat pairs joined elsewhere in
+/// the iteration. With `occurrences[b]` the number of new lists b could enter,
+/// each occurrence of b in a's list is kept with probability
+/// `min(1, cap / occurrences[b])`, decided by a hash of (a, b, seed) so every
+/// pass agrees without storing the decision. Dropped occurrences lose their
+/// new flag like unsampled ones. Port of lmcinnes/pynndescent#309.
+pub(crate) struct CandidateCap {
+    occurrences: Vec<AtomicU32>,
+    cap: f64,
+    seed: u64,
+}
+
+impl CandidateCap {
+    pub(crate) fn new(graph: &NeighborHeap, cap: f64, seed: u64) -> Self {
+        Self { occurrences: count_new_occurrences(graph), cap, seed }
+    }
+
+    /// Whether point `b` may enter vertex `a`'s new candidates.
+    #[inline(always)]
+    pub(crate) fn keep(&self, a: usize, b: usize) -> bool {
+        let occurrences = self.occurrences[b].load(Ordering::Relaxed) as f64;
+        if occurrences <= self.cap {
+            return true;
+        }
+        let mut x = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (b as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+            ^ self.seed;
+        x ^= x >> 31;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^= x >> 29;
+        let u = (x >> 11) as f64 * (1.0 / (1u64 << 53) as f64);
+        u * occurrences < self.cap
+    }
+}
+
+/// `occurrences[b]`: how many new-candidate lists b could enter this
+/// iteration, i.e. new entries listing b (b enters their row's list) plus new
+/// entries in b's own row (b enters each of their lists).
+pub(crate) fn count_new_occurrences(graph: &NeighborHeap) -> Vec<AtomicU32> {
+    let n_vertices = graph.n_points;
+    let k = graph.k;
+    let mut occurrences = Vec::with_capacity(n_vertices);
+    occurrences.resize_with(n_vertices, || AtomicU32::new(0));
+    if k == 0 || n_vertices == 0 {
+        return occurrences;
+    }
+    const ROWS_PER_TASK: usize = 1024;
+    graph
+        .indices
+        .par_chunks(ROWS_PER_TASK * k)
+        .zip(graph.flags.par_chunks(ROWS_PER_TASK * k))
+        .enumerate()
+        .for_each(|(chunk, (indices, flags))| {
+            for (row, (row_indices, row_flags)) in indices.chunks_exact(k).zip(flags.chunks_exact(k)).enumerate() {
+                let mut own = 0u32;
+                for (&neighbor, &flag) in row_indices.iter().zip(row_flags) {
+                    if neighbor >= 0 && flag != 0 {
+                        own += 1;
+                        occurrences[neighbor as usize].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if own > 0 {
+                    occurrences[chunk * ROWS_PER_TASK + row].fetch_add(own, Ordering::Relaxed);
+                }
+            }
+        });
+    occurrences
 }
 
 /// Candidate sets using flat arrays for cache efficiency.
@@ -191,15 +267,29 @@ impl CandidateSets {
         max_candidates: usize,
         rng: &mut FastRng,
     ) -> Self {
-        Self::build_from_graph_impl::<false, false>(graph, max_candidates, rng, &mut CandidateWorkspace::default()).0
+        Self::build_from_graph_impl::<false, false>(graph, max_candidates, rng, &mut CandidateWorkspace::default(), 0.0).0
+    }
+
+    /// Like [`build_from_graph`](Self::build_from_graph), with each point kept
+    /// in about `cap_multiplier * max_candidates` new-candidate lists at most
+    /// (see [`CandidateCap`]); `cap_multiplier <= 0` is uncapped. The
+    /// `blocked-candidates` builder ignores the cap.
+    pub fn build_from_graph_capped(
+        graph: &mut NeighborHeap,
+        max_candidates: usize,
+        rng: &mut FastRng,
+        cap_multiplier: f32,
+    ) -> Self {
+        Self::build_from_graph_impl::<false, false>(graph, max_candidates, rng, &mut CandidateWorkspace::default(), cap_multiplier).0
     }
 
     pub(crate) fn build_from_graph_profiled(
         graph: &mut NeighborHeap,
         max_candidates: usize,
         rng: &mut FastRng,
+        cap_multiplier: f32,
     ) -> (Self, CandidateBuildStats) {
-        Self::build_from_graph_impl::<true, false>(graph, max_candidates, rng, &mut CandidateWorkspace::default())
+        Self::build_from_graph_impl::<true, false>(graph, max_candidates, rng, &mut CandidateWorkspace::default(), cap_multiplier)
     }
 
     #[cfg(any(feature = "candidate-workspace", test))]
@@ -208,8 +298,9 @@ impl CandidateSets {
         max_candidates: usize,
         rng: &mut FastRng,
         workspace: &mut CandidateWorkspace,
+        cap_multiplier: f32,
     ) -> (Self, CandidateBuildStats) {
-        Self::build_from_graph_impl::<true, true>(graph, max_candidates, rng, workspace)
+        Self::build_from_graph_impl::<true, true>(graph, max_candidates, rng, workspace, cap_multiplier)
     }
 
     fn build_from_graph_impl<const PROFILE: bool, const REUSE: bool>(
@@ -217,6 +308,7 @@ impl CandidateSets {
         max_candidates: usize,
         rng: &mut FastRng,
         workspace: &mut CandidateWorkspace,
+        cap_multiplier: f32,
     ) -> (Self, CandidateBuildStats) {
         let n_vertices = graph.n_points;
         let n_threads = rayon::current_num_threads().max(1);
@@ -226,15 +318,30 @@ impl CandidateSets {
             return blocked::build::<PROFILE, REUSE>(graph, max_candidates, rng, workspace);
         }
 
+        // The cap draws its seed only when enabled, so uncapped builds keep
+        // their RNG stream.
+        let started = Instant::now();
+        let cap = (cap_multiplier > 0.0 && max_candidates > 0).then(|| {
+            CandidateCap::new(graph, cap_multiplier as f64 * max_candidates as f64, rng.next_u64())
+        });
+        let occurrence_seconds = if cap.is_some() { started.elapsed().as_secs_f64() } else { 0.0 };
+        let cap = cap.as_ref();
+
         // Use the parallel version if we have enough vertices
-        if n_vertices >= 256 && n_threads > 1 {
+        let (candidates, mut stats) = if n_vertices >= 256 && n_threads > 1 {
             #[cfg(feature = "active-candidates")]
-            return Self::build_from_graph_parallel_active::<PROFILE, REUSE>(graph, max_candidates, rng, n_threads, workspace);
+            {
+                Self::build_from_graph_parallel_active::<PROFILE, REUSE>(graph, max_candidates, rng, n_threads, workspace, cap)
+            }
             #[cfg(not(feature = "active-candidates"))]
-            Self::build_from_graph_parallel::<PROFILE, REUSE>(graph, max_candidates, rng, n_threads, workspace)
+            {
+                Self::build_from_graph_parallel::<PROFILE, REUSE>(graph, max_candidates, rng, n_threads, workspace, cap)
+            }
         } else {
-            Self::build_from_graph_sequential::<PROFILE, REUSE>(graph, max_candidates, rng, workspace)
-        }
+            Self::build_from_graph_sequential::<PROFILE, REUSE>(graph, max_candidates, rng, workspace, cap)
+        };
+        stats.occurrence_seconds = occurrence_seconds;
+        (candidates, stats)
     }
 
     /// Sequential version of candidate building.
@@ -243,6 +350,7 @@ impl CandidateSets {
         max_candidates: usize,
         rng: &mut FastRng,
         workspace: &mut CandidateWorkspace,
+        cap: Option<&CandidateCap>,
     ) -> (Self, CandidateBuildStats) {
         let mut stats = CandidateBuildStats::default();
         let started = PROFILE.then(Instant::now);
@@ -272,16 +380,20 @@ impl CandidateSets {
                 let neighbor_idx = neighbor as usize;
                 let is_new = graph.flags[row_start + j] != 0;
                 let priority = rng.next_float();
+                let keep_forward = !is_new || cap.map_or(true, |cap| cap.keep(i, neighbor_idx));
+                let keep_reverse = !is_new || cap.map_or(true, |cap| cap.keep(neighbor_idx, i));
 
                 // Add forward edge (i -> neighbor) - neighbor is candidate for i
                 let offset_i = i * max_candidates;
                 if is_new {
-                    checked_heap_push_flat(
-                        &mut new_priority[offset_i..offset_i + max_candidates],
-                        &mut new_indices[offset_i..offset_i + max_candidates],
-                        priority,
-                        neighbor,
-                    );
+                    if keep_forward {
+                        checked_heap_push_flat(
+                            &mut new_priority[offset_i..offset_i + max_candidates],
+                            &mut new_indices[offset_i..offset_i + max_candidates],
+                            priority,
+                            neighbor,
+                        );
+                    }
                 } else {
                     checked_heap_push_flat(
                         &mut old_priority[offset_i..offset_i + max_candidates],
@@ -295,12 +407,14 @@ impl CandidateSets {
                 let reverse_priority = rng.next_float();
                 let offset_n = neighbor_idx * max_candidates;
                 if is_new {
-                    checked_heap_push_flat(
-                        &mut new_priority[offset_n..offset_n + max_candidates],
-                        &mut new_indices[offset_n..offset_n + max_candidates],
-                        reverse_priority,
-                        i as i32,
-                    );
+                    if keep_reverse {
+                        checked_heap_push_flat(
+                            &mut new_priority[offset_n..offset_n + max_candidates],
+                            &mut new_indices[offset_n..offset_n + max_candidates],
+                            reverse_priority,
+                            i as i32,
+                        );
+                    }
                 } else {
                     checked_heap_push_flat(
                         &mut old_priority[offset_n..offset_n + max_candidates],
@@ -315,7 +429,7 @@ impl CandidateSets {
         stats.forward_seconds = started.map_or(0.0, |time| time.elapsed().as_secs_f64());
         let started = PROFILE.then(Instant::now);
         // Mark neighbors that appear in new_candidates as old (flag=0) in the graph
-        Self::mark_old_flags(graph, &new_indices, max_candidates);
+        Self::mark_old_flags(graph, &new_indices, max_candidates, cap);
         stats.mark_seconds = started.map_or(0.0, |time| time.elapsed().as_secs_f64());
         let started = PROFILE.then(Instant::now);
         if REUSE {
@@ -349,6 +463,7 @@ impl CandidateSets {
         rng: &mut FastRng,
         n_threads: usize,
         workspace: &mut CandidateWorkspace,
+        cap: Option<&CandidateCap>,
     ) -> (Self, CandidateBuildStats) {
         let mut stats = CandidateBuildStats::default();
         let started = PROFILE.then(Instant::now);
@@ -411,10 +526,14 @@ impl CandidateSets {
                         let neighbor_idx = neighbor as usize;
                         let is_new = graph_flags[flat_idx] != 0;
                         let priority = local_rng.next_float();
+                        let keep_forward = !is_new || cap.map_or(true, |cap| cap.keep(i, neighbor_idx));
+                        let keep_reverse = !is_new || cap.map_or(true, |cap| cap.keep(neighbor_idx, i));
 
                         // Forward edge: push (neighbor) as candidate for vertex i
                         let offset = i * max_candidates;
-                        if is_new {
+                        if !keep_forward {
+                            // dropped by the candidate cap
+                        } else if is_new {
                             unsafe {
                                 let pri = std::slice::from_raw_parts_mut(
                                     new_pri_ptr.add(offset),
@@ -443,7 +562,7 @@ impl CandidateSets {
                         // Reverse edge: push (i) as candidate for vertex neighbor
                         // Bucket by which block the neighbor belongs to
                         let dest_block = neighbor_idx / block_size;
-                        if dest_block < n_threads {
+                        if dest_block < n_threads && keep_reverse {
                             if dest_block == thread_idx {
                                 // Neighbor is in our own block - handle directly
                                 let n_offset = neighbor_idx * max_candidates;
@@ -544,7 +663,7 @@ impl CandidateSets {
         stats.reverse_seconds = started.map_or(0.0, |time| time.elapsed().as_secs_f64());
         let started = PROFILE.then(Instant::now);
         // Mark neighbors that appear in new_candidates as old (flag=0) in the graph
-        Self::mark_old_flags(graph, &new_indices, max_candidates);
+        Self::mark_old_flags(graph, &new_indices, max_candidates, cap);
         stats.mark_seconds = started.map_or(0.0, |time| time.elapsed().as_secs_f64());
         let started = PROFILE.then(Instant::now);
         drop(reverse_buckets);
@@ -578,6 +697,7 @@ impl CandidateSets {
         rng: &mut FastRng,
         n_threads: usize,
         workspace: &mut CandidateWorkspace,
+        cap: Option<&CandidateCap>,
     ) -> (Self, CandidateBuildStats) {
         let mut stats = CandidateBuildStats::default();
         let started = PROFILE.then(Instant::now);
@@ -623,11 +743,12 @@ impl CandidateSets {
                         continue;
                     }
                     // SAFETY: rows in [block_start, block_end) are written only by this thread.
-                    if source_active {
+                    let neighbor_idx = neighbor as usize;
+                    let capped = want_new && cap.is_some();
+                    if source_active && (!capped || cap.is_some_and(|cap| cap.keep(i, neighbor_idx))) {
                         unsafe { heaps.push(i, priority, neighbor) };
                     }
-                    let neighbor_idx = neighbor as usize;
-                    if !active(neighbor_idx) {
+                    if !active(neighbor_idx) || (capped && !cap.is_some_and(|cap| cap.keep(neighbor_idx, i))) {
                         continue;
                     }
                     let dest_block = neighbor_idx / block_size;
@@ -687,7 +808,7 @@ impl CandidateSets {
         stats.reverse_seconds = reverse_seconds;
 
         let started = PROFILE.then(Instant::now);
-        Self::mark_old_flags(graph, &new_indices, max_candidates);
+        Self::mark_old_flags(graph, &new_indices, max_candidates, cap);
         stats.mark_seconds = started.map_or(0.0, |time| time.elapsed().as_secs_f64());
         let started = PROFILE.then(Instant::now);
         drop(old_buckets);
@@ -710,8 +831,9 @@ impl CandidateSets {
         }, stats)
     }
 
-    /// Mark flags in graph as old for neighbors that appear in new_indices.
-    fn mark_old_flags(graph: &mut NeighborHeap, new_indices: &[i32], max_candidates: usize) {
+    /// Mark flags in graph as old for neighbors that appear in new_indices,
+    /// and for new entries the candidate cap dropped (they are not retried).
+    fn mark_old_flags(graph: &mut NeighborHeap, new_indices: &[i32], max_candidates: usize, cap: Option<&CandidateCap>) {
         let n_vertices = graph.n_points;
         let k = graph.k;
         let n_threads = rayon::current_num_threads().max(1);
@@ -725,6 +847,10 @@ impl CandidateSets {
                 for j in 0..k {
                     let neighbor = graph.indices[row_offset + j];
                     if neighbor < 0 || graph.flags[row_offset + j] == 0 {
+                        continue;
+                    }
+                    if cap.is_some_and(|cap| !cap.keep(i, neighbor as usize)) {
+                        graph.flags[row_offset + j] = 0;
                         continue;
                     }
 
@@ -761,6 +887,12 @@ impl CandidateSets {
                         if unsafe { *flags_ptr.add(row_offset + j) } == 0 {
                             continue;
                         }
+                        if cap.is_some_and(|cap| !cap.keep(i, neighbor as usize)) {
+                            unsafe {
+                                *flags_ptr.add(row_offset + j) = 0;
+                            }
+                            continue;
+                        }
 
                         for nc_idx in 0..max_candidates {
                             if new_indices[new_offset + nc_idx] == neighbor {
@@ -774,6 +906,51 @@ impl CandidateSets {
                 }
             });
         }
+    }
+
+    /// Local-join pairs these candidates generate: per vertex, nn(nn-1)/2 new-new
+    /// plus nn*no new-old pairs.
+    pub fn join_pairs(&self) -> usize {
+        let width = self.max_candidates.max(1);
+        self.new_indices
+            .par_chunks(width)
+            .zip(self.old_indices.par_chunks(width))
+            .map(|(new, old)| {
+                let n_new = new.iter().filter(|&&x| x >= 0).count();
+                if n_new == 0 {
+                    return 0;
+                }
+                let n_old = old.iter().filter(|&&x| x >= 0).count();
+                n_new * (n_new - 1) / 2 + n_new * n_old
+            })
+            .sum()
+    }
+
+    /// Distinct unordered pairs among [`join_pairs`](Self::join_pairs): the
+    /// rest repeat a pair joined at another vertex in the same iteration.
+    /// Diagnostic only (sorts every pair).
+    #[cfg(feature = "bench-internals")]
+    #[doc(hidden)]
+    pub fn distinct_join_pairs(&self) -> usize {
+        let width = self.max_candidates.max(1);
+        let mut pairs: Vec<u64> = self
+            .new_indices
+            .par_chunks(width)
+            .zip(self.old_indices.par_chunks(width))
+            .flat_map_iter(|(new, old)| {
+                let mut row = Vec::new();
+                for (j, &p) in new.iter().enumerate().filter(|(_, &p)| p >= 0) {
+                    for &q in new[j + 1..].iter().chain(old).filter(|&&q| q >= 0 && q != p) {
+                        let (a, b) = if p < q { (p, q) } else { (q, p) };
+                        row.push(((a as u64) << 32) | b as u64);
+                    }
+                }
+                row
+            })
+            .collect();
+        pairs.par_sort_unstable();
+        pairs.dedup();
+        pairs.len()
     }
 
     /// Get total number of new candidates across all vertices.
@@ -1191,7 +1368,7 @@ mod tests {
                         }
                         let fresh = CandidateSets::build_from_graph(&mut fresh_graph, width, &mut fresh_rng);
                         let (reused, _) = CandidateSets::build_from_graph_reusing(
-                            &mut reused_graph, width, &mut reused_rng, &mut workspace,
+                            &mut reused_graph, width, &mut reused_rng, &mut workspace, 0.0,
                         );
                         assert_eq!(fresh.new_indices, reused.new_indices);
                         assert_eq!(fresh.old_indices, reused.old_indices);
@@ -1256,7 +1433,7 @@ mod tests {
                         let mut timed_rng = FastRng::new(42);
                         let plain = CandidateSets::build_from_graph(&mut plain_graph, width, &mut plain_rng);
                         let started = Instant::now();
-                        let (timed, stats) = CandidateSets::build_from_graph_profiled(&mut timed_graph, width, &mut timed_rng);
+                        let (timed, stats) = CandidateSets::build_from_graph_profiled(&mut timed_graph, width, &mut timed_rng, 0.0);
                         let elapsed = started.elapsed().as_secs_f64();
                         assert_eq!(plain.new_indices, timed.new_indices);
                         assert_eq!(plain.old_indices, timed.old_indices);
@@ -1289,30 +1466,33 @@ mod tests {
                             }
                         }
                     }
-                    let mut default_graph = initial.clone();
-                    let mut active_graph = initial;
-                    let mut default_rng = FastRng::new(42);
-                    let mut active_rng = FastRng::new(42);
-                    let mut workspace = CandidateWorkspace::default();
-                    let (expected, _) = CandidateSets::build_from_graph_parallel::<false, false>(
-                        &mut default_graph, width, &mut default_rng, threads, &mut workspace,
-                    );
-                    let (actual, stats) = CandidateSets::build_from_graph_parallel_active::<true, false>(
-                        &mut active_graph, width, &mut active_rng, threads, &mut workspace,
-                    );
-                    assert_eq!(expected.new_indices, actual.new_indices);
-                    assert_eq!(default_graph.flags, active_graph.flags);
-                    assert_eq!(default_rng.next_u64(), active_rng.next_u64());
-                    let mut active = 0;
-                    for vertex in 0..points {
-                        if expected.get_new(vertex).iter().any(|&candidate| candidate >= 0) {
-                            active += 1;
-                            assert_eq!(expected.get_old(vertex), actual.get_old(vertex));
-                        } else {
-                            assert!(actual.get_old(vertex).iter().all(|&candidate| candidate < 0));
+                    for capped in [false, true] {
+                        let cap = capped.then(|| CandidateCap::new(&initial, 0.5 * width as f64, 99));
+                        let mut default_graph = initial.clone();
+                        let mut active_graph = initial.clone();
+                        let mut default_rng = FastRng::new(42);
+                        let mut active_rng = FastRng::new(42);
+                        let mut workspace = CandidateWorkspace::default();
+                        let (expected, _) = CandidateSets::build_from_graph_parallel::<false, false>(
+                            &mut default_graph, width, &mut default_rng, threads, &mut workspace, cap.as_ref(),
+                        );
+                        let (actual, stats) = CandidateSets::build_from_graph_parallel_active::<true, false>(
+                            &mut active_graph, width, &mut active_rng, threads, &mut workspace, cap.as_ref(),
+                        );
+                        assert_eq!(expected.new_indices, actual.new_indices);
+                        assert_eq!(default_graph.flags, active_graph.flags);
+                        assert_eq!(default_rng.next_u64(), active_rng.next_u64());
+                        let mut active = 0;
+                        for vertex in 0..points {
+                            if expected.get_new(vertex).iter().any(|&candidate| candidate >= 0) {
+                                active += 1;
+                                assert_eq!(expected.get_old(vertex), actual.get_old(vertex));
+                            } else {
+                                assert!(actual.get_old(vertex).iter().all(|&candidate| candidate < 0));
+                            }
                         }
+                        assert_eq!(stats.active_vertices, active);
                     }
-                    assert_eq!(stats.active_vertices, active);
                 }
             });
         }
@@ -1398,6 +1578,76 @@ mod tests {
         let new_1 = candidates.get_new(1);
         assert!(new_1.contains(&0));
         assert!(new_1.contains(&2));
+    }
+
+    /// A graph where every row lists `hub` as a new neighbour, plus random new ones.
+    fn hub_graph(points: usize, k: usize, hub: usize) -> NeighborHeap {
+        let mut rng = FastRng::new(7);
+        let mut graph = NeighborHeap::new(points, k);
+        for point in 0..points {
+            if point != hub {
+                graph.checked_flagged_push(point, hub as i32, 0.5, true);
+            }
+            while graph.indices[point * k..(point + 1) * k].contains(&-1) {
+                let neighbor = rng.next_index(points);
+                if neighbor != point {
+                    graph.checked_flagged_push(point, neighbor as i32, 1.0 + rng.next_float(), true);
+                }
+            }
+        }
+        graph
+    }
+
+    #[test]
+    fn new_occurrences_match_reference() {
+        let mut graph = hub_graph(700, 6, 17);
+        for (slot, flag) in graph.flags.iter_mut().enumerate() {
+            *flag = u8::from(slot % 3 != 0);
+        }
+        graph.indices[6 * 3 + 2] = -1;
+        let mut expected = vec![0u32; graph.n_points];
+        for point in 0..graph.n_points {
+            for slot in 0..graph.k {
+                let neighbor = graph.indices[point * graph.k + slot];
+                if neighbor >= 0 && graph.flags[point * graph.k + slot] != 0 {
+                    expected[point] += 1;
+                    expected[neighbor as usize] += 1;
+                }
+            }
+        }
+        let actual: Vec<u32> = count_new_occurrences(&graph).into_iter().map(AtomicU32::into_inner).collect();
+        assert_eq!(actual, expected);
+    }
+
+    // The opt-in blocked builder does not apply the cap.
+    #[cfg(not(feature = "blocked-candidates"))]
+    #[test]
+    fn candidate_cap_limits_new_list_membership() {
+        let (points, k, width, hub, multiplier) = (400, 6, 30, 17, 0.5);
+        let cap = multiplier as f64 * width as f64;
+        for threads in [1, 4] {
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+                let initial = hub_graph(points, k, hub);
+                let mut uncapped_graph = initial.clone();
+                let uncapped = CandidateSets::build_from_graph(&mut uncapped_graph, width, &mut FastRng::new(3));
+                let appearances = |c: &CandidateSets| c.new_indices.iter().filter(|&&x| x == hub as i32).count();
+                assert!(appearances(&uncapped) as f64 > 0.9 * (points - 1) as f64);
+
+                let mut graph = initial.clone();
+                let capped = CandidateSets::build_from_graph_capped(&mut graph, width, &mut FastRng::new(3), multiplier);
+                let kept = appearances(&capped) as f64;
+                assert!((0.5 * cap..=2.0 * cap).contains(&kept), "hub kept in {kept} lists, cap {cap}");
+                // Rows that lost the hub to the cap no longer flag it new.
+                for point in (0..points).filter(|&point| point != hub) {
+                    if !capped.get_new(point).contains(&(hub as i32)) {
+                        let slot = initial.indices[point * k..(point + 1) * k].iter().position(|&x| x == hub as i32).unwrap();
+                        assert_eq!(graph.flags[point * k + slot], 0);
+                    }
+                }
+                // Old candidates are not capped.
+                assert_eq!(capped.old_indices, uncapped.old_indices);
+            });
+        }
     }
 
     #[test]

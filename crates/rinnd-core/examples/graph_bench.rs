@@ -6,7 +6,11 @@
 //! RINND_BLOCKED_CANDIDATES=0 selects the original algorithm at runtime.
 //! RINND_PROGRESSIVE=auto|1|0 sets whether early phases run on 8-bit codes
 //! (default auto); RINND_CODE_TREES=1|0 whether the forest splits 8-bit codes
-//! (default 1); RINND_N_TREES the forest size (default the builder's).
+//! (default 1); RINND_N_TREES the forest size (default the builder's);
+//! RINND_CANDIDATE_CAP the candidate cap multiplier (default 0: no cap);
+//! RINND_ONE_SIDED=1 one-sided local-join updates (default 0);
+//! RINND_STRIPED_OWNERS=1 hashed-stripe vertex ownership for update
+//! application (default 0: contiguous blocks).
 
 use rinnd_core::distance::SquaredEuclidean;
 use rinnd_core::index::NNDescentBuilder;
@@ -40,6 +44,9 @@ fn main() {
         .random_seed(seed)
         .progressive_build(progressive)
         .code_trees(code_trees);
+    let cap: f32 = std::env::var("RINND_CANDIDATE_CAP").map_or(0.0, |v| v.parse().expect("RINND_CANDIDATE_CAP must be a number"));
+    let one_sided = std::env::var("RINND_ONE_SIDED").is_ok_and(|v| v == "1");
+    builder = builder.candidate_cap_multiplier(cap).one_sided_updates(one_sided);
     if let Ok(trees) = std::env::var("RINND_N_TREES") {
         builder = builder.n_trees(trees.parse().expect("RINND_N_TREES must be an integer"));
     }
@@ -61,12 +68,15 @@ fn main() {
         "{{\"forest_mode\":\"{}\",\"cand_mode\":\"{}\",\"n\":{},\"dim\":{},\"k\":{},\"seed\":{},\"wall\":{:.4},\
 \"forest\":{:.4},\"leaf_init\":{:.4},\"candidates\":{:.4},\"cand_init\":{:.4},\"cand_forward\":{:.4},\"cand_reverse\":{:.4},\
 \"cand_mark\":{:.4},\"generation\":{:.4},\"application\":{:.4},\"iters\":{},\"updates\":{:?},\
+\"cap\":{},\"one_sided\":{},\"cand_occurrence\":{:.4},\"join_pairs\":{:?},\"emitted_updates\":{:?},\"distinct_join_pairs\":{:?},\"apply_imbalance\":{:?},\"striped_owners\":\"{}\",\
 \"progressive\":\"{:?}\",\"code_trees\":{},\"code\":{:.4},\"approx_iters\":{},\"rescore\":{:.4},\"generation_per_iter\":{:?}}}",
         forest, std::env::var("RINND_BLOCKED_CANDIDATES").unwrap_or_else(|_| "default".into()),
         n, dim, k, seed, wall, s.forest_seconds, s.leaf_initialization_seconds, sum(&s.candidate_seconds),
         phase(|p| p.initialization_seconds), phase(|p| p.forward_seconds), phase(|p| p.reverse_seconds),
         phase(|p| p.mark_seconds), sum(&s.update_generation_seconds), sum(&s.update_application_seconds),
-        s.updates.len(), s.updates, progressive, code_trees, s.code_seconds, s.approximate_iterations, s.rescore_seconds,
+        s.updates.len(), s.updates, cap, one_sided, phase(|p| p.occurrence_seconds), s.join_pairs, s.emitted_updates, s.distinct_join_pairs,
+        s.apply_imbalance.iter().map(|v| (v * 100.0).round() / 100.0).collect::<Vec<_>>(),
+        std::env::var("RINND_STRIPED_OWNERS").unwrap_or_else(|_| "0".into()), progressive, code_trees, s.code_seconds, s.approximate_iterations, s.rescore_seconds,
         s.update_generation_seconds.iter().map(|t| (t * 100.0).round() / 100.0).collect::<Vec<_>>(),
     );
 }

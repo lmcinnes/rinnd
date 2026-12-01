@@ -6,6 +6,39 @@ Graph delivery and single-query throughput are separate workloads. The current
 priority is full-corpus graph delivery, especially for large datasets; query timing
 is not an adoption gate for lossless construction changes with identical graphs.
 
+## Leaf-join update routing (2026-12-01)
+
+The last part of lmcinnes/pynndescent#309, for the RP-forest leaf join, which
+initializes the graph (12-20% of a build):
+
+- **Owner buckets (always on).** Each producer thread writes its leaf updates
+  into per-owner buckets (reused across leaf blocks), so an owner reads only the
+  updates for its vertices; before, every owner scanned every thread's updates.
+- **One-sided leaf updates** (with `one_sided_updates`). A leaf update only goes
+  to the endpoints whose threshold it beats, written `(target, !other, d)`.
+
+Both keep each vertex's updates in producer order, so graphs are identical
+(tested against the ordered reference at 1-8 threads, and one-sided on/off for
+exact and progressive builds; byte-identical output on yi and imagenet; recall
+deltas exactly 0).
+
+Interleaved A/B of the binaries before and after (8 threads, 3 seeds x 2
+replicates). The host was heavily loaded (load average 15-18), with occasional
+3-5 s spikes, so paired medians are reported rather than mean ± CI:
+
+| dataset | default flags: leaf init | default flags: wall | cap 1.5 + one-sided + striped: leaf init | cap 1.5 + one-sided + striped: wall |
+|---|---|---|---|---|
+| yi | 0.63 → 0.56 s (-12.0%) | -1.9% | 0.56 → 0.50 s (-10.7%) | -1.7% |
+| yandex | 3.76 → 3.21 s (-14.7%) | -1.9% | 3.36 → 2.98 s (-11.3%) | -1.6% |
+| imagenet-clip | 5.50 → 5.46 s (-0.9%) | +0.6% | 4.63 → 4.17 s (-10.1%) | -0.7% |
+| arxiv | 5.90 → 5.24 s (-11.1%) | -2.2% | 5.27 → 4.93 s (-6.8%) | -0.6% |
+| agnews | 3.60 → 3.33 s (-7.9%) | -0.5% | 3.29 → 3.13 s (-4.5%) | -0.5% |
+
+Leaf init was faster in 58 of 60 paired runs. With contiguous block ownership on
+class-sorted imagenet, leaf updates already mostly stay within one owner, so
+bucketing alone gains nothing there. Whole-build effects are about 0.5-2%,
+within this run's noise on the larger datasets.
+
 ## Striped vertex ownership (2026-12-01, opt-in via `RINND_STRIPED_OWNERS=1`)
 
 Update application and leaf-join application are done by the thread owning

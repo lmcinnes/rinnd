@@ -1,18 +1,18 @@
 [package]
 name = "rinnd-simd"
-description = "SIMD kernels for rinnd-core"
+description = "SIMD distance kernels for rinnd"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+readme = "README.md"
+keywords = ["nearest-neighbor", "nn-descent", "knn", "ann", "simd"]
+categories = ["algorithms", "science"]
 
 [features]
 default = []
-
-[dependencies]
-bytemuck = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }

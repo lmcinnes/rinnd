@@ -1,0 +1,80 @@
+name: "Publish release to crates.io"
+
+on:
+  push:
+    tags:
+      # Publish on version tags, e.g. crates-0.5.2 or crates-0.5.2-alpha.1
+      - "crates-[0-9]+.[0-9]+.[0-9]+"
+      - "crates-[0-9]+.[0-9]+.[0-9]+-[a-z]+.[0-9]+"
+
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  tests:
+    uses: ./.github/workflows/run-tests.yml
+    permissions:
+      contents: read
+
+  check-version:
+    needs:
+      - tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@599c45df1a24c1c63ae1129a7e59f46654b8fb66 # 1.89.0
+
+      - name: Check tag matches crate versions
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#crates-}"
+          for crate in rinnd-core rinnd-simd; do
+            CRATE_VERSION="$(cargo metadata --locked --no-deps --format-version 1 \
+              | python3 -c "import json, sys; print(next(p['version'] for p in json.load(sys.stdin)['packages'] if p['name'] == '${crate}'))")"
+            if [ "$TAG_VERSION" != "$CRATE_VERSION" ]; then
+              echo "Version in git tag is ${TAG_VERSION} but ${crate} has version ${CRATE_VERSION}!"
+              exit 1
+            fi
+          done
+
+      - name: Verify packages
+        run: cargo package --locked -p rinnd-core -p rinnd-simd
+
+  publish:
+    needs:
+      - check-version
+    runs-on: ubuntu-latest
+    environment:
+      name: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@599c45df1a24c1c63ae1129a7e59f46654b8fb66 # 1.89.0
+
+      - name: Authenticate with crates.io
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish
+        # Stable cargo 1.89 only accepts a single -p for publish; the crates are independent.
+        run: |
+          cargo publish --locked -p rinnd-core
+          cargo publish --locked -p rinnd-simd
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

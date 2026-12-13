@@ -1,6 +1,7 @@
 [package]
 name = "rinnd"
 description = "Python bindings for RINND"
+publish = false
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

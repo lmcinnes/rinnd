@@ -22,6 +22,7 @@ active-candidates = ["rinnd-core/active-candidates"]
 blocked-candidates = ["rinnd-core/blocked-candidates"]
 hybrid-forest = ["rinnd-core/hybrid-forest"]
 tiled-leaves = ["rinnd-core/tiled-leaves"]
+x86-tiles = ["rinnd-core/x86-tiles"]
 generation-prefetch = ["rinnd-core/generation-prefetch"]
 
 [dependencies]

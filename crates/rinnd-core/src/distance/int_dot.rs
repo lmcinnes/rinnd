@@ -11,6 +11,9 @@
 //! can use SDOT for SQ4 scoring and both SQ4 and centered SQ8 build tiles. Other cases
 //! use a portable loop, compiled for AVX2 where available.
 
+#[cfg(all(target_arch = "x86_64", any(test, feature = "bench-internals", feature = "x86-tiles")))]
+mod tiles256;
+
 /// Bytes per cache line, the unit of code row storage.
 pub const LINE: usize = 64;
 
@@ -132,6 +135,53 @@ impl Kernel {
         }
         Kernel::Portable
     }
+
+    /// Number of independent queries that fit alongside the four targets.
+    pub(crate) fn tile_rows(self) -> usize {
+        match self {
+            #[cfg(target_arch = "aarch64")]
+            Kernel::NeonDot => 4,
+            Kernel::Vnni => 4,
+            Kernel::Avx2 => 2,
+            Kernel::Portable => 0,
+        }
+    }
+}
+
+/// Capability token for safe tile dispatch. Only CPU detection constructs
+/// a non-portable value. Rust folds statically enabled feature checks to true.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DetectedKernel {
+    kernel: Kernel,
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "bench-internals", feature = "x86-tiles")))]
+    avx_vnni: bool,
+}
+
+impl DetectedKernel {
+    pub(crate) fn detect() -> Self {
+        let kernel = Kernel::detect();
+        Self {
+            kernel,
+            #[cfg(all(target_arch = "x86_64", any(test, feature = "bench-internals", feature = "x86-tiles")))]
+            avx_vnni: kernel == Kernel::Avx2 && is_x86_feature_detected!("avxvnni"),
+        }
+    }
+
+    pub(crate) fn kernel(self) -> Kernel {
+        self.kernel
+    }
+
+    pub(crate) fn tile_name(self) -> &'static str {
+        match self.kernel {
+            #[cfg(target_arch = "aarch64")]
+            Kernel::NeonDot => "neon-dotprod",
+            Kernel::Vnni => "avx512vnni",
+            #[cfg(all(target_arch = "x86_64", any(test, feature = "bench-internals", feature = "x86-tiles")))]
+            Kernel::Avx2 if self.avx_vnni => "avxvnni",
+            Kernel::Avx2 => "avx2",
+            Kernel::Portable => "portable",
+        }
+    }
 }
 
 /// `sum_t row[t] * weights[t]` for 8-bit codes (`weights.len() == row.len()`).
@@ -163,22 +213,30 @@ pub fn dot4_u8(kernel: Kernel, rows: [&[u8]; 4], weights: &[i8]) -> [i32; 4] {
 /// on Arm. Other implementations multiply unsigned codes directly.
 #[inline]
 pub(crate) fn build_tile<const M: usize>(
-    kernel: Kernel, rows: [&[u8]; 4], weights: [&[i8]; M], _bias: [i32; M],
+    kernel: DetectedKernel, rows: [&[u8]; 4], weights: [&[i8]; M], _bias: [i32; M],
 ) -> [[i32; 4]; M] {
     let n = rows[0].len();
     assert!(n % LINE == 0 && rows.iter().all(|row| row.len() == n)
         && weights.iter().all(|w| w.len() == n));
-    match kernel {
+    match kernel.kernel {
         #[cfg(target_arch = "aarch64")]
-        Kernel::NeonDot if std::arch::is_aarch64_feature_detected!("dotprod") => {
-            // SAFETY: checked CPU support and lengths of all inputs above.
+        Kernel::NeonDot => {
+            // SAFETY: DetectedKernel guarantees dotprod and all lengths were checked.
             unsafe { dotprod_tile(rows, weights, _bias, n) }
         }
         #[cfg(target_arch = "x86_64")]
-        Kernel::Vnni if is_x86_feature_detected!("avx512vnni")
-            && is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512f") => {
-            // SAFETY: checked CPU support and full 64-byte blocks above.
+        Kernel::Vnni => {
+            // SAFETY: DetectedKernel guarantees CPU support, rows span whole lines.
             unsafe { vnni::tile(rows, weights, n) }
+        }
+        #[cfg(all(target_arch = "x86_64", any(test, feature = "bench-internals", feature = "x86-tiles")))]
+        Kernel::Avx2 if M <= 2 => {
+            // SAFETY: DetectedKernel guarantees CPU support, rows span whole lines.
+            if kernel.avx_vnni {
+                unsafe { tiles256::avxvnni_tile(rows, weights, n) }
+            } else {
+                unsafe { tiles256::avx2_tile(rows, weights, n) }
+            }
         }
         _ => weights.map(|w| rows.map(|row| portable_dot_u8(row, w))),
     }
@@ -212,22 +270,30 @@ unsafe fn dotprod_tile<const M: usize>(
 /// once per column and reuse it across every query in the strip.
 #[inline]
 pub(crate) fn build_tile_u4<const M: usize>(
-    kernel: Kernel, rows: [&[u8]; 4], weights: [&[i8]; M],
+    kernel: DetectedKernel, rows: [&[u8]; 4], weights: [&[i8]; M],
 ) -> [[i32; 4]; M] {
     let n = rows[0].len();
     assert!(n % LINE == 0 && rows.iter().all(|row| row.len() == n)
         && weights.iter().all(|w| w.len() == 2 * n));
-    match kernel {
+    match kernel.kernel {
         #[cfg(target_arch = "aarch64")]
-        Kernel::NeonDot if std::arch::is_aarch64_feature_detected!("dotprod") => {
-            // SAFETY: complete 16-byte blocks in both planes, CPU checked above.
+        Kernel::NeonDot => {
+            // SAFETY: complete 16-byte blocks in both planes, CPU verified at detection.
             unsafe { dotprod_tile_u4(rows, weights, n) }
         }
         #[cfg(target_arch = "x86_64")]
-        Kernel::Vnni if is_x86_feature_detected!("avx512vnni")
-            && is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512f") => {
-            // SAFETY: same checks for complete 64-byte blocks on VNNI.
+        Kernel::Vnni => {
+            // SAFETY: DetectedKernel guarantees VNNI, rows span whole lines.
             unsafe { vnni::tile_u4(rows, weights, n) }
+        }
+        #[cfg(all(target_arch = "x86_64", any(test, feature = "bench-internals", feature = "x86-tiles")))]
+        Kernel::Avx2 if M <= 2 => {
+            // SAFETY: each plane and code row spans n bytes, CPU verified at detection.
+            if kernel.avx_vnni {
+                unsafe { tiles256::avxvnni_tile_u4(rows, weights, n) }
+            } else {
+                unsafe { tiles256::avx2_tile_u4(rows, weights, n) }
+            }
         }
         _ => weights.map(|w| rows.map(|row| portable_dot_u4(row, w))),
     }
@@ -531,6 +597,47 @@ mod tests {
     use crate::rng::FastRng;
 
     #[test]
+    fn strip_height_matches_the_register_file() {
+        for (kernel, height) in [(Kernel::Portable, 0), (Kernel::Avx2, 2), (Kernel::Vnni, 4)] {
+            assert_eq!(kernel.tile_rows(), height);
+        }
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(Kernel::NeonDot.tile_rows(), 4);
+    }
+
+    // Exercise the 256-bit paths even when the host normally selects AVX-512.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn narrow_tiles_match_full_range_products() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for n in [64, 128, 192, 384, 2112] {
+            let codes = random_bytes(4 * n, 41);
+            let weights = random_bytes(4 * n, 42);
+            let full = vec![255; n];
+            let negative = vec![-128; 2 * n];
+            let mut rows = std::array::from_fn(|j| &codes.as_slice()[j * n..(j + 1) * n]);
+            rows[0] = &full;
+            let w4 = [negative.as_slice(), &weights.as_i8_slice()[..2 * n]];
+            let w8 = w4.map(|w| &w[..n]);
+            let sq4 = w4.map(|w| rows.map(|r| portable_dot_u4(r, w)));
+            let sq8 = w8.map(|w| rows.map(|r| portable_dot_u8(r, w)));
+            // SAFETY: CPU support checked above, full blocks in all inputs.
+            unsafe {
+                assert_eq!(tiles256::avx2_tile(rows, w8, n), sq8);
+                assert_eq!(tiles256::avx2_tile_u4(rows, w4, n), sq4);
+                assert_eq!(tiles256::avx2_tile(rows, [w8[1]], n), [sq8[1]]);
+                if is_x86_feature_detected!("avxvnni") {
+                    assert_eq!(tiles256::avxvnni_tile(rows, w8, n), sq8);
+                    assert_eq!(tiles256::avxvnni_tile_u4(rows, w4, n), sq4);
+                    assert_eq!(tiles256::avxvnni_tile(rows, [w8[1]], n), [sq8[1]]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn sq4_tiles_preserve_both_nibble_planes() {
         for n in [64, 128, 384, 1024, 2112] {
             let bytes = random_bytes(n * 12, 78);
@@ -545,7 +652,8 @@ mod tests {
             rows[2] = &high;
             weights[3] = &extremes;
             let expected = weights.map(|w| rows.map(|row| portable_dot_u4(row, w)));
-            for kernel in [Kernel::Portable, Kernel::detect()] {
+            let cpu = DetectedKernel::detect();
+            for kernel in [DetectedKernel { kernel: Kernel::Portable, ..cpu }, cpu] {
                 assert_eq!(build_tile_u4(kernel, rows, weights), expected);
                 assert_eq!(build_tile_u4(kernel, rows, [weights[2], weights[3]]), [expected[2], expected[3]]);
             }
@@ -564,7 +672,8 @@ mod tests {
             w[1] = &min;
             let bias = w.map(|w| w.iter().map(|&v| v as i32).sum::<i32>() * 128);
             let expected = w.map(|w| rows.map(|r| portable_dot_u8(r, w)));
-            for kernel in [Kernel::Portable, Kernel::detect()] {
+            let cpu = DetectedKernel::detect();
+            for kernel in [DetectedKernel { kernel: Kernel::Portable, ..cpu }, cpu] {
                 assert_eq!(build_tile(kernel, rows, w, bias), expected);
                 assert_eq!(build_tile(kernel, rows, [w[1], w[3]], [bias[1], bias[3]]), [expected[1], expected[3]]);
                 assert_eq!(build_tile(kernel, rows, [w[1]], [bias[1]]), [expected[1]]);

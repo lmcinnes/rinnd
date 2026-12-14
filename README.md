@@ -337,6 +337,24 @@ codes for splits. With float32 construction it can still use SQ8 for splits
 from 128 features up. For datasets with at most `k + 1` points, construction
 skips the progressive stage.
 
+For **graph-only** progressive builds below 512 features with at least
+three iterations, the sampler gives new candidates one chance in each
+of the first two rounds. Retries resume after that. SQ4 refreshes the
+three nearest rescored edges and uses ordinary float convergence.
+SQ8 uses the adaptive handoff described below. If it switches in
+the first two rounds with fewer insertions than points in the last
+round, it also refreshes up to three edges per row to start float
+refinement. The [five-dataset
+comparison](benchmarks/precision-policy.md) measured both schedules.
+
+Select the construction precision with `progressive_build` as before.
+The automatic precision threshold and searchable index defaults are
+unchanged. Pass `initial_single_pass_rounds=0` or `adaptive_handoff=False`
+to restore ordinary retries in graph-only builds. Explicit single-pass
+or adaptive settings take precedence. Check `build_stats["initial_single_pass_rounds"]`
+and `build_stats["adaptive_handoff"]` for the selected schedule.
+`build_stats["rescore_refresh"]` reports the edge refresh limit.
+
 SQ4 is experimental. It packs two features per byte, with signed 8-bit
 query weights prepared once per row. Below 512 features it switches to
 float32 after at most two approximate iterations. Wider builds stay on
@@ -358,9 +376,21 @@ ids, distances = index.neighbor_graph
 The default parallel builder skips empty old-candidate lists in the first
 round. On Arm with dot-product support, progressive SQ8 and SQ4 builds
 score dense local joins in 4×4 tiles. These optimizations preserve update order.
+On x86-64, the experimental Cargo feature `x86-tiles` selects 4×4 for
+AVX-512 VNNI, 2×4 for AVX-VNNI or AVX2, and ordinary scoring elsewhere.
+The AVX2 SQ4 kernel handles the four columns in two pairs. Check
+`build_stats["join_tile_kernel"]` and `build_stats["join_tile_rows"]`
+to see the selected path. See [hardware dispatch and validation](benchmarks/x86-tiles.md).
 
-By default, new neighbors missed by the candidate sampler can be tried
-again in the next iteration. To reduce work on wide heaps, try
+On AArch64 with NEON, exact local joins can also score four queries
+against two targets at a time for squared Euclidean and pre-normalized
+cosine or dot distances. The kernel uses 64–512 features and candidate
+lists up to width 60. Each SIMD lane follows the original FP32 addition
+order. This helps short SQ4 builds that switch to exact scoring while
+many edges are still new. See the [update generation measurements](benchmarks/sq4-generation.md).
+
+With ordinary sampling, new neighbors missed by the candidate sampler
+can be tried again in the next iteration. To reduce work on wide heaps, try
 `single_pass_candidates=True`. Each edge gets one round
 as a new candidate. The sampler favors reverse edges to give less
 frequently nominated points more chances to participate. With this option,
@@ -369,15 +399,15 @@ features. On these short builds, SQ8 halves the candidate limit during
 float refinement. SQ4 keeps the full limit and marks the three closest
 rescored neighbors new for the first float pass.
 
-For a shorter experiment, `initial_single_pass_rounds=2` applies that
+The setting `initial_single_pass_rounds=2` applies that
 sampling rule only during the first two iterations. Later iterations
 resume retries. SQ8 keeps its usual precision schedule and full float
 candidate width. Short SQ4 builds refresh the three nearest edges at
 rescore. This setting and `single_pass_candidates=True` are mutually
 exclusive. See the [join and single-query benchmarks](benchmarks/sq4-joins.md).
 
-For short vectors, try `progressive_build="sq8", adaptive_handoff=True`
-or the same option with `"sq4"`. This experimental policy controls its
+For searchable indexes, try `progressive_build="sq8", adaptive_handoff=True`
+or the same option with `"sq4"`. The adaptive policy controls its
 own first two sampling rounds. SQ8 checks how often FP32 rescoring
 changes the top neighbors in a small sample of heaps. Both precisions
 use successful insertions to decide how long to refine. The option
@@ -387,8 +417,8 @@ settings at their defaults. The [adaptive handoff study](benchmarks/adaptive-han
 reports graph and query recall separately.
 
 A separate option, `candidate_cap_multiplier=1.5`, samples frequent
-points less often using per-iteration occurrence counts. All sampling
-options can change recall and are off by default. On GloVe, single-pass SQ8 lost
+points less often using per-iteration occurrence counts. It is off by
+default. On GloVe, all-round single-pass SQ8 lost
 11.45 percentage points of graph recall@30. Check graph and query recall
 on representative data before enabling it. See the
 [VIBE results](benchmarks/vibe-joins.md).
@@ -455,6 +485,38 @@ norm) and pads queries with a zero, so that euclidean order is inner-product
 order; distances are returned as negative inner products. It supports
 quantization (the codes hold the original features) and query samples, but
 not `quantization_dims`, `graph_only` or `neighbor_graph`.
+
+For quantized MIPS search, `mips_entry_points` adds starting points
+outside the selected tree leaf. Each range of the index's physical order
+contributes one point far from the mean of the encoded training data.
+At query time, each group of four points contributes its best scoring
+member to the same search beam. The default is zero. A nonzero count
+must be at most the number of rows. The list costs four bytes per point
+and needs no sample queries.
+
+In the [four-dataset VIBE comparison](benchmarks/vibe-mips.md),
+256 extra candidates improved recall at both k = 10 and k = 100
+on every tested build without a query sample. Try this count first
+when balancing recall and single-query latency. With a query sample,
+the extra starts had much smaller benefits and could slow searches.
+
+For example, the following settings improved recall on
+[VIBE Yi](benchmarks/yi-mips.md) while keeping the faster build.
+Measure on your own queries before adopting them.
+
+```python
+index = rinnd.RINND(
+    data, metric="mips", n_neighbors=30,
+    progressive_build="sq8", adaptive_handoff=True,
+    quantization="sq4", mips_entry_points=1024,
+)
+ids = index.query_one_indices_quantized(
+    query, k=100, epsilon=0.01, candidate_width=200, rerank_width=200,
+)
+```
+
+On Yi, setting both widths to 160 traded some of the recall gain for
+lower latency. That reduction hurt recall on Llama.
 
 ### Search graph options
 

@@ -111,13 +111,18 @@ fn install_in_pool<R: Send>(
 ///     most two iterations. SQ8 halves the candidate limit for refinement.
 ///     SQ4 seeds it with the three closest rescored edges. Experimental,
 ///     may change recall.
-/// adaptive_handoff : bool, default=False
-///     Experimental. With explicit SQ4 or SQ8 on short vectors, sample
+/// adaptive_handoff : bool, optional
+///     With explicit SQ4 or SQ8 on short vectors, sample
 ///     once for two rounds, then adapt the handoff and exact refinement.
-/// initial_single_pass_rounds : int, default=0
-///     Experimental. Give each new edge one sampling round for this many
+///     Default for graph-only SQ8 below 512 dimensions with at least
+///     three iterations. Set False to disable automatic sampling.
+/// initial_single_pass_rounds : int, optional
+///     Give each new edge one sampling round for this many
 ///     initial iterations, then resume retries. Preserves the standard SQ8
 ///     precision schedule. Short SQ4 builds refresh three rescored edges.
+///     Defaults to two for graph-only SQ4 below 512 dimensions with at
+///     least three iterations. Set zero to disable automatic sampling.
+///     Searchable indexes use ordinary retries unless opted in.
 /// candidate_cap_multiplier : float, default=0.0
 ///     Limit the expected number of new lists containing a point to this
 ///     multiple of max_candidates. Zero disables frequency capping.
@@ -131,6 +136,10 @@ fn install_in_pool<R: Send>(
 ///     splitting each node between two of its highest in-degree points
 ///     ("hubs"), as pynndescent does; it also sets the 'tree' vertex order. A
 ///     query sample's tree (``query_sample``) replaces it for searches.
+/// mips_entry_points : int, default=0
+///     For SQ4 or SQ8 MIPS search, score this many peripheral data points
+///     in addition to the hub tree leaf. The best point per four starts
+///     another route in the same beam. Zero keeps tree-only seeding.
 /// search_tree_leaf_budget : int, default=1
 ///     Search tree leaves visited to start a search.
 ///
@@ -215,6 +224,10 @@ trait AnyIndex: Send + Sync {
     fn search_graph_min_distance(&self) -> f32;
     fn export_search_tree(&self) -> Option<FlatTree>;
     fn storage_info(&self) -> (&'static str, usize, usize, usize, f64);
+    #[cfg(feature = "bench-internals")]
+    fn replay_mips_search(&mut self, _bits: u32, _entries: usize) -> PyResult<(f64, f64)> {
+        Err(PyValueError::new_err("requires a quantized MIPS index"))
+    }
     fn quantized_tree_storage_info(&self) -> (usize, usize, usize, usize, usize, usize) {
         (0, 0, 0, 0, 0, 0)
     }
@@ -710,6 +723,7 @@ struct SqOptions {
     clip_quantile: Option<f32>,
     rerank_half: bool,
     dims: Option<ProjectionDims>,
+    mips_entry_points: usize,
 }
 
 /// Search over per-feature affine 8-bit or 4-bit codes with an int8-weighted
@@ -750,7 +764,7 @@ impl<D: Distance<f32> + Send + Sync> QuantizedSqIndex<D> {
             .dims
             .filter(|_| !mips)
             .and_then(|dims| PcaProjection::fit(&index.data, index.dim, dims, 20_000, seed));
-        let codes = match &projection {
+        let mut codes = match &projection {
             Some(projection) => {
                 let projected = projection.project_rows(&index.data);
                 AffineCodes::encode_bits(
@@ -770,6 +784,9 @@ impl<D: Distance<f32> + Send + Sync> QuantizedSqIndex<D> {
                 options.clip_quantile,
             ),
         };
+        if options.mips_entry_points > 0 {
+            codes.set_mips_entry_points(&index.data, index.dim, options.mips_entry_points);
+        }
         let half = options
             .rerank_half
             .then(|| HalfRows::encode_columns(&index.data, index.dim, features, kind));
@@ -932,6 +949,29 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for QuantizedSqIndex<D> {
     fn export_search_tree(&self) -> Option<FlatTree> {
         self.index.export_search_tree()
     }
+    #[cfg(feature = "bench-internals")]
+    fn replay_mips_search(&mut self, bits: u32, entries: usize) -> PyResult<(f64, f64)> {
+        let kind = self.codes.kind();
+        if !matches!(kind, AffineKind::Mips { .. }) || !matches!(bits, 4 | 8)
+            || entries > self.index.n_points
+        {
+            return Err(PyValueError::new_err("expected MIPS, 4 or 8 bits and entries <= n_points"));
+        }
+        let index = &self.index;
+        let mut encode = 0.0;
+        if bits != self.codes.bits {
+            let started = Instant::now();
+            let codes = AffineCodes::encode_columns(
+                &index.data, index.dim, self.features, kind, bits,
+                (bits == 4).then_some(DEFAULT_SQ4_CLIP_QUANTILE),
+            );
+            encode = started.elapsed().as_secs_f64();
+            self.codes = codes;
+        }
+        let started = Instant::now();
+        self.codes.set_mips_entry_points(&index.data, index.dim, entries);
+        Ok((encode, started.elapsed().as_secs_f64()))
+    }
     fn storage_info(&self) -> (&'static str, usize, usize, usize, f64) {
         let projection_bytes = self.projection.as_ref().map_or(0, |projection| {
             projection.projection8.len()
@@ -947,6 +987,7 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for QuantizedSqIndex<D> {
             encoding,
             self.codes.storage_bytes(),
             (self.codes.offsets.len() + self.codes.scales.len()) * std::mem::size_of::<f32>()
+                + std::mem::size_of_val(self.codes.mips_entry_points())
                 + projection_bytes
                 + self.half.as_ref().map_or(0, HalfRows::storage_bytes),
             self.index.retained_fp32_bytes(),
@@ -1085,6 +1126,10 @@ impl AnyIndex for MipsIndex {
     }
     fn storage_info(&self) -> (&'static str, usize, usize, usize, f64) {
         self.inner.storage_info()
+    }
+    #[cfg(feature = "bench-internals")]
+    fn replay_mips_search(&mut self, bits: u32, entries: usize) -> PyResult<(f64, f64)> {
+        self.inner.replay_mips_search(bits, entries)
     }
 }
 
@@ -1282,7 +1327,7 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for AnyIndexWithWorkspace<D> {
 #[pymethods]
 impl PyNNDescent {
     #[new]
-    #[pyo3(signature = (data, metric="euclidean", n_neighbors=30, n_trees=None, search_tree_leaf_budget=1, leaf_size=None, max_candidates=None, n_iters=None, delta=0.001, random_state=None, diversify_prob=1.0, pruning_degree_multiplier=1.5, verbose=false, normalize=false, cosine_distance_mode="log", quantized_candidate_width=0, quantized_rerank_width=0, tree_quantization="none", retain_fp32_data=None, input_normalized=false, graph_only=false, tree_build_strategy="auto", tree_batch_width=6, n_jobs=None, quantization=None, quantization_dims=None, rerank_precision="float32", quantization_clip=None, query_sample=None, query_neighbors=None, query_sample_options=None, diversify_alpha=1.0, vertex_order="tree", progressive_build=None, search_tree_leaf_size=None, single_pass_candidates=false, candidate_cap_multiplier=0.0, initial_single_pass_rounds=0, adaptive_handoff=false))]
+    #[pyo3(signature = (data, metric="euclidean", n_neighbors=30, n_trees=None, search_tree_leaf_budget=1, leaf_size=None, max_candidates=None, n_iters=None, delta=0.001, random_state=None, diversify_prob=1.0, pruning_degree_multiplier=1.5, verbose=false, normalize=false, cosine_distance_mode="log", quantized_candidate_width=0, quantized_rerank_width=0, tree_quantization="none", retain_fp32_data=None, input_normalized=false, graph_only=false, tree_build_strategy="auto", tree_batch_width=6, n_jobs=None, quantization=None, quantization_dims=None, rerank_precision="float32", quantization_clip=None, query_sample=None, query_neighbors=None, query_sample_options=None, diversify_alpha=1.0, vertex_order="tree", progressive_build=None, search_tree_leaf_size=None, single_pass_candidates=false, candidate_cap_multiplier=0.0, initial_single_pass_rounds=None, adaptive_handoff=None, mips_entry_points=0))]
     fn new(
         data: PyReadonlyArray2<f32>,
         metric: &str,
@@ -1321,15 +1366,16 @@ impl PyNNDescent {
         search_tree_leaf_size: Option<usize>,
         single_pass_candidates: bool,
         candidate_cap_multiplier: f32,
-        initial_single_pass_rounds: usize,
-        adaptive_handoff: bool,
+        initial_single_pass_rounds: Option<usize>,
+        adaptive_handoff: Option<bool>,
+        mips_entry_points: usize,
     ) -> PyResult<Self> {
-        if adaptive_handoff && (single_pass_candidates || initial_single_pass_rounds > 0) {
+        if adaptive_handoff == Some(true) && (single_pass_candidates || initial_single_pass_rounds.unwrap_or(0) > 0) {
             return Err(PyValueError::new_err(
                 "adaptive_handoff controls initial sampling and cannot be combined with single_pass_candidates or initial_single_pass_rounds",
             ));
         }
-        if single_pass_candidates && initial_single_pass_rounds > 0 {
+        if single_pass_candidates && initial_single_pass_rounds.unwrap_or(0) > 0 {
             return Err(PyValueError::new_err(
                 "choose either single_pass_candidates or initial_single_pass_rounds",
             ));
@@ -1547,7 +1593,13 @@ impl PyNNDescent {
                 ));
             }
         }
+        if mips_entry_points > 0 && (!mips || bits.is_none() || mips_entry_points > n_points) {
+            return Err(PyValueError::new_err(
+                "mips_entry_points requires metric='mips', quantization='sq4' or 'sq8', and at most one entry per point",
+            ));
+        }
         let sq_options = bits.map(|bits| SqOptions {
+            mips_entry_points,
             bits,
             clip_quantile,
             rerank_half,
@@ -1725,8 +1777,8 @@ impl PyNNDescent {
                 max_candidates,
                 single_pass_candidates,
                 candidate_cap_multiplier,
-                initial_single_pass_rounds,
-                adaptive_handoff,
+                initial_single_pass_rounds.unwrap_or(0),
+                adaptive_handoff.unwrap_or(false),
                 n_iters,
                 delta,
                 random_state.unwrap_or(42),
@@ -2090,6 +2142,15 @@ impl PyNNDescent {
         self.stored_neighbor_graph(py)
     }
 
+    /// Replay entry selection on this exact graph, tree and physical order.
+    /// Changing search precision refits codes with default clipping. Return
+    /// separate encoding and selection times. Constructor timings stay fixed.
+    #[cfg(feature = "bench-internals")]
+    fn _replay_mips_search(&mut self, bits: u32, entries: usize) -> PyResult<(f64, f64)> {
+        let index = &mut self.index_data;
+        install_in_pool(self.thread_pool.as_ref(), || index.replay_mips_search(bits, entries))
+    }
+
     /// Return construction phase timings in seconds.
     #[getter]
     fn build_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -2097,11 +2158,15 @@ impl PyNNDescent {
         let result = PyDict::new(py);
         result.set_item("forest_seconds", stats.nn_descent.forest_seconds)?;
         result.set_item("progressive_bits", stats.nn_descent.progressive_bits)?;
+        result.set_item("join_tile_kernel", stats.nn_descent.join_tile_kernel)?;
+        result.set_item("join_tile_rows", stats.nn_descent.join_tile_rows)?;
         result.set_item("progressive_bytes", stats.nn_descent.progressive_bytes)?;
         result.set_item("approximate_width", stats.nn_descent.approximate_width)?;
         result.set_item("code_seconds", stats.nn_descent.code_seconds)?;
         result.set_item("approximate_iterations", stats.nn_descent.approximate_iterations)?;
         result.set_item("rescore_seconds", stats.nn_descent.rescore_seconds)?;
+        result.set_item("rescore_refresh", stats.nn_descent.rescore_refresh)?;
+        result.set_item("initial_single_pass_rounds", stats.nn_descent.initial_single_pass_rounds)?;
         result.set_item("adaptive_handoff", stats.nn_descent.adaptive_handoff)?;
         result.set_item("handoff_probe_seconds", stats.nn_descent.handoff_probe_seconds)?;
         result.set_item("handoff_promoted_fraction", stats.nn_descent.handoff_promoted_fraction)?;
@@ -2378,8 +2443,8 @@ impl PyNNDescent {
         max_candidates: Option<usize>,
         single_pass_candidates: bool,
         candidate_cap_multiplier: f32,
-        initial_single_pass_rounds: usize,
-        adaptive_handoff: bool,
+        initial_single_pass_rounds: Option<usize>,
+        adaptive_handoff: Option<bool>,
         n_iters: Option<usize>,
         delta: f32,
         random_seed: u64,
@@ -2398,11 +2463,15 @@ impl PyNNDescent {
             .delta(delta)
             .random_seed(random_seed)
             .single_pass_candidates(single_pass_candidates)
-            .initial_single_pass_rounds(initial_single_pass_rounds)
-            .adaptive_handoff(adaptive_handoff)
             .candidate_cap_multiplier(candidate_cap_multiplier)
             .progressive_build(progressive)
             .verbose(verbose);
+        if let Some(rounds) = initial_single_pass_rounds {
+            builder = builder.initial_single_pass_rounds(rounds);
+        }
+        if let Some(enabled) = adaptive_handoff {
+            builder = builder.adaptive_handoff(enabled);
+        }
         if let Some(leaf_size) = leaf_size {
             builder = builder.leaf_size(leaf_size);
         }

@@ -51,6 +51,10 @@ pub struct NNDescentStats {
     pub distinct_join_pairs: Vec<usize>,
     /// Bits per feature during progressive construction, or zero for exact builds.
     pub progressive_bits: u32,
+    /// Selected SIMD path for tiled local joins, None when disabled.
+    pub join_tile_kernel: Option<&'static str>,
+    /// Number of query rows per strip. Zero for the untiled scorer.
+    pub join_tile_rows: usize,
     /// Slots per row before exact rescoring, or zero without a progressive stage.
     pub approximate_width: usize,
     /// Bytes in code and weight rows, records and code norms during construction.
@@ -61,6 +65,10 @@ pub struct NNDescentStats {
     pub approximate_iterations: usize,
     /// Re-scoring the approximate graph with exact distances.
     pub rescore_seconds: f64,
+    /// Up to this many nearest edges per heap were marked new at rescore.
+    pub rescore_refresh: usize,
+    /// Configured initial sampling window, including automatic policies.
+    pub initial_single_pass_rounds: usize,
     /// Whether the adaptive schedule was active on this build.
     pub adaptive_handoff: bool,
     /// Wall time of the SQ8 membership probe, zero if skipped.
@@ -426,9 +434,13 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
     let exact = FloatPairs { data, dim, distance };
     let progressive_bits = codes.as_ref().map_or(0, |pairs| pairs.codes().bits);
     let progressive_bytes = codes.as_ref().map_or(0, progressive::CodePairs::storage_bytes);
+    let join_tile_rows = codes.as_ref().map_or(0, |pairs| pairs.tile_rows);
+    let join_tile_kernel = codes.as_ref().filter(|pairs| pairs.tile_rows != 0)
+        .map(|pairs| pairs.codes().detected_kernel().tile_name());
     let mut approximate_width = 0;
     let mut approximate_iterations = 0;
     let mut rescore_seconds = 0.0;
+    let mut rescore_refresh = 0;
     let t_init;
     let mut neighbor_graph = if let Some(codes) = codes {
         // Leaf join and early iterations on codes, with wider heaps.
@@ -494,13 +506,21 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
             }
         }
         let started = Instant::now();
-        // Short SQ4 builds switch after at most two rounds. With no pending
-        // retries, seed the float pass from the three closest exact edges.
-        let refresh = (params.single_pass_candidates || initial_rounds > 0)
-            && sq4 && switch_early && actual_iters < params.n_iters;
-        let refresh_count = if refresh { 3 } else { 0 };
+        // Single-pass sampling retires all old edges. If adaptive SQ8
+        // switches during that window with fewer insertions than rows,
+        // many heaps have no new edges to start the first float join.
+        // Reuse the short SQ4 refresh in that case.
+        let refresh_sq4 = sq4 && switch_early && (params.single_pass_candidates || initial_rounds > 0);
+        let sparse_sq8 = adaptive_handoff && !sq4 && actual_iters <= initial_rounds
+            && updates.last().is_some_and(|&count| count < n_points);
+        let refresh_count = if (refresh_sq4 || sparse_sq8) && actual_iters < params.n_iters {
+            3.min(params.n_neighbors)
+        } else {
+            0
+        };
         #[cfg(feature = "bench-internals")]
         let refresh_count = experiment.refresh.unwrap_or(refresh_count);
+        rescore_refresh = refresh_count;
         let graph = progressive::rescore(
             &approximate,
             &exact,
@@ -606,11 +626,15 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         apply_imbalance,
         distinct_join_pairs,
         progressive_bits,
+        join_tile_rows,
+        join_tile_kernel,
         progressive_bytes,
         approximate_width,
         code_seconds,
         approximate_iterations,
         rescore_seconds,
+        rescore_refresh,
+        initial_single_pass_rounds: initial_rounds,
         adaptive_handoff,
         handoff_probe_seconds,
         handoff_promoted_fraction,

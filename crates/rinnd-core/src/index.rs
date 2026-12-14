@@ -844,6 +844,8 @@ pub struct NNDescentBuilder<'a> {
     single_pass_candidates: bool,
     initial_single_pass_rounds: usize,
     adaptive_handoff: bool,
+    // Distinguish omitted settings from an explicit request for ordinary retries.
+    sampling_explicit: bool,
     one_sided_updates: bool,
     breadth_first_batch_width: Option<usize>,
 }
@@ -882,6 +884,7 @@ impl<'a> NNDescentBuilder<'a> {
             single_pass_candidates: false,
             initial_single_pass_rounds: 0,
             adaptive_handoff: false,
+            sampling_explicit: false,
             one_sided_updates: true,
             breadth_first_batch_width: Some(6),
         }
@@ -915,6 +918,7 @@ impl<'a> NNDescentBuilder<'a> {
             single_pass_candidates: false,
             initial_single_pass_rounds: 0,
             adaptive_handoff: false,
+            sampling_explicit: false,
             one_sided_updates: true,
             breadth_first_batch_width: Some(6),
         }
@@ -1077,8 +1081,10 @@ impl<'a> NNDescentBuilder<'a> {
     /// Sample once in the first `rounds` iterations, then restore retries.
     /// Keeps the regular precision schedule. Short SQ4 builds refresh up to
     /// three neighbors at rescore. A positive value replaces all-round
-    /// single-pass sampling. Experimental, off by default.
+    /// single-pass sampling. Two rounds are the graph-only default on
+    /// short SQ4 builds. Set zero to opt out of graph sampling defaults.
     pub fn initial_single_pass_rounds(mut self, rounds: usize) -> Self {
+        self.sampling_explicit = true;
         self.initial_single_pass_rounds = rounds;
         if rounds > 0 {
             self.adaptive_handoff = false;
@@ -1087,11 +1093,13 @@ impl<'a> NNDescentBuilder<'a> {
         self
     }
 
-    /// Experimental. On progressive builds below 512 dimensions, sample
+    /// On progressive builds below 512 dimensions, sample
     /// once for two rounds and adapt the precision switch and refinement.
     /// Replaces explicit single-pass sampling options when enabled. Does
-    /// not enable progressive construction by itself.
+    /// not enable progressive construction by itself. Enabled by default
+    /// for graph-only short SQ8. False opts out of graph sampling defaults.
     pub fn adaptive_handoff(mut self, enabled: bool) -> Self {
+        self.sampling_explicit = true;
         self.adaptive_handoff = enabled;
         if enabled {
             self.single_pass_candidates = false;
@@ -1159,6 +1167,13 @@ impl<'a> NNDescentBuilder<'a> {
         let n_iters = self
             .n_iters
             .unwrap_or_else(|| ((self.n_points as f64).log2().ceil() as usize).max(5));
+        // Only promote the measured short-vector schedules. A build that
+        // falls back to floats or cannot refine must keep ordinary retries.
+        let use_graph_defaults = !self.sampling_explicit && !self.single_pass_candidates
+            && n_iters > 2 && self.dim < crate::nndescent::progressive::MIN_DIMENSION
+            && crate::nndescent::progressive::code_kind(
+                self.progressive, &distance, self.n_points, self.dim, self.n_neighbors,
+            ).is_some();
         let params = NNDescentParams {
             n_neighbors: self.n_neighbors,
             n_trees: self.n_trees,
@@ -1173,8 +1188,13 @@ impl<'a> NNDescentBuilder<'a> {
             code_trees: self.code_trees,
             candidate_cap_multiplier: self.candidate_cap_multiplier,
             single_pass_candidates: self.single_pass_candidates,
-            initial_single_pass_rounds: self.initial_single_pass_rounds,
-            adaptive_handoff: self.adaptive_handoff,
+            initial_single_pass_rounds: if use_graph_defaults && self.progressive == ProgressiveBuild::Sq4 {
+                2
+            } else {
+                self.initial_single_pass_rounds
+            },
+            adaptive_handoff: self.adaptive_handoff
+                || (use_graph_defaults && self.progressive == ProgressiveBuild::Always),
             one_sided_updates: self.one_sided_updates,
         };
         let mut rng = FastRng::new(self.random_seed);
@@ -1522,6 +1542,10 @@ mod tests {
         };
         let progressive = build(ProgressiveBuild::Always);
         let exact = build(ProgressiveBuild::Never);
+        // Here the second single-pass round leaves most rows without any
+        // fresh edges. The first exact join must have work to do.
+        assert!(progressive.stats.nn_descent.adaptive_handoff);
+        assert_eq!(progressive.stats.nn_descent.rescore_refresh, 3);
         assert!(progressive.stats.nn_descent.approximate_iterations > 0);
         assert_eq!(exact.stats.nn_descent.approximate_iterations, 0);
         let (progressive_recall, exact_recall) = (recall(&progressive.graph), recall(&exact.graph));
@@ -1729,6 +1753,30 @@ mod tests {
         let mut ids = tree.indices;
         ids.sort_unstable();
         assert_eq!(ids, (0..n as i32).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn graph_sampling_defaults_depend_on_effective_precision() {
+        let data = create_test_data(300, 16);
+        for mode in [ProgressiveBuild::Sq4, ProgressiveBuild::Always, ProgressiveBuild::Auto] {
+            let build = || NNDescentBuilder::new(&data, 300, 16)
+                .n_neighbors(10).n_trees(2).n_iters(5).progressive_build(mode);
+            let graph = build().build_graph_with_distance(SquaredEuclidean, None);
+            let stats = graph.stats.nn_descent;
+            let rounds = if mode == ProgressiveBuild::Auto { 0 } else { 2 };
+            assert_eq!(stats.initial_single_pass_rounds, rounds);
+            assert_eq!(stats.adaptive_handoff, mode == ProgressiveBuild::Always);
+            let explicit = if mode == ProgressiveBuild::Always {
+                build().adaptive_handoff(true)
+            } else {
+                build().initial_single_pass_rounds(rounds)
+            }.build_unprepared_with_distance(SquaredEuclidean, None);
+            assert_eq!(graph.graph.indices, explicit.neighbor_indices);
+            assert_eq!(graph.graph.distances, explicit.neighbor_distances);
+            let fallback = build().build_graph_with_distance(crate::distance::Manhattan, None);
+            assert_eq!(fallback.stats.nn_descent.progressive_bits, 0);
+            assert_eq!(fallback.stats.nn_descent.initial_single_pass_rounds, 0);
+        }
     }
 
     #[test]

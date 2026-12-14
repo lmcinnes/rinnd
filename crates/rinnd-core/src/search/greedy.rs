@@ -735,6 +735,34 @@ fn initialize_affine(
     }
     seed_affine(query, codes, &pending, workspace);
     workspace.pending = pending;
+    if !codes.mips_entry_points().is_empty() {
+        seed_mips_entries(query, codes, workspace);
+    }
+}
+
+/// Score peripheral points four at a time. Only the best in each group
+/// enters the frontier. Leave the others unmarked so traversal can still
+/// find them. A winner already in a tree leaf needs no second insertion.
+fn seed_mips_entries(query: &AffineQuery, codes: &AffineCodes, workspace: &mut SearchWorkspace) {
+    let entries = codes.mips_entry_points();
+    for &id in entries {
+        codes.prefetch(id, workspace.prefetch_lines());
+    }
+    for group in entries.chunks(4) {
+        let ids = std::array::from_fn(|i| group.get(i).copied().unwrap_or(group[0]));
+        let scores = codes.distance_four(query, ids);
+        let mut best = 0;
+        for j in 1..4 {
+            if scores[j] < scores[best] {
+                best = j;
+            }
+        }
+        let id = ids[best];
+        if !workspace.visited.check_and_mark(id) {
+            workspace.result_heap.push(scores[best], id);
+            workspace.seed_set.push(scores[best], id);
+        }
+    }
 }
 
 #[inline]
@@ -760,7 +788,7 @@ fn seed_affine(query: &AffineQuery, codes: &AffineCodes, pending: &[i32], worksp
 ///
 /// `tree_query` routes the float32 search trees; `query` is the same query
 /// prepared for `codes` (in the coded space, which may be a projection).
-/// Searches start from the trees' leaves only (as PyNNDescent's do): until the
+/// Searches start from the trees' leaves and any configured MIPS entries. Until the
 /// result heap is full nothing bounds the search, so it fills from the leaves'
 /// graph neighbourhoods rather than from random points, which are needed only
 /// when the trees give no seeds.
@@ -895,6 +923,29 @@ pub fn batch_search<D: Distance<f32> + Sync>(
 mod tests {
     use super::*;
     use crate::distance::SquaredEuclidean;
+
+    #[test]
+    fn mips_seeds_deduplicate_against_leaves_and_keep_losers_reachable() {
+        let data = [0., 1., 2., 3., 4.];
+        let mut codes = AffineCodes::encode_bits(
+            &data, 1, crate::distance::affine::AffineKind::Mips { norm2: 16. }, 4, None,
+        );
+        codes.set_mips_entry_points(&data, 1, data.len());
+        let mut query = AffineQuery::default();
+        codes.prepare_query(&[1.0], &mut query);
+        let mut workspace = SearchWorkspace::new(5, 5);
+        workspace.reset(5, 5);
+        // The first group's winner is already present in the tree leaf.
+        workspace.visited.check_and_mark(3);
+        seed_affine(&query, &codes, &[3], &mut workspace);
+        seed_mips_entries(&query, &codes, &mut workspace);
+        assert_eq!(workspace.seed_set.len(), 2);
+        assert_eq!(workspace.seed_set.pop().unwrap().1, 4);
+        assert_eq!(workspace.seed_set.pop().unwrap().1, 3);
+        for id in 0..3 {
+            assert!(!workspace.visited.check_and_mark(id));
+        }
+    }
 
     #[test]
     fn batched_traversal_matches_individual_results() {

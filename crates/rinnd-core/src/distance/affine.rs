@@ -27,7 +27,7 @@
 //! Code distances guide the graph search only; the best candidates are then
 //! reranked with exact distances, or from a float16 copy ([`HalfRows`]).
 
-use super::int_dot::{dot4_u4, dot4_u8, dot_u4, dot_u8, AlignedBytes, Kernel, LINE};
+use super::int_dot::{dot4_u4, dot4_u8, dot_u4, dot_u8, AlignedBytes, DetectedKernel, Kernel, LINE};
 
 /// The distance the codes approximate.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -316,7 +316,9 @@ pub struct AffineCodes {
     norms: Vec<f32>,
     n_rows: usize,
     kind: AffineKind,
-    kernel: Kernel,
+    kernel: DetectedKernel,
+    /// Optional starting points for maximum inner product search, in search order.
+    mips_entries: Vec<i32>,
 }
 
 impl AffineCodes {
@@ -462,7 +464,8 @@ impl AffineCodes {
             norms,
             n_rows,
             kind,
-            kernel: Kernel::detect(),
+            kernel: DetectedKernel::detect(),
+            mips_entries: Vec::new(),
         }
     }
 
@@ -479,6 +482,53 @@ impl AffineCodes {
         }
     }
 
+    fn decoded_mean(&self) -> Vec<f32> {
+        (0..self.dim).map(|j| {
+            self.offsets[j] + self.scales[j] * self.means[self.weight_position(j)]
+        }).collect()
+    }
+
+    /// Supplement tree seeding for MIPS. Split the physical search order
+    /// into contiguous ranges and take the most peripheral point in each.
+    /// A point far from the mean can have a high dot product for queries
+    /// that look unlike the data. Exclude the extra norm coordinate, which
+    /// contributes nothing to a zero-padded query. Uses no training queries.
+    ///
+    /// Pass the same rows and stride used by `encode_columns`. Zero clears
+    /// the list. Each group of four entries nominates one start per query.
+    pub fn set_mips_entry_points(&mut self, data: &[f32], row_stride: usize, count: usize) {
+        use crate::distance::{Distance, SquaredEuclidean};
+        use rayon::prelude::*;
+        assert!(matches!(self.kind, AffineKind::Mips { .. }));
+        assert!(row_stride >= self.dim && data.len() == row_stride * self.n_rows);
+        assert!(count <= self.n_rows && self.n_rows <= i32::MAX as usize);
+        if count == 0 {
+            self.mips_entries = Vec::new();
+            return;
+        }
+        let center = self.decoded_mean();
+        let boundary = |i: usize| (i as u64 * self.n_rows as u64 / count as u64) as usize;
+        self.mips_entries = (0..count).into_par_iter().map(|i| {
+            let start = boundary(i);
+            let mut best = start;
+            let mut radius = -1.0;
+            for j in start..boundary(i + 1) {
+                let offset = j * row_stride;
+                let d = SquaredEuclidean.distance(&data[offset..offset + self.dim], &center);
+                if d > radius {
+                    best = j;
+                    radius = d;
+                }
+            }
+            best as i32
+        }).collect();
+    }
+
+    /// Additional MIPS seed candidates, in the same order as the code rows.
+    pub fn mips_entry_points(&self) -> &[i32] {
+        &self.mips_entries
+    }
+
     /// Center both endpoints on the decoded per-feature mean m. For a pair
     /// p,q, only the candidate q is coarsely quantized (q_hat = q + e).
     /// Using p - m as the query removes the shared mean from the dot-product
@@ -487,9 +537,7 @@ impl AffineCodes {
     fn row_queries_sq4(&self, data: &[f32]) -> (AlignedBytes, Vec<RowQuery>) {
         use rayon::prelude::*;
         let width = self.weight_stride();
-        let center: Vec<f32> = (0..self.dim).map(|j| {
-            self.offsets[j] + self.scales[j] * self.means[self.weight_position(j)]
-        }).collect();
+        let center = self.decoded_mean();
         let mut weights = AlignedBytes::zeroed(self.n_rows * width);
         let mut records = vec![RowQuery::default(); self.n_rows];
         // Model the query as halfway from the center to the candidate.
@@ -599,6 +647,10 @@ impl AffineCodes {
 
     /// The code dot product kernel.
     pub(crate) fn kernel(&self) -> Kernel {
+        self.kernel.kernel()
+    }
+
+    pub(crate) fn detected_kernel(&self) -> DetectedKernel {
         self.kernel
     }
 
@@ -740,9 +792,9 @@ impl AffineCodes {
         let row = self.row(index);
         let weights = query.weights.as_i8_slice();
         let dot = if self.bits == 8 {
-            dot_u8(self.kernel, row, weights)
+            dot_u8(self.kernel(), row, weights)
         } else {
-            dot_u4(self.kernel, row, weights)
+            dot_u4(self.kernel(), row, weights)
         };
         let mut d = query.offset + query.scale * dot as f32;
         if let Some(&norm) = self.norms.get(index as usize) {
@@ -757,9 +809,9 @@ impl AffineCodes {
         let rows = indices.map(|index| self.row(index));
         let weights = query.weights.as_i8_slice();
         let dots = if self.bits == 8 {
-            dot4_u8(self.kernel, rows, weights)
+            dot4_u8(self.kernel(), rows, weights)
         } else {
-            dot4_u4(self.kernel, rows, weights)
+            dot4_u4(self.kernel(), rows, weights)
         };
         let mut out = [0.0f32; 4];
         for slot in 0..4 {
@@ -1422,6 +1474,24 @@ mod tests {
     fn sample(n: usize, dim: usize, seed: u64) -> Vec<f32> {
         let mut rng = FastRng::new(seed);
         (0..n * dim).map(|_| rng.next_float() * 2.0 - 1.0).collect()
+    }
+
+    #[test]
+    fn mips_entries_cover_each_range_and_ignore_the_augmentation() {
+        // The last coordinate would reverse the first selection if included.
+        let rows = [0., 1000., -8., 0., 0., 0., 8., 0., 0., 0.];
+        for bits in [4, 8] {
+            let mut codes = AffineCodes::encode_columns(
+                &rows, 2, 1, AffineKind::Mips { norm2: 64. }, bits, None,
+            );
+            assert!(codes.mips_entry_points().is_empty());
+            codes.set_mips_entry_points(&rows, 2, 2);
+            assert_eq!(codes.mips_entry_points(), &[1, 3]);
+            codes.set_mips_entry_points(&rows, 2, 5);
+            assert_eq!(codes.mips_entry_points(), &[0, 1, 2, 3, 4]);
+            codes.set_mips_entry_points(&rows, 2, 0);
+            assert!(codes.mips_entry_points().is_empty());
+        }
     }
 
     fn exact(kind: AffineKind, row: &[f32], query: &[f32]) -> f32 {

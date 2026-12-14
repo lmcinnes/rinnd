@@ -18,7 +18,7 @@
 
 use super::{CandidateSets, PairSource};
 use crate::distance::affine::{AffineCodes, AffineKind, RowQuery, DEFAULT_SQ4_CLIP_QUANTILE};
-use crate::distance::int_dot::{build_tile, build_tile_u4, dot4_u4, dot4_u8, dot_u4, dot_u8, AlignedBytes, Kernel, LINE};
+use crate::distance::int_dot::{build_tile, build_tile_u4, dot4_u4, dot4_u8, dot_u4, dot_u8, AlignedBytes, LINE};
 use crate::distance::Distance;
 use crate::heap::NeighborHeap;
 use rayon::prelude::*;
@@ -101,8 +101,7 @@ pub(crate) struct CodePairs {
     records: Vec<RowQuery>,
     weight_stride: usize,
     add_norm: bool,
-    kernel: Kernel,
-    tile_rows: usize,
+    pub(super) tile_rows: usize,
     prefetch_lines: usize,
     weight_lines: usize,
 }
@@ -117,25 +116,26 @@ impl CodePairs {
         };
         let (weights, records) = codes.row_queries(data);
         let stride = codes.stride();
-        // Only enable a new kernel by default on hardware measured end to end.
-        #[cfg(target_arch = "aarch64")]
-        let tile_rows = if codes.kernel() == Kernel::NeonDot { 4 } else { 0 };
-        #[cfg(not(target_arch = "aarch64"))]
-        let tile_rows = 0;
+        let available = codes.kernel().tile_rows();
+        let tile_rows = if cfg!(target_arch = "x86_64") && !cfg!(feature = "x86-tiles") {
+            0
+        } else {
+            available
+        };
         #[cfg(feature = "bench-internals")]
-        let tile_rows = if tile_rows != 0 || codes.kernel() == Kernel::Vnni {
+        let tile_rows = {
             let name = if sq4 { "RINND_SQ4_TILE" } else { "RINND_SQ8_TILE" };
             std::env::var(name).map_or(tile_rows, |s| match s.as_str() {
+                "auto" => available,
                 "0" => 0,
-                "1" => 1,
-                "2" => 2,
-                "4" => 4,
-                _ => panic!("{name} must be 0, 1, 2 or 4"),
+                "1" if available >= 1 => 1,
+                "2" if available >= 2 => 2,
+                "4" if available >= 4 => 4,
+                _ => panic!("unsupported {name}={s} for {}", codes.detected_kernel().tile_name()),
             })
-        } else { 0 };
+        };
         Self {
             tile_rows,
-            kernel: codes.kernel(),
             weight_stride: codes.weight_stride(),
             weight_lines: prefetch_lines(codes.weight_stride()),
             add_norm: sq4 || kind == AffineKind::SquaredEuclidean,
@@ -215,9 +215,9 @@ impl CodePairs {
             for col in (base + 1..count).step_by(4) {
                 let rows = std::array::from_fn(|j| self.codes.row(ids[col + j]));
                 let tile = if self.codes.bits == 4 {
-                    build_tile_u4(self.kernel, rows, weights)
+                    build_tile_u4(self.codes.detected_kernel(), rows, weights)
                 } else {
-                    build_tile(self.kernel, rows, weights, records.map(|r| r.signed_bias))
+                    build_tile(self.codes.detected_kernel(), rows, weights, records.map(|r| r.signed_bias))
                 };
                 for i in 0..M {
                     dots[i][col..col + 4].copy_from_slice(&tile[i]);
@@ -283,9 +283,9 @@ impl PairSource for CodePairs {
         let dot_one = |neighbor| {
             let row = self.codes.row(neighbor);
             if self.codes.bits == 4 {
-                dot_u4(self.kernel, row, weights)
+                dot_u4(self.codes.kernel(), row, weights)
             } else {
-                dot_u8(self.kernel, row, weights)
+                dot_u8(self.codes.kernel(), row, weights)
             }
         };
         let valid = |neighbor: i32| neighbor >= 0 && (!skip_self || neighbor != point);
@@ -294,12 +294,14 @@ impl PairSource for CodePairs {
             let group = [candidates[offset], candidates[offset + 1], candidates[offset + 2], candidates[offset + 3]];
             if group.iter().all(|&neighbor| valid(neighbor)) {
                 let rows = group.map(|neighbor| self.codes.row(neighbor));
-                let dots = if self.codes.bits == 4 {
-                    dot4_u4(self.kernel, rows, weights)
+                let dots = if self.codes.bits == 4 && self.tile_rows == 1 {
+                    build_tile_u4(self.codes.detected_kernel(), rows, [weights])[0]
+                } else if self.codes.bits == 4 {
+                    dot4_u4(self.codes.kernel(), rows, weights)
                 } else if self.tile_rows != 0 {
-                    build_tile(self.kernel, rows, [weights], [record.signed_bias])[0]
+                    build_tile(self.codes.detected_kernel(), rows, [weights], [record.signed_bias])[0]
                 } else {
-                    dot4_u8(self.kernel, rows, weights)
+                    dot4_u8(self.codes.kernel(), rows, weights)
                 };
                 for slot in 0..4 {
                     apply(offset + slot, group[slot], self.finish(&record, dots[slot], group[slot]));

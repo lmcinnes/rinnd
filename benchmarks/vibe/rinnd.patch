@@ -1,0 +1,167 @@
+diff --git a/vibe/algorithms/rinnd/config.yml b/vibe/algorithms/rinnd/config.yml
+index 6f1bd8e..bc72ba4 100644
+--- a/vibe/algorithms/rinnd/config.yml
++++ b/vibe/algorithms/rinnd/config.yml
+@@ -133,7 +133,6 @@ float:
+     tags: [graph, quantization]
+     run_groups:
+       mips-sq8:
+-        # sq8 is the faster code at low dimension (128-d yi and llama)
+         args:
+           n_neighbors: [20, 30, 50]
+           pruning_degree_multiplier: [1.5]
+@@ -142,41 +141,43 @@ float:
+           diversify_alpha: [1.0]
+           rerank_precision: [float16]
+         query_args: &mips-sq-queries
++        # Radius controls and fixed expansions use explicit pairs of work and
++        # rerank width. Avoid taking the product of the two axes.
+         - - {epsilon: 0.0, candidate_width: 120}
+-          - {epsilon: 0.0, candidate_width: 150}
+-          - {epsilon: 0.002, candidate_width: 100}
+-          - {epsilon: 0.002, candidate_width: 120}
+           - {epsilon: 0.002, candidate_width: 150}
+-          - {epsilon: 0.002, candidate_width: 200}
+           - {epsilon: 0.002, candidate_width: 300}
+-          - {epsilon: 0.002, candidate_width: 400}
+-          - {epsilon: 0.002, candidate_width: 600}
+-          - {epsilon: 0.002, candidate_width: 800}
+-          - {epsilon: 0.002, candidate_width: 1200}
+-          - {epsilon: 0.005, candidate_width: 120}
+           - {epsilon: 0.005, candidate_width: 150}
+-          - {epsilon: 0.005, candidate_width: 200}
+-          - {epsilon: 0.005, candidate_width: 300}
+           - {epsilon: 0.005, candidate_width: 400}
+-          - {epsilon: 0.005, candidate_width: 600}
+-          - {epsilon: 0.005, candidate_width: 800}
+-          - {epsilon: 0.005, candidate_width: 1200}
+-          - {epsilon: 0.0075, candidate_width: 120}
+-          - {epsilon: 0.0075, candidate_width: 150}
+-          - {epsilon: 0.01, candidate_width: 150}
+           - {epsilon: 0.01, candidate_width: 200}
+-          - {epsilon: 0.01, candidate_width: 300}
+-          - {epsilon: 0.01, candidate_width: 400}
+           - {epsilon: 0.01, candidate_width: 600}
+-          - {epsilon: 0.01, candidate_width: 800}
+           - {epsilon: 0.01, candidate_width: 1200}
++          - {epsilon: 0.0, candidate_width: 120, expansion_budget: 160}
++          - {epsilon: 0.0, candidate_width: 150, expansion_budget: 224}
++          - {epsilon: 0.0, candidate_width: 120, expansion_budget: 264}
++          - {epsilon: 0.0, candidate_width: 200, expansion_budget: 264}
++          - {epsilon: 0.0, candidate_width: 120, expansion_budget: 288}
++          - {epsilon: 0.0, candidate_width: 200, expansion_budget: 288}
++          - {epsilon: 0.0, candidate_width: 120, expansion_budget: 320}
++          - {epsilon: 0.0, candidate_width: 120, expansion_budget: 352}
++          - {epsilon: 0.0, candidate_width: 250, expansion_budget: 352}
++          - {epsilon: 0.0, candidate_width: 200, expansion_budget: 384}
++          - {epsilon: 0.0, candidate_width: 250, expansion_budget: 384}
++          - {epsilon: 0.0, candidate_width: 250, expansion_budget: 512}
++          - {epsilon: 0.0, candidate_width: 300, expansion_budget: 768}
++          - {epsilon: 0.0, candidate_width: 400, expansion_budget: 1024}
++          - {epsilon: 0.0, candidate_width: 400, expansion_budget: 1536}
++          - {epsilon: 0.0, candidate_width: 600, expansion_budget: 2048}
++          - {epsilon: 0.0, candidate_width: 600, expansion_budget: 3072}
++          - {epsilon: 0.0, candidate_width: 800, expansion_budget: 4096}
++          - {epsilon: 0.0, candidate_width: 800, expansion_budget: 6144}
++          - {epsilon: 0.0, candidate_width: 1200, expansion_budget: 8192}
+       mips-sq4:
+-        # sq4 is the faster code at high dimension (2048-d and 5120-d cqadupstack)
++        # Fit SQ4 to the learn split when available. Fall back to ordinary SQ4 without it.
+         args:
+           n_neighbors: [20, 30, 50]
+           pruning_degree_multiplier: [1.5]
+           diversify_prob: [1.0]
+-          quantization: [sq4]
++          quantization: [sq4-aware]
+           diversify_alpha: [1.0]
+           rerank_precision: [float16]
+         query_args: *mips-sq-queries
+diff --git a/vibe/algorithms/rinnd/image.def b/vibe/algorithms/rinnd/image.def
+index 839aa25..0f3a854 100644
+--- a/vibe/algorithms/rinnd/image.def
++++ b/vibe/algorithms/rinnd/image.def
+@@ -2,4 +2,4 @@ Bootstrap: localimage
+ From: base.sif
+
+ %post
+-  RUSTFLAGS="-C target-cpu=native" pip install --no-binary rinnd --no-cache-dir rinnd==0.5.2
++  RUSTFLAGS="-C target-cpu=native" pip install --no-cache-dir "git+https://github.com/lmcinnes/rinnd.git@a182a22beddd1b70e37b9e8bd918425d69efcbae#subdirectory=crates/rinnd"
+diff --git a/vibe/algorithms/rinnd/module.py b/vibe/algorithms/rinnd/module.py
+index 1c4961e..467df29 100644
+--- a/vibe/algorithms/rinnd/module.py
++++ b/vibe/algorithms/rinnd/module.py
+@@ -36,7 +36,8 @@ class RINND(BaseANN):
+         self.n_neighbors = n_neighbors
+         self.pruning_degree_multiplier = pruning_degree_multiplier
+         self.diversify_prob = diversify_prob
+-        self.quantization = quantization
++        self.query_aware = quantization == "sq4-aware"
++        self.quantization = "sq4" if self.query_aware else quantization
+         self.diversify_alpha = diversify_alpha
+         self.rerank_precision = rerank_precision
+         self.quantization_dims = quantization_dims
+@@ -44,6 +45,7 @@ class RINND(BaseANN):
+         self.search_tree_leaf_size = search_tree_leaf_size
+         self.epsilon = 0.0
+         self.candidate_width = None
++        self.expansion_budget = None
+
+     def _index_kwargs(self):
+         if self.metric in ("cosine", "normalized"):
+@@ -92,25 +94,32 @@ class RINND(BaseANN):
+         self.index = rinnd.RINND(
+             np.ascontiguousarray(X_train, dtype=np.float32),
+             query_sample=np.ascontiguousarray(X_learn, dtype=np.float32),
++            **({"query_aware_sq4": True} if self.query_aware else {}),
+             query_neighbors=np.ascontiguousarray(X_learn_neighbors, dtype=np.int32),
+             **self._index_kwargs(),
+         )
+         self.index.prepare()
+         self._query_sample = True
+
+-    def set_query_arguments(self, epsilon, candidate_width=None):
+-        """``candidate_width`` applies to quantized searches only (None: twice the number of neighbours).
+-        Configurations listing explicit settings pass ``[epsilon, candidate_width]`` as one argument."""
++    def set_query_arguments(self, epsilon, candidate_width=None, expansion_budget=None):
++        """VIBE packs each explicit pair or triple into one positional argument."""
+         if isinstance(epsilon, (list, tuple)):
+-            epsilon, candidate_width = epsilon
++            return self.set_query_arguments(*epsilon)
++        if expansion_budget is not None and (self.metric != "ip" or self.quantization not in ("sq4", "sq8")):
++            raise ValueError("expansion_budget requires SQ4 or SQ8 inner product search")
+         self.epsilon = float(epsilon)
+         self.candidate_width = None if candidate_width is None else int(candidate_width)
++        self.expansion_budget = None if expansion_budget is None else int(expansion_budget)
+
+     def query(self, v, n):
+         v = np.ascontiguousarray(v, dtype=np.float32)
+         if self.quantization is None:
+             return self.index.query_one_indices(v, k=n, epsilon=self.epsilon)
+         width = max(n, 2 * n if self.candidate_width is None else self.candidate_width)
++        if self.expansion_budget is not None:
++            return self.index.query_one_indices_quantized(
++                v, k=n, candidate_width=width, rerank_width=width, expansion_budget=self.expansion_budget
++            )
+         return self.index.query_one_indices_quantized(
+             v, k=n, epsilon=self.epsilon, candidate_width=width, rerank_width=width
+         )
+@@ -129,6 +138,8 @@ class RINND(BaseANN):
+             s += ", tree_leaf=%d" % self.search_tree_leaf_size
+         if getattr(self, "_query_sample", False):
+             s += ", query_sample"
++            if self.query_aware:
++                s += ", query_aware_sq4"
+         if self.quantization is not None:
+             quantization = self.quantization
+             if self.rerank_precision != "float32":
+@@ -141,6 +152,10 @@ class RINND(BaseANN):
+     def __str__(self):
+         if self.quantization is None:
+             return "RINND(%s, epsilon=%g)" % (self._build_str(), self.epsilon)
++        if self.expansion_budget is not None:
++            return "RINND(%s, expansion_budget=%d, rerank_width=%s)" % (
++                self._build_str(), self.expansion_budget, self.candidate_width,
++            )
+         return "RINND(%s, epsilon=%g, candidate_width=%s)" % (
+             self._build_str(),
+             self.epsilon,

@@ -268,8 +268,10 @@ threads:
 index = rinnd.RINND(data, n_neighbors=15, n_jobs=4)
 ```
 
-An explicit `n_jobs` setting applies to index construction, lazy preparation,
-and queries. Omitting `n_jobs`, or passing `None`, preserves the existing Rayon
+An explicit `n_jobs` setting controls the pool for construction, lazy
+preparation and parallel queries. On a prepared SQ4 or SQ8 index,
+`query_one_indices_quantized` searches and reranks one vector on the
+calling thread. Omitting `n_jobs`, or passing `None`, preserves the existing Rayon
 global-pool behavior, including `RAYON_NUM_THREADS`. Values of `0` and values
 less than `-1` are rejected.
 

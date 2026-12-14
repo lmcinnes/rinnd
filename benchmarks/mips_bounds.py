@@ -39,8 +39,13 @@ def subset(n, split):
 
 
 def timing(index, q, k, spec, width=None):
-    rule, factor, rate = parse(spec)
-    index._mips_bound(rule, rate)
+    if spec.startswith("visits:"):
+        _, limit, batch = spec.split(":")
+        index._mips_visits(int(limit), int(batch))
+        factor = 0.
+    else:
+        rule, factor, rate = parse(spec)
+        index._mips_bound(rule, rate)
     query = index.query_one_indices_quantized
     width = 2*k if width is None else max(k, width)
     kw = dict(k=k, candidate_width=width, rerank_width=width, epsilon=factor)

@@ -15,6 +15,11 @@ enum Policy {
     Old,
     History,
     Degree,
+    Stalled,
+    Moving,
+    Taper,
+    Fresh,
+    Quiet,
     DegreeNew,
     DegreeOld,
     Square,
@@ -35,6 +40,7 @@ pub(super) struct Sampler {
     scale: f32,
     round: usize,
     counts: Vec<u8>,
+    previous: Vec<f32>,
     factors: Vec<f32>,
     power: u32,
     local: Vec<Mutex<Vec<u8>>>,
@@ -86,7 +92,9 @@ impl<'a> Weights<'a> {
 
     #[inline(always)]
     pub(super) fn key(&self, id: usize, draw: f32) -> f32 {
-        if matches!(self.policy, Policy::Full | Policy::Traffic) {
+        if matches!(self.policy, Policy::Full | Policy::Traffic | Policy::Stalled
+            | Policy::Moving | Policy::Taper | Policy::Fresh | Policy::Quiet)
+        {
             draw * (self.scale + self.factors[id])
         } else if self.counts.is_empty() {
             draw
@@ -162,6 +170,11 @@ impl Sampler {
             "old" => Policy::Old,
             "history" => Policy::History,
             "degree" => Policy::Degree,
+            "stalled" => Policy::Stalled,
+            "moving" => Policy::Moving,
+            "taper" => Policy::Taper,
+            "fresh" => Policy::Fresh,
+            "quiet" => Policy::Quiet,
             // Start on the all-new graph. After that, avoid deferring
             // popular fresh edges in rounds with ordinary retry flags.
             "front" if round == 1 || single => Policy::Degree,
@@ -181,6 +194,10 @@ impl Sampler {
             _ => panic!("unknown RINND_RANK"),
         };
         match self.policy {
+            Policy::Stalled | Policy::Moving | Policy::Taper | Policy::Fresh | Policy::Quiet => {
+                self.count(&graph.indices, graph.k);
+                self.adapt(graph);
+            }
             Policy::Online => {
                 self.local.resize_with(rayon::current_num_threads(), Mutex::default);
             }
@@ -217,6 +234,34 @@ impl Sampler {
         }
     }
 
+    // Estimate how much each row is still changing. Radius history is
+    // local to a precision stage. Flags also reflect deferred offers.
+    fn adapt(&mut self, graph: &NeighborHeap) {
+        self.factors.resize(graph.n_points, 0.0);
+        self.previous.resize(graph.n_points, f32::INFINITY);
+        let k = graph.k;
+        let mean = self.scale + k as f32 / 8.0;
+        for i in 0..graph.n_points {
+            let root = graph.distances[i * k];
+            let prev = std::mem::replace(&mut self.previous[i], root);
+            let degree = self.scale + self.counts[i] as f32;
+            let progress = if matches!(self.policy, Policy::Fresh | Policy::Quiet) {
+                let flags = &graph.flags[i * k..(i + 1) * k];
+                flags.iter().filter(|&&f| f != 0).count() as f32 / k as f32
+            } else if prev.is_finite() && prev > 0.0 && root.is_finite() {
+                ((prev - root) * 10.0 / prev).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            self.factors[i] = match self.policy {
+                Policy::Taper => degree + progress * (mean - degree),
+                Policy::Moving | Policy::Fresh => degree / (1.0 + progress),
+                _ => degree * (1.0 + progress),
+            };
+        }
+        self.scale = 0.0;
+    }
+
     /// One row in each group of eight (16 for Sparse). The offset changes with
     /// round and block. Each ID appears at most once in a completed row.
     fn count(&mut self, ids: &[i32], width: usize) {
@@ -245,6 +290,10 @@ impl Sampler {
         if self.policy == Policy::History || (self.policy == Policy::Old && !after_leaves) {
             self.count(new, width);
         }
+    }
+
+    pub(super) fn degrees(&self) -> &[u8] {
+        &self.counts
     }
 
     pub(super) fn weights(&self, new_pass: bool) -> Weights<'_> {
@@ -392,6 +441,28 @@ pub(super) fn audit(lists: &CandidateSets) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radius_progress_changes_only_the_intended_odds() {
+        let mut graph = NeighborHeap::new(3, 2);
+        graph.distances.fill(1.0);
+        for (policy, expected) in [(Policy::Moving, 1.0), (Policy::Stalled, 4.0), (Policy::Taper, 2.25)] {
+            let mut sampler = Sampler {
+                policy, scale: 2., counts: vec![0, 0, 0], ..Default::default()
+            };
+            graph.distances[0] = 1.0;
+            sampler.adapt(&graph);
+            assert_eq!(sampler.weights(true).key(0, 1.0), 2.0);
+            sampler.scale = 2.;
+            graph.distances[0] = 0.8;
+            graph.distances[4] = f32::INFINITY;
+            sampler.adapt(&graph);
+            let w = sampler.weights(false);
+            assert_eq!(w.key(0, 1.0), expected);
+            assert_eq!(w.key(1, 1.0), 2.0);
+            assert_eq!(w.key(2, 1.0), 2.0);
+        }
+    }
 
     #[test]
     fn soft_priority_uses_surviving_ids_and_keeps_exploration() {

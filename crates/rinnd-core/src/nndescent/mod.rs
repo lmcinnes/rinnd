@@ -3,6 +3,8 @@
 //! This module implements the core NN-Descent algorithm for approximate
 //! k-nearest neighbor graph construction.
 
+#[cfg(feature = "bench-internals")]
+mod allocation;
 mod candidates;
 mod handoff;
 #[cfg(feature = "bench-internals")]
@@ -367,6 +369,18 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
     let mut apply_imbalance = Vec::with_capacity(params.n_iters);
     #[allow(unused_mut)]
     let mut distinct_join_pairs: Vec<usize> = Vec::new();
+    #[cfg(feature = "bench-internals")]
+    let mut budget = allocation::Budget::from_env();
+    #[cfg(feature = "bench-internals")]
+    let replay = budget.rounds();
+    #[cfg(not(feature = "bench-internals"))]
+    let replay: Option<usize> = None;
+    #[cfg(feature = "bench-internals")]
+    if let Some(rounds) = replay {
+        assert!(rounds <= params.n_iters && experiment.code_iters <= rounds
+            && experiment.intermediate_rounds(0, rounds) == 0 && codes.is_some(),
+            "replay requires a valid two-stage precision schedule");
+    }
     let mut actual_iters = 0;
     let adaptive_handoff = params.adaptive_handoff
         && !params.single_pass_candidates
@@ -430,6 +444,16 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
                 #[cfg(not(feature = "candidate-workspace"))]
                 &exposure::Incoming::default(),
             );
+            #[cfg(feature = "bench-internals")]
+            let candidates = {
+                let mut lists = candidates;
+                #[cfg(feature = "candidate-workspace")]
+                let degrees = candidate_workspace.sampler.degrees();
+                #[cfg(not(feature = "candidate-workspace"))]
+                let degrees = &[];
+                budget.apply(&mut lists, actual_iters, degrees);
+                lists
+            };
             #[cfg(feature = "bench-internals")]
             if actual_iters == 1 {
                 priority::audit_first_join($graph, &candidates);
@@ -525,7 +549,7 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         let label = if sq4 { " (sq4)" } else { " (sq8)" };
         while actual_iters < limit {
             approximate_iterations += 1;
-            if iterate!(&mut approximate, &codes, label) <= threshold {
+            if iterate!(&mut approximate, &codes, label) <= threshold && replay.is_none() {
                 break;
             }
             if adaptive_handoff && !sq4 && approximate_iterations == 2 {
@@ -534,7 +558,7 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
                     handoff::promotions(&approximate, &exact, params.n_neighbors);
                 handoff_early_sq8 = handoff::switch_sq8(&updates, slots, handoff_promoted_fraction);
                 handoff_probe_seconds = started.elapsed().as_secs_f64();
-                if handoff_early_sq8 {
+                if handoff_early_sq8 && replay.is_none() {
                     break;
                 }
             }
@@ -636,14 +660,14 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         );
     }
 
-    while actual_iters < params.n_iters {
-        if iterate!(&mut neighbor_graph, &exact, "") <= threshold {
+    while actual_iters < replay.unwrap_or(params.n_iters) {
+        if iterate!(&mut neighbor_graph, &exact, "") <= threshold && replay.is_none() {
             if params.verbose {
                 println!("Converged after {} iterations", actual_iters);
             }
             break;
         }
-        if adaptive_handoff
+        if adaptive_handoff && replay.is_none()
             && actual_iters < params.n_iters
             && handoff::finish(&updates, approximate_iterations, slots, sq4, handoff_early_sq8)
         {

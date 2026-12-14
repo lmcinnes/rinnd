@@ -105,4 +105,3 @@ if __name__ == "__main__":
     if args.entries <= 0 or args.runs <= 0 or min(args.widths) < 100:
         parser.error("entries and runs must be positive and beam widths at least 100")
     run(args)
-

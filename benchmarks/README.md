@@ -6,6 +6,11 @@ Graph delivery and single-query throughput are separate workloads. The current
 priority is full-corpus graph delivery, especially for large datasets; query timing
 is not an adoption gate for lossless construction changes with identical graphs.
 
+The [comparison allocation study](comparison-allocation.md) holds the
+number of non-self comparisons to the baseline budget, measures how
+much recall comes from shifting work to less popular candidates and
+traces repeated pairs across the transition to float distances.
+
 The [degree weighting study](degree-weighting.md) isolates candidate
 priorities across ten paired graph seeds, compares cheaper estimates
 and follows exact reference edges from the first join to the final graph.

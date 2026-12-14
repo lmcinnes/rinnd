@@ -6,6 +6,39 @@ Graph delivery and single-query throughput are separate workloads. The current
 priority is full-corpus graph delivery, especially for large datasets; query timing
 is not an adoption gate for lossless construction changes with identical graphs.
 
+The [SQ8 width and sampling study](sq8-schedule.md) compares six
+schedules on all five datasets with ten paired seeds. It separates
+the cost of wider heaps from the work saved by early single-pass
+sampling, checks both recall measures and replays other join kernels.
+
+The [SQ4 → SQ8 → FP32 study](three-stage.md) compares three-stage
+builds with the current SQ4 and SQ8 schedules and an SQ8 control with
+the same width and sampling. It includes the short MIPS handoff,
+stage costs and a connectivity check on CCNews.
+
+The [SQ4 update generation study](sq4-generation.md) separates work
+on codes from exact refinement. It compares the original and optimized
+FP32 joins with both SQ4 and SQ8 construction on five VIBE datasets.
+
+The [0.5.2 and P3 comparison](cumulative-p3.md) separates earlier
+improvements from changes to candidate construction and temporary memory.
+It measures constructor time, peak RSS and both types of recall with
+isolated processes, plus graph-only time through the first NumPy export.
+
+The [four-dataset MIPS study](vibe-mips.md) crosses SQ4 and SQ8
+construction and search with 0, 256 and 1,024 additional entry
+candidates. It includes sampled graph recall, single-query timings
+and a separate check with query adaptation on Yi and Llama.
+
+The [Yi MIPS study](yi-mips.md) separates changes in the pruned graph,
+hub tree and SQ4 encoding. It also measures additional search entry
+points and checks the new graph-only defaults.
+
+The [ten-seed comparison](precision-policy.md) checks early sampling with
+ordinary SQ4 refinement and adaptive SQ8 handoff on five full datasets.
+The [x86 tile analysis](x86-tiles.md) covers register pressure, runtime
+selection, cross-compilation and the native equivalence benchmark.
+
 The [adaptive handoff study](adaptive-handoff.md) tests an opt-in
 SQ8 switch and precision-specific FP32 stopping rules on the same
 five full datasets. It includes paired graph and query recall, timing,

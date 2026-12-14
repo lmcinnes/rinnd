@@ -115,6 +115,25 @@ impl CodePairs {
             AffineCodes::encode_for_build(data, dim, kind)
         };
         let (weights, records) = codes.row_queries(data);
+        Self::from_rows(codes, weights, records)
+    }
+
+    #[cfg(feature = "bench-internals")]
+    pub(super) fn into_sq8(self, data: &[f32], dim: usize) -> Self {
+        let Self { codes, mut weights, records, .. } = self;
+        let kind = codes.kind();
+        drop(codes);
+        // Refit from the original vectors. SQ4's two weight planes are
+        // at least as wide as one SQ8 row, even with partial cache lines.
+        let codes = AffineCodes::encode_for_build(data, dim, kind);
+        weights.reset_zeroed(records.len() * codes.weight_stride());
+        let (weights, records) = codes.fill_sq8_queries(data, weights, records);
+        Self::from_rows(codes, weights, records)
+    }
+
+    fn from_rows(codes: AffineCodes, weights: AlignedBytes, records: Vec<RowQuery>) -> Self {
+        let sq4 = codes.bits == 4;
+        let kind = codes.kind();
         let stride = codes.stride();
         let available = codes.kernel().tile_rows();
         let tile_rows = if cfg!(target_arch = "x86_64") && !cfg!(feature = "x86-tiles") {
@@ -371,6 +390,63 @@ struct RowWriter {
 unsafe impl Send for RowWriter {}
 unsafe impl Sync for RowWriter {}
 
+fn rank_row<S: PairSource>(
+    source: &S, point: usize, indices: &[i32], flags: &[u8], k: usize,
+    scored: &mut Vec<(f32, i32, u8)>,
+) {
+    scored.clear();
+    source.distances(point as i32, indices, true, |slot, neighbor, distance| {
+        scored.push((distance, neighbor, flags[slot]));
+    });
+    let order = |a: &(f32, i32, u8), b: &(f32, i32, u8)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+    if scored.len() > k {
+        scored.select_nth_unstable_by(k - 1, order);
+        scored.truncate(k);
+    }
+    // Descending order is a valid max-heap; missing entries
+    // (infinite distance) come first.
+    scored.sort_unstable_by(|a, b| order(b, a));
+}
+
+/// Reuse the SQ4 heap. Rescore independent rows in parallel before
+/// compacting them in ascending order, so unread rows cannot be clobbered.
+#[cfg(feature = "bench-internals")]
+pub(super) fn rescore_in_place<S: PairSource>(
+    heap: &mut NeighborHeap, source: &S, k: usize, refresh: usize,
+) {
+    let width = heap.k;
+    assert!(k > 0 && k <= width);
+    heap.indices.par_chunks_mut(width)
+        .zip(heap.distances.par_chunks_mut(width))
+        .zip(heap.flags.par_chunks_mut(width))
+        .enumerate()
+        .for_each_init(|| Vec::with_capacity(width), |scored, (point, ((ids, distances), flags))| {
+            rank_row(source, point, ids, flags, k, scored);
+            let gap = k - scored.len();
+            ids[..gap].fill(-1);
+            distances[..gap].fill(f32::INFINITY);
+            flags[..gap].fill(0);
+            for (i, &(distance, id, flag)) in scored.iter().enumerate() {
+                let slot = gap + i;
+                ids[slot] = id;
+                distances[slot] = distance;
+                flags[slot] = flag | u8::from(slot >= k.saturating_sub(refresh));
+            }
+        });
+    if k < width {
+        for row in 1..heap.n_points {
+            let start = row * width;
+            heap.indices.copy_within(start..start + k, row * k);
+            heap.distances.copy_within(start..start + k, row * k);
+            heap.flags.copy_within(start..start + k, row * k);
+        }
+        heap.k = k;
+        heap.indices.truncate(heap.n_points * k);
+        heap.distances.truncate(heap.n_points * k);
+        heap.flags.truncate(heap.n_points * k);
+    }
+}
+
 /// Re-score every entry of the approximate graph with `exact` distances and
 /// keep each row's `k` nearest (with their new/old flags). Rows are processed
 /// in `order` (see [`leaf_order`]): re-scoring is memory bound, and neighbours'
@@ -392,18 +468,7 @@ pub(crate) fn rescore<S: PairSource>(
             for &point in chunk {
                 let point = point as usize;
                 let (indices, _, flags) = approximate.get_row(point);
-                scored.clear();
-                exact.distances(point as i32, indices, true, |slot, neighbor, distance| {
-                    scored.push((distance, neighbor, flags[slot]));
-                });
-                let order = |a: &(f32, i32, u8), b: &(f32, i32, u8)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
-                if scored.len() > k {
-                    scored.select_nth_unstable_by(k - 1, order);
-                    scored.truncate(k);
-                }
-                // Descending order is a valid max-heap; missing entries
-                // (infinite distance) come first.
-                scored.sort_unstable_by(|a, b| order(b, a));
+                rank_row(exact, point, indices, flags, k, scored);
                 let start = point * k + (k - scored.len());
                 let keep_flags = scored.len().saturating_sub(refresh);
                 for (position, &(distance, neighbor, flag)) in scored.iter().enumerate() {
@@ -539,6 +604,39 @@ mod tests {
                 }
             }
             assert!(worst < 0.02 * scale, "{kind:?}: worst error {worst} of {scale}");
+        }
+    }
+
+    #[cfg(feature = "bench-internals")]
+    #[test]
+    fn intermediate_stage_matches_fresh_codes_and_heap() {
+        let n = 311;
+        for dim in [129, 200] {
+            let data = clustered(n, dim, 31);
+            for kind in [AffineKind::Dot, AffineKind::SquaredEuclidean] {
+                let sq4 = CodePairs::encode(&data, dim, kind, true);
+                let reused = sq4.into_sq8(&data, dim);
+                let fresh = CodePairs::encode(&data, dim, kind, false);
+                assert_eq!(reused.weights.as_slice(), fresh.weights.as_slice());
+                let mut heap = NeighborHeap::new(n, 16);
+                for point in 0..n {
+                    // Include partial and empty heaps with a mix of old and new edges.
+                    for delta in 1..=point % 17 {
+                        let id = ((point + delta) % n) as i32;
+                        heap.checked_flagged_push(point, id, delta as f32, delta % 2 == 0);
+                    }
+                }
+                let order: Vec<_> = (0..n as u32).rev().collect();
+                for (width, refresh) in [(16, 0), (14, 3), (12, 20)] {
+                    let expected = rescore(&heap, &fresh, width, &order, refresh);
+                    let mut actual = heap.clone();
+                    rescore_in_place(&mut actual, &reused, width, refresh);
+                    assert_eq!(expected.k, actual.k);
+                    assert_eq!(expected.indices, actual.indices);
+                    assert_eq!(expected.distances, actual.distances);
+                    assert_eq!(expected.flags, actual.flags);
+                }
+            }
         }
     }
 

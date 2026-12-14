@@ -44,6 +44,17 @@ HANDOFFS = {
 @contextmanager
 def handoff_options(name, options):
     """The Rust benchmark driver reads these overrides at construction time."""
+    if name.startswith("tile-"):
+        keys = ("RINND_SQ4_TILE", "RINND_SQ8_TILE")
+        if any(k in os.environ for k in keys):
+            raise ValueError("unset RINND_SQ4_TILE and RINND_SQ8_TILE before comparing tiles")
+        try:
+            os.environ.update(dict.fromkeys(keys, name.removeprefix("tile-")))
+            yield options
+        finally:
+            for key in keys:
+                os.environ.pop(key, None)
+        return
     if name not in HANDOFFS:
         yield options
         return
@@ -87,6 +98,38 @@ def augment_mips(data):
     return np.column_stack((data, np.sqrt(norm2.max() - norm2)))
 
 
+def blocked_mips_truth(data, k, count, seed, block=8192):
+    """Exhaustive augmented L2 for wide MIPS rows, keeping one FP64 block in RAM."""
+    sample = np.random.default_rng(seed).choice(len(data), count, replace=False)
+    z = np.empty(len(data), dtype=np.float32)
+    for start in range(0, len(data), block):
+        x = data[start:start + block]
+        z[start:start + block] = np.cumsum(x * x, axis=1, dtype=np.float32)[:, -1]
+    z = np.sqrt(z.max() - z)
+    queries = np.column_stack((data[sample], z[sample])).astype(np.float64)
+    best = np.full((count, k), -np.inf)
+    ids = np.full((count, k), -1)
+    for start in range(0, len(data), block):
+        x = data[start:start + block]
+        rows = np.empty((len(x), data.shape[1] + 1), dtype=np.float64)
+        rows[:, :-1], rows[:, -1] = x, z[start:start + block]
+        norm2 = np.einsum("ij,ij->i", rows, rows)
+        for i in range(0, count, 512):
+            sl = slice(i, i + 512)
+            scores = queries[sl] @ rows.T
+            scores *= 2
+            scores -= norm2
+            local = sample[sl] - start
+            inside = (local >= 0) & (local < len(rows))
+            scores[inside, local[inside]] = -np.inf
+            scores = np.hstack((best[sl], scores))
+            top = np.argpartition(scores, -k, axis=1)[:, -k:]
+            best[sl] = np.take_along_axis(scores, top, axis=1)
+            old = np.take_along_axis(ids[sl], np.minimum(top, k - 1), axis=1)
+            ids[sl] = np.where(top < k, old, start + top - k)
+    return sample, ids
+
+
 def query_hits(data, queries, found, kth, metric):
     """Score original rows using the kth ground-truth distance and VIBE tolerance."""
     hits = []
@@ -123,10 +166,13 @@ def training_reference(data, metric, k, count, seed, cache=None):
         if path.exists():
             with np.load(path, allow_pickle=False) as stored:
                 return stored["sample"], stored["neighbors"]
-    sample, neighbors = graph_truth(
-        augment_mips(data) if metric == "ip" else data,
-        metric in ("cosine", "normalized"), k, count, seed,
-    )
+    if metric == "ip" and data.nbytes > 2**30:
+        sample, neighbors = blocked_mips_truth(data, k, count, seed)
+    else:
+        sample, neighbors = graph_truth(
+            augment_mips(data) if metric == "ip" else data,
+            metric in ("cosine", "normalized"), k, count, seed,
+        )
     if cache is not None:
         # Avoid publishing a partial reference if interrupted during the write.
         with tempfile.TemporaryDirectory(dir=cache) as temp:
@@ -145,7 +191,11 @@ def resolve_handoff(sampling, mode):
 
 def measure(module, args, data, options, mode, seed, truth, queries, kth, metric, sampling):
     sampling = resolve_handoff(sampling, mode)
-    if sampling == "adaptive":
+    check_tiles = sampling.startswith("tile-")
+    compare_outputs = check_tiles or args.baseline_extension
+    if sampling == "ordinary":
+        options = dict(options, initial_single_pass_rounds=0)
+    elif sampling == "adaptive":
         options = dict(options, adaptive_handoff=True)
     elif sampling == "single-pass":
         options = dict(options, single_pass_candidates=True)
@@ -165,8 +215,9 @@ def measure(module, args, data, options, mode, seed, truth, queries, kth, metric
     result = dict(
         dataset=args.dataset, n=len(data), dim=data.shape[1], seed=seed, mode=mode,
         jobs=args.jobs, k=args.neighbors, learn=args.learn, wall=wall,
-        sampling=sampling, initial_single_pass_rounds=(
-            2 if stats.get("adaptive_handoff") else options.get("initial_single_pass_rounds", 0)
+        sampling=sampling, initial_single_pass_rounds=stats.get(
+            "initial_single_pass_rounds",
+            2 if stats.get("adaptive_handoff") else options.get("initial_single_pass_rounds", 0),
         ),
         cap_multiplier=options.get("candidate_cap_multiplier", 0),
         graph_metric="augmented_l2" if metric in ("ip", "augmented_l2") else metric,
@@ -178,17 +229,27 @@ def measure(module, args, data, options, mode, seed, truth, queries, kth, metric
         generation=sum(stats["update_generation_seconds"]),
         application=sum(stats["update_application_seconds"]),
         leaf_init=stats["leaf_initialization_seconds"],
+        rescore_refresh=stats.get("rescore_refresh"),
         rescore=stats["rescore_seconds"], generation_per_iter=stats["update_generation_seconds"],
         changes=stats["updates"], emitted=stats.get("emitted_updates"),
         join_pairs=stats.get("join_pairs"),
     )
-    if sampling == "adaptive":
+    if sampling == "adaptive" or stats.get("adaptive_handoff"):
         if not stats["adaptive_handoff"]:
             raise RuntimeError("adaptive policy requires a short progressive build")
         result.update({key: stats[key] for key in (
             "handoff_probe_seconds", "handoff_promoted_fraction",
             "handoff_early_sq8", "handoff_stopped",
         )})
+    if "join_tile_rows" in stats:
+        result.update(join_tile_rows=stats["join_tile_rows"], join_tile_kernel=stats["join_tile_kernel"])
+    if check_tiles:
+        requested = sampling.removeprefix("tile-")
+        rows = stats["join_tile_rows"]
+        if not result["bits"] or (requested == "auto" and rows == 0) or (
+            requested != "auto" and int(requested) != rows
+        ):
+            raise RuntimeError(f"{sampling} unavailable for this CPU or build")
     if sampling in HANDOFFS:
         plan = HANDOFFS[sampling]
         result.update(refresh=plan.refresh, exact_limit=plan.exact_rounds)
@@ -196,9 +257,9 @@ def measure(module, args, data, options, mode, seed, truth, queries, kth, metric
             plan.exact_rounds is not None and result["iters"] > 2 + plan.exact_rounds
         ):
             raise RuntimeError(f"unexpected iteration schedule for {sampling}")
-    if truth is not None or (metric != "ip" and args.baseline_extension):
+    if truth is not None or check_tiles or (metric != "ip" and args.baseline_extension):
         ids, distances = index._construction_graph if metric == "ip" else index.neighbor_graph
-        if args.baseline_extension:
+        if compare_outputs:
             result["graph_sha256"] = fingerprint(ids, distances)
         if truth is not None:
             sample, expected = truth
@@ -215,7 +276,7 @@ def measure(module, args, data, options, mode, seed, truth, queries, kth, metric
         del ids, distances
     if args.graph_only:
         return [result]
-    if args.baseline_extension:
+    if compare_outputs:
         result["search_graph_sha256"] = fingerprint(*index.search_graph)
         result["search_tree_sha256"] = fingerprint(*index.export_search_tree())
     results = []
@@ -235,7 +296,7 @@ def measure(module, args, data, options, mode, seed, truth, queries, kth, metric
         found = np.stack(answers)
         if found.shape != (len(queries), 100):
             raise RuntimeError(f"expected 100 IDs for each query, got shape {found.shape}")
-        if args.baseline_extension:
+        if compare_outputs:
             # Outside timed search, check distances as well as IDs. The
             # timed single-query calls return IDs only.
             batch_ids, distances = index.query_quantized(
@@ -266,6 +327,8 @@ def paired_graph_deltas(records):
     for mode, arms in by_mode.items():
         # With early sampling held fixed, isolate the precision schedule.
         control = "early" if set(arms) == {"early", "adaptive"} else "default"
+        if "ordinary" in arms:
+            control = "ordinary"
         reference = arms.get(control)
         if not reference:
             continue
@@ -300,16 +363,16 @@ def paired_graph_deltas(records):
 
 
 def run(args):
-    if args.handoff:
+    if args.handoff or args.tile_rows:
         if not hasattr(rinnd.RINND, "_construction_graph"):
-            raise ValueError("--handoff requires a rinnd extension built with --features bench-internals")
+            raise ValueError("this comparison requires a rinnd extension built with --features bench-internals")
         overrides = {"RINND_CODE_ITERS", "RINND_REFRESH", "RINND_BUILD_WIDTH",
                      "RINND_EARLY_CANDIDATES", "RINND_EARLY_SINGLE_PASS",
                      "RINND_EARLY_ROUNDS", "RINND_ADVANCE_CAP_SEED"}
         conflicts = sorted(overrides.intersection(os.environ))
         if conflicts:
             raise ValueError(f"unset conflicting handoff settings {conflicts}")
-        args.sampling = args.handoff
+        args.sampling = args.handoff or [f"tile-{r}" for r in args.tile_rows]
     modules = [("current", rinnd, sampling) for sampling in args.sampling]
     if args.baseline_extension:
         spec = importlib.util.spec_from_file_location("baseline.rinnd", args.baseline_extension)
@@ -380,7 +443,7 @@ def run(args):
                     graph_records.append(measurements[0])
                 for record in measurements:
                     print(json.dumps(dict(record, implementation=name)), flush=True)
-                if args.baseline_extension and reference is not None:
+                if (args.baseline_extension or args.tile_rows) and reference is not None:
                     for a, b in zip(reference, measurements):
                         for key in ("changes", "emitted", "join_pairs", "graph_sha256",
                                     "search_graph_sha256", "search_tree_sha256", "graph_hits",
@@ -404,9 +467,11 @@ if __name__ == "__main__":
                         help="rotate the first paired run to start on the new extension")
     parser.add_argument("--modes", nargs="+", choices=["auto", "exact", "sq8", "sq4"], default=["sq8", "sq4"])
     strategies = parser.add_mutually_exclusive_group()
-    strategies.add_argument("--handoff", nargs="+", choices=["default", "early", "adaptive", "proposed", *HANDOFFS],
+    strategies.add_argument("--handoff", nargs="+", choices=["default", "ordinary", "early", "adaptive", "proposed", *HANDOFFS],
                             help="short-vector schedules (bench-internals). Proposed uses early sampling "
-                                 "for SQ4 and adaptive handoff for SQ8.")
+                                 "for SQ4 and adaptive handoff for SQ8. Ordinary forces retries.")
+    strategies.add_argument("--tile-rows", nargs="+", choices=["0", "1", "2", "4", "auto"],
+                            help="compare tile heights with exact output checks (bench-internals)")
     strategies.add_argument(
         "--sampling", nargs="+", choices=["default", "single-pass", "early", "capped"], default=["default"],
         help="candidate strategies to compare on each seed",
@@ -428,8 +493,12 @@ if __name__ == "__main__":
     parser.add_argument("--rw", type=int, default=200)
     parser.add_argument("--runs", type=int, default=3)
     config = parser.parse_args()
-    if config.handoff and (config.baseline_extension or set(config.modes) - {"sq4", "sq8"}):
-        parser.error("--handoff supports --modes sq4 sq8 on the current extension only")
+    if (config.handoff or config.tile_rows) and (
+        config.baseline_extension or set(config.modes) - {"sq4", "sq8"}
+    ):
+        parser.error("--handoff and --tile-rows support --modes sq4 sq8 on the current extension only")
+    if config.tile_rows and ("0" not in config.tile_rows or len(set(config.tile_rows)) < 2):
+        parser.error("--tile-rows requires 0 and at least one other height")
     if config.handoff and "proposed" in config.handoff:
         if config.early_rounds != 2 or set(config.handoff) - {"default", "proposed"}:
             parser.error("proposed requires two early rounds and can only be paired with default")

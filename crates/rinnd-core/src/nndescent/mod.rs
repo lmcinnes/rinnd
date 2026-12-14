@@ -63,8 +63,18 @@ pub struct NNDescentStats {
     pub code_seconds: f64,
     /// Iterations (the first ones) run on the codes.
     pub approximate_iterations: usize,
-    /// Re-scoring the approximate graph with exact distances.
+    /// Re-scoring the graph at each change of precision.
     pub rescore_seconds: f64,
+    /// Optional SQ8 pass between SQ4 and FP32. These figures are included
+    /// in approximate_iterations, code_seconds and rescore_seconds above.
+    #[cfg(feature = "bench-internals")]
+    pub intermediate_iterations: usize,
+    #[cfg(feature = "bench-internals")]
+    pub intermediate_width: usize,
+    #[cfg(feature = "bench-internals")]
+    pub intermediate_code_seconds: f64,
+    #[cfg(feature = "bench-internals")]
+    pub intermediate_rescore_seconds: f64,
     /// Up to this many nearest edges per heap were marked new at rescore.
     pub rescore_refresh: usize,
     /// Configured initial sampling window, including automatic policies.
@@ -441,6 +451,16 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
     let mut approximate_iterations = 0;
     let mut rescore_seconds = 0.0;
     let mut rescore_refresh = 0;
+    #[cfg(feature = "bench-internals")]
+    let mut intermediate_iterations = 0;
+    #[cfg(feature = "bench-internals")]
+    let mut intermediate_width = 0;
+    #[cfg(feature = "bench-internals")]
+    let mut intermediate_code_seconds = 0.0;
+    #[cfg(feature = "bench-internals")]
+    let mut intermediate_rescore_seconds = 0.0;
+    #[cfg(feature = "bench-internals")]
+    let mut intermediate_bytes = 0;
     let t_init;
     let mut neighbor_graph = if let Some(codes) = codes {
         // Leaf join and early iterations on codes, with wider heaps.
@@ -498,7 +518,38 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
                 }
             }
         }
+        #[cfg(not(feature = "bench-internals"))]
         drop(codes);
+        #[cfg(feature = "bench-internals")]
+        {
+            let rounds = experiment.intermediate_rounds(actual_iters, params.n_iters);
+            if sq4 && rounds > 0 {
+                let started = Instant::now();
+                let middle = codes.into_sq8(data, dim);
+                intermediate_code_seconds = started.elapsed().as_secs_f64();
+                intermediate_bytes = middle.storage_bytes();
+                let started = Instant::now();
+                let k = params.n_neighbors;
+                intermediate_width = experiment.intermediate_width(
+                    progressive::approximate_width(k, n_points, false), k, width,
+                );
+                progressive::rescore_in_place(
+                    &mut approximate, &middle, intermediate_width, experiment.sq8_refresh,
+                );
+                intermediate_rescore_seconds = started.elapsed().as_secs_f64();
+                // Sampling width is unchanged. Recycle the candidate arrays
+                // as for any other iteration, retaining the new/old flags.
+                for _ in 0..rounds {
+                    approximate_iterations += 1;
+                    intermediate_iterations += 1;
+                    if iterate!(&mut approximate, &middle, " (sq8)") <= threshold {
+                        break;
+                    }
+                }
+            } else {
+                drop(codes);
+            }
+        }
         // The exact phase starts with a fresh workspace. Free the old one
         // before allocating the exact heap alongside the approximate heap.
         #[cfg(feature = "candidate-workspace")]
@@ -618,6 +669,12 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         println!("Total measured:     {:>8.3}ms", total * 1000.0);
     }
 
+    #[cfg(feature = "bench-internals")]
+    let (progressive_bytes, code_seconds, rescore_seconds) = (
+        progressive_bytes.max(intermediate_bytes),
+        code_seconds + intermediate_code_seconds,
+        rescore_seconds + intermediate_rescore_seconds,
+    );
     let stats = NNDescentStats {
         forest_seconds: t_forest.as_secs_f64(),
         leaf_initialization_seconds: t_init.as_secs_f64(),
@@ -639,6 +696,14 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         code_seconds,
         approximate_iterations,
         rescore_seconds,
+        #[cfg(feature = "bench-internals")]
+        intermediate_iterations,
+        #[cfg(feature = "bench-internals")]
+        intermediate_width,
+        #[cfg(feature = "bench-internals")]
+        intermediate_code_seconds,
+        #[cfg(feature = "bench-internals")]
+        intermediate_rescore_seconds,
         rescore_refresh,
         initial_single_pass_rounds: initial_rounds,
         adaptive_handoff,

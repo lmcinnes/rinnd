@@ -5,8 +5,66 @@ import pytest
 
 rinnd = pytest.importorskip("rinnd")
 from progressive_vibe import (
-    augment_mips, graph_truth, handoff_options, paired_graph_deltas, query_recall, training_reference,
+    augment_mips, blocked_mips_truth, graph_truth, handoff_options, paired_graph_deltas, query_recall,
+    resolve_handoff, training_reference,
 )
+
+
+def test_proposed_handoff_selects_only_the_requested_precision():
+    assert resolve_handoff("proposed", "sq4") == "early"
+    assert resolve_handoff("proposed", "sq8") == "adaptive"
+    for mode in ("sq4", "sq8"):
+        for name in ("default", "pilot", "early", "adaptive"):
+            assert resolve_handoff(name, mode) == name
+
+
+def test_tile_overrides_are_scoped(monkeypatch):
+    import os
+
+    keys = ("RINND_SQ4_TILE", "RINND_SQ8_TILE")
+    for k in keys:
+        monkeypatch.delenv(k, raising=False)
+    with pytest.raises(RuntimeError):
+        with handoff_options("tile-auto", {}) as opts:
+            assert opts == {}
+            assert all(os.environ[k] == "auto" for k in keys)
+            raise RuntimeError
+    assert all(k not in os.environ for k in keys)
+    monkeypatch.setenv(keys[0], "0")
+    with pytest.raises(ValueError, match="unset"):
+        with handoff_options("tile-2", {}):
+            pass
+    assert os.environ[keys[0]] == "0"
+
+
+@pytest.mark.skipif(not hasattr(rinnd.RINND, "_construction_graph"), reason="needs bench-internals")
+@pytest.mark.parametrize("mode", ["sq4", "sq8"])
+def test_auto_tile_matches_untiled_graph(monkeypatch, mode):
+    for k in ("RINND_SQ4_TILE", "RINND_SQ8_TILE"):
+        monkeypatch.delenv(k, raising=False)
+    data = np.random.default_rng(131).standard_normal((700, 129), dtype=np.float32)
+    kwargs = dict(n_neighbors=30, n_trees=3, progressive_build=mode, n_jobs=2, random_state=47)
+    with handoff_options("tile-0", kwargs) as opts:
+        untiled = rinnd.RINND(data, **opts)
+    with handoff_options("tile-auto", kwargs) as opts:
+        auto = rinnd.RINND(data, **opts)
+    assert untiled.build_stats["join_tile_rows"] == 0
+    assert untiled.build_stats["join_tile_kernel"] is None
+    stats = auto.build_stats
+    assert stats["join_tile_rows"] == {
+        None: 0, "neon-dotprod": 4, "avx512vnni": 4, "avxvnni": 2, "avx2": 2,
+    }[stats["join_tile_kernel"]]
+    assert stats["updates"] == untiled.build_stats["updates"]
+    for x, y in zip(untiled.neighbor_graph, auto.neighbor_graph):
+        assert x.tobytes() == y.tobytes()
+
+
+def test_blocked_mips_reference_matches_full_including_partial_blocks():
+    x = np.random.default_rng(9).standard_normal((554, 63), dtype=np.float32)
+    sample, truth = blocked_mips_truth(x, 30, 513, 93, block=55)
+    rows, expected = graph_truth(augment_mips(x), False, 30, 513, 93)
+    np.testing.assert_array_equal(sample, rows)
+    np.testing.assert_array_equal(np.sort(truth, axis=1), np.sort(expected, axis=1))
 
 
 def test_cache_separates_metrics_seeds_and_data(tmp_path):

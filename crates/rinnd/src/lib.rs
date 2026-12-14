@@ -2165,6 +2165,14 @@ impl PyNNDescent {
         result.set_item("code_seconds", stats.nn_descent.code_seconds)?;
         result.set_item("approximate_iterations", stats.nn_descent.approximate_iterations)?;
         result.set_item("rescore_seconds", stats.nn_descent.rescore_seconds)?;
+        #[cfg(feature = "bench-internals")]
+        {
+            let nn = &stats.nn_descent;
+            result.set_item("intermediate_iterations", nn.intermediate_iterations)?;
+            result.set_item("intermediate_width", nn.intermediate_width)?;
+            result.set_item("intermediate_code_seconds", nn.intermediate_code_seconds)?;
+            result.set_item("intermediate_rescore_seconds", nn.intermediate_rescore_seconds)?;
+        }
         result.set_item("rescore_refresh", stats.nn_descent.rescore_refresh)?;
         result.set_item("initial_single_pass_rounds", stats.nn_descent.initial_single_pass_rounds)?;
         result.set_item("adaptive_handoff", stats.nn_descent.adaptive_handoff)?;

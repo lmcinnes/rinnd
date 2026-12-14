@@ -592,11 +592,24 @@ impl AffineCodes {
     /// that holds the candidate term, so that the distance between rows
     /// `p` and `q` is `offset_p + scale_p <w_p, c_q> + norm_q`.
     pub(crate) fn row_queries(&self, data: &[f32]) -> (AlignedBytes, Vec<RowQuery>) {
-        use rayon::prelude::*;
         assert_eq!(data.len(), self.n_rows * self.dim);
         if self.bits == 4 {
             return self.row_queries_sq4(data);
         }
+        let weights = AlignedBytes::zeroed(self.n_rows * self.stride);
+        let records = vec![RowQuery::default(); self.n_rows];
+        self.fill_sq8_queries(data, weights, records)
+    }
+
+    /// Fill pre-zeroed SQ8 weights, including when the allocation came
+    /// from an earlier stage. Every record is overwritten.
+    pub(crate) fn fill_sq8_queries(
+        &self, data: &[f32], mut weights: AlignedBytes, mut records: Vec<RowQuery>,
+    ) -> (AlignedBytes, Vec<RowQuery>) {
+        use rayon::prelude::*;
+        debug_assert_eq!(self.bits, 8);
+        debug_assert_eq!(weights.len(), self.n_rows * self.stride);
+        debug_assert_eq!(records.len(), self.n_rows);
         let (dim, stride) = (self.dim, self.stride);
         let high: Vec<f32> = self
             .offsets
@@ -604,8 +617,6 @@ impl AffineCodes {
             .zip(&self.scales)
             .map(|(&offset, &scale)| offset + 255.0 * scale)
             .collect();
-        let mut weights = AlignedBytes::zeroed(self.n_rows * stride);
-        let mut records = vec![RowQuery::default(); self.n_rows];
         weights
             .as_mut_i8_slice()
             .par_chunks_mut(stride)

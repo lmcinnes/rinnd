@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from precision_policy import recall_stats
+from candidate_exposure import PRIORS
 
 
 def write(path, rows):
@@ -76,12 +77,85 @@ def diagnostics(path):
                        novel=a["distinct_offers"] - a["already_present"])
 
 
+def coverage_groups(path):
+    groups = defaultdict(dict)
+    for r in map(json.loads, path.open()):
+        group = groups[r["dataset"], r["mode"], r["seed"]]
+        if r["arm"] in group or len(r["coverage"]) != r["sample_size"]:
+            raise ValueError("duplicate run or incomplete coverage")
+        group[r["arm"]] = r
+    for (d, mode, seed), group in sorted(groups.items()):
+        if "base" not in group or len(group) < 2:
+            raise ValueError("coverage needs a base and a treatment")
+        base = group["base"]
+        for arm, r in group.items():
+            for field in ("train_sha256", "reference_sha256", "extension_sha256", "graph_only", "jobs"):
+                if r[field] != base[field]:
+                    raise ValueError(f"unmatched {field}")
+            for a, b in zip(base["coverage"], r["coverage"], strict=True):
+                if any(a[k] != b[k] for k in ("id", "degree", "hubs", "present", "possible")):
+                    raise ValueError("first-join inputs changed")
+        yield d, mode, seed, group
+
+
+def recovery(path):
+    """Compare final hits on truth edges that changed first-join coverage."""
+    for d, mode, seed, group in coverage_groups(path):
+        base = group["base"]
+        for arm, r in group.items():
+            if arm == "base":
+                continue
+            counts = defaultdict(lambda: np.zeros(5, dtype=np.int64))
+            pairs = zip(base["coverage"], r["coverage"], base["final_bits"], r["final_bits"],
+                        base["graph_hits"], r["graph_hits"], strict=True)
+            for a, b, x, y, nx, ny in pairs:
+                if (not 0 <= x < 1 << 30 or not 0 <= y < 1 << 30
+                        or a["present_bits"] != b["present_bits"] or a["possible_bits"] != b["possible_bits"]
+                        or x.bit_count() != nx or y.bit_count() != ny):
+                    raise ValueError("unmatched reference masks")
+                initial, possible = a["present_bits"], a["possible_bits"]
+                before, after = a["covered_bits"], b["covered_bits"]
+                masks = dict(present=initial, unreachable=((1 << 30)-1) & ~(initial | possible),
+                             neither=possible & ~(before | after), both=before & after,
+                             lost=before & ~after, gained=after & ~before)
+                if sum(m.bit_count() for m in masks.values()) != 30:
+                    raise ValueError("invalid coverage partition")
+                for key, mask in masks.items():
+                    counts[key] += [mask.bit_count(), (x & mask).bit_count(), (y & mask).bit_count(),
+                                    (x & ~y & mask).bit_count(), (y & ~x & mask).bit_count()]
+            for key, (total, before, after, lost, gained) in counts.items():
+                yield dict(dataset=d, mode=mode, seed=seed, arm=arm, initial=key, edges=total,
+                           final_base=before, final=after, lost=lost, gained=gained, net=after - before)
+
+
+def first_join(path):
+    """Decompose graph gains by the initial in-degree of the target row."""
+    for d, mode, seed, group in coverage_groups(path):
+        base = group["base"]
+        for arm, r in group.items():
+            rows = r["coverage"]
+            degree = np.array([v["degree"] for v in rows])
+            k = r["stats"]["approximate_width"]
+            for tag, mask in [("all", degree >= 0), ("low", degree < k / 2),
+                              ("middle", (degree >= k / 2) & (degree < 2*k)), ("high", degree >= 2*k)]:
+                if not mask.any():
+                    continue
+                counts = {f: int(np.array([v[f] for v in rows])[mask].sum())
+                          for f in ("hubs", "lists", "present", "possible", "covered", "visits")}
+                final = np.array(r["graph_hits"])[mask]
+                prior = np.array(base["graph_hits"])[mask]
+                yield dict(dataset=d, mode=mode, seed=seed, arm=arm, band=tag, rows=int(mask.sum()),
+                           **counts, repeats=counts["visits"] - counts["covered"],
+                           covered_pct=100*counts["covered"]/max(1, counts["possible"]),
+                           graph_pct=100*final.mean()/30, graph_pp=100*(final-prior).mean()/30)
+
+
 def measurement(r):
     s = r["stats"]
     return dict(wall=r.get("delivered_seconds", r["wall"]),
                 rss_mib=r.get("delivered_peak_bytes", r["peak_bytes"])/2**20, raw=s["raw_graph_seconds"],
-                # Round two starts on a common graph. Later rounds can
-                # have different active sets and convergence histories.
+                # Round two starts on a common graph only for policies
+                # that do not change the first join.
                 second_candidates=s["candidate_seconds"][1],
                 second_joins=s["join_pairs"][1], second_emitted=s["emitted_updates"][1],
                 candidates=sum(s["candidate_seconds"]), generation=sum(s["update_generation_seconds"]),
@@ -93,7 +167,7 @@ def builds(path):
     groups = defaultdict(dict)
     for r in map(json.loads, path.open()):
         by_seed = groups[r["dataset"], r["mode"], r["arm"]]
-        if r["seed"] in by_seed or r["audit"]:
+        if r["seed"] in by_seed or r["audit"] or "coverage" in r:
             raise ValueError("duplicate or instrumented run in timed results")
         by_seed[r["seed"]] = r
     if not groups or {d[:2] for d in groups if d[2] == "base"} != {d[:2] for d in groups if d[2] != "base"}:
@@ -115,7 +189,7 @@ def builds(path):
         for ref, trial in zip(a, b):
             for field in ("updates", "emitted_updates", "join_pairs"):
                 # Degree weighting has a prior even on the initial all-new pass.
-                prior = any(s.startswith("degree-") for s in arm.split("+"))
+                prior = any(s.split("-")[0] in (*PRIORS, "width") for s in arm.split("+"))
                 if (len(ref["stats"][field]) < 2 or len(trial["stats"][field]) < 2
                         or (not prior and ref["stats"][field][0] != trial["stats"][field][0])):
                     raise ValueError(f"unmatched first round or missing second round in {field}")
@@ -146,7 +220,8 @@ def builds(path):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    functions = {"builds": builds, "audit": diagnostics, "yi": replays}
+    functions = {"builds": builds, "audit": diagnostics, "yi": replays,
+                 "coverage": first_join, "recovery": recovery}
     parser.add_argument("kind", choices=functions)
     parser.add_argument("input", type=Path)
     parser.add_argument("output", type=Path)

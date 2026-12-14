@@ -12,6 +12,10 @@ from sq8_schedule import order
 FIELDS = ("comparisons", "hub_pairs", "pairs", "offers", "distinct_offers", "already_present")
 LISTS = tuple(f"{kind}_{stat}" for kind in ("new", "union")
               for stat in ("covered", "incidences", "squares", "maximum"))
+PRIORS = ("degree", "newdegree", "front", "square", "sparse", "frozen", "online", "full", "traffic",
+          "direction", "near", "margin", "bridge")
+COVERAGE = ("id", "degree", "hubs", "lists", "present", "possible", "covered", "visits")
+MASKS = ("present_bits", "possible_bits", "covered_bits")
 
 
 def settings(arm):
@@ -22,11 +26,19 @@ def settings(arm):
         if len(parts) != 2:
             raise ValueError(arm)
         combined = {**settings(parts[0]), **settings(parts[1])}
-        if "RINND_RANK" not in combined or "RINND_EXPOSURE" not in combined:
-            raise ValueError("combine one heap policy and one filter")
+        if "RINND_RANK" not in combined or not ("RINND_EXPOSURE" in combined or "RINND_EARLY_CANDIDATES" in combined):
+            raise ValueError("combine one heap policy with a filter or width")
         return combined
     method, level, rounds = arm.split("-")
-    if method in ("old", "history", "degree"):
+    if method == "width":
+        if not 1 <= int(level) < 30 or int(rounds) < 1:
+            raise ValueError(arm)
+        return dict(RINND_EARLY_CANDIDATES=level, RINND_EARLY_ROUNDS=rounds)
+    if method in ("near", "margin", "bridge"):
+        if int(level) not in (1, 2, 4, 8) or int(rounds) < 1:
+            raise ValueError(arm)
+        return dict(RINND_RANK=method, RINND_RANK_POWER=level, RINND_RANK_SCALE="2", RINND_RANK_ROUNDS=rounds)
+    if method in ("old", "olddegree", "history", *PRIORS):
         if not 1 <= int(level) <= 256 or int(rounds) < 1:
             raise ValueError(arm)
         return dict(RINND_RANK=method, RINND_RANK_SCALE=level, RINND_RANK_ROUNDS=rounds)
@@ -57,6 +69,26 @@ def audit(stderr, rounds, weighted=False):
     return values
 
 
+def coverage(stderr, sample):
+    records = []
+    for line in stderr.splitlines():
+        if line.startswith("COVERAGE "):
+            values = list(map(int, line.split()[1:]))
+            fields = COVERAGE if len(values) == len(COVERAGE) else COVERAGE + MASKS
+            r = dict(zip(fields, values, strict=True))
+            if "covered_bits" in r:
+                if (any(not 0 <= r[k] < 1 << 30 or r[k].bit_count() != r[k[:-5]] for k in MASKS)
+                        or r["present_bits"] & r["possible_bits"] or r["covered_bits"] & ~r["possible_bits"]):
+                    raise ValueError("inconsistent reference masks")
+            if not (0 <= r["covered"] <= r["possible"] <= 30 - r["present"] <= 30
+                    and 0 <= r["lists"] <= r["hubs"] and r["visits"] >= r["covered"]):
+                raise ValueError("invalid first-join coverage")
+            records.append(r)
+    if not records or [r["id"] for r in records] != sample:
+        raise ValueError("unmatched coverage sample")
+    return records
+
+
 def run(args):
     if args.wide and (args.graph_only or args.modes != ["sq8"]):
         raise ValueError("--wide needs --modes sq8 and a searchable index")
@@ -82,6 +114,8 @@ def run(args):
                            "--truth-cache", str(args.truth_cache)]
                     if args.graph_only:
                         cmd.append("--graph-only")
+                    if args.coverage:
+                        cmd.append("--coverage")
                     if args.wide:
                         cmd.extend(["--initial-single-pass-rounds", "2"])
                     p = subprocess.run(cmd, env={**env, **settings(arm)}, text=True, capture_output=True)
@@ -99,7 +133,11 @@ def run(args):
                                 or r["search"] != "sq4" or r["duplicate_query_ids"]))):
                         raise RuntimeError("invalid build or measurement")
                     r["position"] = pos
-                    r["audit"] = audit(p.stderr, len(s["updates"]) if args.audit else 0,
+                    stderr = p.stderr
+                    if args.coverage:
+                        r["coverage"] = coverage(stderr, r.pop("sample_ids"))
+                        stderr = "\n".join(s for s in stderr.splitlines() if not s.startswith("COVERAGE "))
+                    r["audit"] = audit(stderr, len(s["updates"]) if args.audit else 0,
                                        "RINND_RANK" in settings(arm))
                     print(json.dumps(r), flush=True)
                     detail = (f"delivered {r['delivered_seconds']:.3f}s" if args.graph_only
@@ -121,6 +159,7 @@ if __name__ == "__main__":
     p.add_argument("--modes", nargs="+", choices=("sq4", "sq8"), default=["sq4", "sq8"])
     p.add_argument("--jobs", type=int, default=8)
     p.add_argument("--audit", action="store_true")
+    p.add_argument("--coverage", action="store_true", help="instrument first-join truth coverage, invalidates timings")
     p.add_argument("--graph-only", action="store_true")
     p.add_argument("--wide", action="store_true", help="use 40 slots and two single-pass rounds for all SQ8 arms")
     run(p.parse_args())

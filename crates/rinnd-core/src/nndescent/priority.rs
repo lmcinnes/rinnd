@@ -1,10 +1,12 @@
 //! Deterministic, frequency-weighted candidate priorities (benchmarks only).
 //! A smaller key wins. Keep the existing uniform or single-pass draw,
 //! multiplying its key by a soft penalty for repeated appearances.
-//! All writers finish before consumers start. No atomics, extra RNG draws
-//! or changes to the retry flags for losing offers.
+//! The online variant uses only a producer's own history. All other
+//! estimates are frozen before the pass. No per-edge synchronization,
+//! extra RNG draws or changes to the retry flags for losing offers.
 
 use super::{CandidateSets, NeighborHeap};
+use std::sync::{Mutex, MutexGuard};
 
 #[derive(Default, PartialEq, Clone, Copy)]
 enum Policy {
@@ -13,6 +15,18 @@ enum Policy {
     Old,
     History,
     Degree,
+    DegreeNew,
+    DegreeOld,
+    Square,
+    Sparse,
+    Frozen,
+    Online,
+    Full,
+    Traffic,
+    Direction,
+    Near,
+    Margin,
+    Bridge,
 }
 
 #[derive(Default)]
@@ -21,27 +35,110 @@ pub(super) struct Sampler {
     scale: f32,
     round: usize,
     counts: Vec<u8>,
+    factors: Vec<f32>,
+    power: u32,
+    local: Vec<Mutex<Vec<u8>>>,
 }
 
 #[derive(Default, Clone, Copy)]
 pub(super) struct Weights<'a> {
     counts: &'a [u8],
     scale: f32,
+    policy: Policy,
+    factors: &'a [f32],
+    power: u32,
+    local: &'a [Mutex<Vec<u8>>],
 }
 
-impl Weights<'_> {
+impl<'a> Weights<'a> {
+    /// Each producer owns its scratch for a whole pass. The lock only
+    /// lends a disjoint buffer through Rayon's shared closure. Ownership
+    /// follows the fixed source block and is independent of scheduling.
+    pub(super) fn producer(self, producer: usize, new: bool, n: usize) -> Option<MutexGuard<'a, Vec<u8>>> {
+        let mut counts = self.local.get(producer)?.lock().unwrap();
+        if new {
+            counts.clear();
+            counts.resize(n, 0);
+        }
+        Some(counts)
+    }
+
+    /// Correct the scale as history grows. Without this, reverse offers
+    /// from the start of a producer's block have systematically lower
+    /// keys than equally popular candidates near the end.
+    #[inline(always)]
+    pub(super) fn normalizer(self, seen: usize, k: usize, n: usize) -> f32 {
+        (self.scale + seen as f32 * k as f32 / n as f32).recip()
+    }
+
+    #[inline(always)]
+    pub(super) fn online_pair(
+        self, counts: &mut [u8], new: bool, norm: f32, source: usize, dest: usize,
+        forward: f32, reverse: f32,
+    ) -> (f32, f32) {
+        let f = (self.scale + counts[dest] as f32) * norm;
+        let r = (self.scale + counts[source] as f32) * norm;
+        if new {
+            counts[dest] = counts[dest].saturating_add(1);
+        }
+        (forward * f, reverse * r)
+    }
+
     #[inline(always)]
     pub(super) fn key(&self, id: usize, draw: f32) -> f32 {
-        if self.counts.is_empty() {
+        if matches!(self.policy, Policy::Full | Policy::Traffic) {
+            draw * (self.scale + self.factors[id])
+        } else if self.counts.is_empty() {
             draw
         } else {
-            draw * (self.scale + self.counts[id] as f32)
+            let weight = self.scale + self.counts[id] as f32;
+            if self.policy == Policy::Square { draw * weight * weight } else { draw * weight }
+        }
+    }
+
+    // Two views of the same edge. A reverse offer brings the source
+    // into the destination's list. In single-pass mode the complementary
+    // draw must be taken before any change of scale.
+    #[inline(always)]
+    pub(super) fn pair(
+        self, source: usize, dest: usize, distance: impl FnOnce() -> f32,
+        forward: f32, reverse: f32,
+    ) -> (f32, f32) {
+        if self.policy == Policy::Direction {
+            return (forward, reverse * self.scale);
+        }
+        let f = self.key(dest, forward);
+        let r = self.key(source, reverse);
+        if !matches!(self.policy, Policy::Near | Policy::Margin | Policy::Bridge) {
+            return (f, r);
+        }
+        let d = distance();
+        let penalty = |id: usize| {
+            let inv = self.factors[id];
+            if inv == 0.0 || !d.is_finite() {
+                return 1.0;
+            }
+            // Bound the odds even on duplicate vectors or noisy codes.
+            let x = (d * inv).clamp(0.25, 4.0);
+            let square = x * x;
+            let fourth = square * square;
+            match self.power {
+                1 => x,
+                2 => square,
+                4 => fourth,
+                _ => fourth * fourth,
+            }
+        };
+        if self.policy == Policy::Margin {
+            (f * penalty(dest), r * penalty(source))
+        } else {
+            (f * penalty(source), r * penalty(dest))
         }
     }
 }
 
 impl Sampler {
-    pub(super) fn begin(&mut self, graph: &NeighborHeap, round: usize) {
+    pub(super) fn begin(&mut self, graph: &NeighborHeap, round: usize, width: usize, single: bool) {
         let Ok(name) = std::env::var("RINND_RANK") else {
             self.policy = Policy::Uniform;
             return;
@@ -65,14 +162,62 @@ impl Sampler {
             "old" => Policy::Old,
             "history" => Policy::History,
             "degree" => Policy::Degree,
+            // Start on the all-new graph. After that, avoid deferring
+            // popular fresh edges in rounds with ordinary retry flags.
+            "front" if round == 1 || single => Policy::Degree,
+            "front" => Policy::DegreeOld,
+            "newdegree" => Policy::DegreeNew,
+            "olddegree" => Policy::DegreeOld,
+            "square" => Policy::Square,
+            "sparse" => Policy::Sparse,
+            "frozen" => Policy::Frozen,
+            "online" => Policy::Online,
+            "full" => Policy::Full,
+            "traffic" => Policy::Traffic,
+            "direction" => Policy::Direction,
+            "near" => Policy::Near,
+            "margin" => Policy::Margin,
+            "bridge" => Policy::Bridge,
             _ => panic!("unknown RINND_RANK"),
         };
-        if self.policy == Policy::Degree {
-            self.count(&graph.indices, graph.k);
+        match self.policy {
+            Policy::Online => {
+                self.local.resize_with(rayon::current_num_threads(), Mutex::default);
+            }
+            Policy::Full => {
+                self.factors.clear();
+                self.factors.resize(graph.n_points, 0.0);
+                for &id in &graph.indices {
+                    if id >= 0 {
+                        self.factors[id as usize] += 1.0;
+                    }
+                }
+            }
+            Policy::Traffic => self.factors = traffic(graph, width),
+            Policy::Direction => self.scale = self.scale.recip(),
+            Policy::Near | Policy::Margin | Policy::Bridge => {
+                self.power = option("RINND_RANK_POWER", 4) as u32;
+                assert!(matches!(self.power, 1 | 2 | 4 | 8));
+                self.factors.clear();
+                self.factors.extend(graph.distances.chunks_exact(graph.k.max(1)).map(|row| {
+                    let root = row[0];
+                    if root.is_finite() && root >= f32::MIN_POSITIVE { root.recip() } else { 0.0 }
+                }));
+                if self.policy == Policy::Bridge {
+                    self.count(&graph.indices, graph.k);
+                }
+            }
+            Policy::DegreeOld if round == 1 => {}
+            Policy::Degree | Policy::DegreeOld | Policy::DegreeNew | Policy::Square | Policy::Sparse => {
+                self.count(&graph.indices, graph.k);
+            }
+            // One snapshot per precision workspace, including the leaf heap.
+            Policy::Frozen if self.counts.is_empty() => self.count(&graph.indices, graph.k),
+            _ => {}
         }
     }
 
-    /// One row in each group of eight. The sampled offset changes with
+    /// One row in each group of eight (16 for Sparse). The offset changes with
     /// round and block. Each ID appears at most once in a completed row.
     fn count(&mut self, ids: &[i32], width: usize) {
         if width == 0 {
@@ -81,9 +226,10 @@ impl Sampler {
         self.counts.clear();
         self.counts.resize(ids.len() / width, 0);
         let salt = (self.round as u32).wrapping_mul(0x85eb_ca6b);
-        for (block, chunk) in ids.chunks(8 * width).enumerate() {
+        let bits = if self.policy == Policy::Sparse { 4 } else { 3 };
+        for (block, chunk) in ids.chunks(width << bits).enumerate() {
             let h = (block as u32 ^ salt).wrapping_mul(0x9e37_79b1);
-            let start = (h >> 29) as usize * width;
+            let start = (h >> (32 - bits)) as usize * width;
             if let Some(row) = chunk.get(start..start + width) {
                 for &q in row {
                     if q >= 0 {
@@ -102,11 +248,116 @@ impl Sampler {
     }
 
     pub(super) fn weights(&self, new_pass: bool) -> Weights<'_> {
-        if self.policy == Policy::Uniform || (new_pass && self.policy == Policy::Old) {
+        if self.policy == Policy::Uniform
+            || (new_pass && matches!(self.policy, Policy::Old | Policy::DegreeOld))
+            || (!new_pass && self.policy == Policy::DegreeNew)
+        {
             Weights::default()
         } else {
-            Weights { counts: &self.counts, scale: self.scale }
+            Weights {
+                counts: &self.counts, scale: self.scale, policy: self.policy,
+                factors: &self.factors, power: self.power,
+                local: &self.local,
+            }
         }
+    }
+}
+
+/// Each point can enter both its outgoing and incoming neighbors' lists.
+/// Materialize that union only for the expensive reference and diagnostics.
+/// Visiting rows in order keeps each unique hub list sorted.
+fn incidence(graph: &NeighborHeap) -> Vec<Vec<i32>> {
+    let mut hubs = vec![Vec::new(); graph.n_points];
+    for (i, row) in graph.indices.chunks_exact(graph.k.max(1)).enumerate() {
+        for &q in row {
+            if q >= 0 {
+                hubs[q as usize].push(i as i32);
+            }
+        }
+    }
+    for (h, row) in hubs.iter_mut().enumerate() {
+        row.extend(graph.get_row(h).0.iter().copied().filter(|&q| q >= 0));
+        row.sort_unstable();
+        row.dedup();
+    }
+    hubs
+}
+
+/// Expected list appearances under uniform sampling of unique proposals,
+/// ignoring flags and directional preferences. Normalize to mean k to
+/// put the smoothing constant on the same scale as full in-degree.
+fn traffic(graph: &NeighborHeap, width: usize) -> Vec<f32> {
+    let hubs = incidence(graph);
+    let slots: usize = hubs.iter().map(|v| width.min(v.len())).sum();
+    let scale = graph.k as f32 * graph.n_points as f32 / slots.max(1) as f32;
+    let mut exposure = vec![0.0; graph.n_points];
+    for row in hubs {
+        let share = scale * width.min(row.len()) as f32 / row.len().max(1) as f32;
+        for q in row {
+            exposure[q as usize] += share;
+        }
+    }
+    exposure
+}
+
+fn common(mut a: &[i32], mut b: &[i32]) -> usize {
+    let mut count = 0;
+    while let (Some(&x), Some(&y)) = (a.first(), b.first()) {
+        count += usize::from(x == y);
+        a = &a[usize::from(x <= y)..];
+        b = &b[usize::from(y <= x)..];
+    }
+    count
+}
+
+/// Diagnostics only. All valid edges on the first pass are new.
+/// For each missing directed truth edge count both the possible common
+/// hubs and those that actually retained both endpoints. The truth file
+/// is read after selection and is never used to choose candidates.
+pub(super) fn audit_first_join(graph: &NeighborHeap, lists: &CandidateSets) {
+    let Some(path) = std::env::var_os("RINND_RANK_REFERENCE") else { return };
+    let bytes = std::fs::read(path).expect("missing sample reference");
+    assert_eq!(bytes.len() % (31 * 4), 0);
+    let offers = incidence(graph);
+    let mut chosen = vec![Vec::new(); graph.n_points];
+    let mut degree = vec![0usize; graph.n_points];
+    for &q in &graph.indices {
+        if q >= 0 {
+            degree[q as usize] += 1;
+        }
+    }
+    for h in 0..lists.n_vertices {
+        for &id in lists.get_new(h) {
+            if id >= 0 {
+                chosen[id as usize].push(h as i32);
+            }
+        }
+    }
+    for record in bytes.chunks_exact(31 * 4) {
+        let mut ids = record.chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+        let q = ids.next().unwrap();
+        let (mut present, mut possible, mut covered, mut visits) = (0u32, 0u32, 0u32, 0);
+        for (slot, p) in ids.enumerate() {
+            let bit = 1 << slot;
+            if graph.get_row(q).0.contains(&(p as i32)) {
+                present |= bit;
+                continue;
+            }
+            let routes = common(&offers[q], &offers[p]);
+            let hits = common(&chosen[q], &chosen[p]);
+            assert!(hits <= routes);
+            if routes > 0 {
+                possible |= bit;
+            }
+            if hits > 0 {
+                covered |= bit;
+            }
+            visits += hits;
+        }
+        eprintln!("COVERAGE {q} {} {} {} {} {} {} {visits} {present} {possible} {covered}",
+            degree[q], offers[q].len(), chosen[q].len(),
+            present.count_ones(), possible.count_ones(), covered.count_ones());
     }
 }
 
@@ -164,5 +415,70 @@ mod tests {
         sample.count(&[0, -1].repeat(4096), 2);
         assert_eq!(sample.counts[0], 255);
         assert_eq!(sample.counts.iter().filter(|&&n| n > 0).count(), 1);
+    }
+
+    #[test]
+    fn priorities_keep_orientation_and_use_original_draws() {
+        let w = Weights { policy: Policy::Degree, counts: &[2, 6], scale: 2., ..Default::default() };
+        let unused = || panic!("degree should not read the distance");
+        assert_eq!(w.pair(0, 1, unused, 0.25, 0.375), (2., 1.5));
+        let w = Weights { policy: Policy::Direction, scale: 0.25, ..Default::default() };
+        assert_eq!(w.pair(0, 1, unused, 0.25, 0.375), (0.25, 0.09375));
+        let w = Weights { policy: Policy::Full, factors: &[2., 6.], scale: 2., ..Default::default() };
+        assert_eq!(w.pair(0, 1, unused, 0.25, 0.375), (2., 1.5));
+    }
+
+    #[test]
+    fn online_counts_are_local_and_read_only_on_the_second_pass() {
+        let storage = [Mutex::default(), Mutex::default()];
+        let w = Weights { policy: Policy::Online, local: &storage, scale: 1., ..Default::default() };
+        for (producer, destination) in [(0, 1), (1, 2)] {
+            let mut counts = w.producer(producer, true, 3).unwrap();
+            let norm = w.normalizer(0, 1, 3);
+            assert_eq!(w.online_pair(&mut counts, true, norm, 0, destination, 0.5, 0.25), (0.5, 0.25));
+        }
+        let mut counts = w.producer(0, false, 3).unwrap();
+        assert_eq!(counts.as_slice(), [0, 1, 0]);
+        assert_eq!(w.online_pair(&mut counts, false, w.normalizer(1, 3, 3), 1, 0, 0.5, 0.25), (0.25, 0.25));
+        assert_eq!(counts.as_slice(), [0, 1, 0]);
+        drop(counts);
+        assert_eq!(w.producer(0, true, 3).unwrap().as_slice(), [0; 3]);
+    }
+
+    #[test]
+    fn isolate_new_and_old_degrees() {
+        let mut s = Sampler { policy: Policy::DegreeNew, scale: 2., counts: vec![3], ..Default::default() };
+        assert_eq!(s.weights(true).key(0, 1.), 5.);
+        assert_eq!(s.weights(false).key(0, 1.), 1.);
+        s.policy = Policy::DegreeOld;
+        assert_eq!(s.weights(true).key(0, 1.), 1.);
+        assert_eq!(s.weights(false).key(0, 1.), 5.);
+    }
+
+    #[test]
+    fn relative_distances_use_the_right_radius_and_bound_odds() {
+        let near = Weights {
+            policy: Policy::Near, power: 2, factors: &[0.5, 1., 0.], ..Default::default()
+        };
+        let margin = Weights { policy: Policy::Margin, ..near };
+        let bridge = Weights { policy: Policy::Bridge, scale: 2., counts: &[2, 6], ..near };
+        assert_eq!(near.pair(0, 1, || 1., 0.25, 0.5), (0.0625, 0.5));
+        assert_eq!(margin.pair(0, 1, || 1., 0.25, 0.5), (0.25, 0.125));
+        assert_eq!(bridge.pair(0, 1, || 1., 0.25, 0.5), (0.5, 2.));
+        assert_eq!(near.pair(0, 2, || -1., 0.25, 0.5), (0.015625, 0.5));
+        assert_eq!(near.pair(0, 1, || f32::NAN, 0.25, 0.5), (0.25, 0.5));
+    }
+
+    #[test]
+    fn opportunity_counts_merge_reciprocal_offers_and_charge_busy_hubs_less() {
+        let mut graph = NeighborHeap::new(4, 2);
+        graph.indices.copy_from_slice(&[1, 2, 0, -1, 3, -1, -1, -1]);
+        let lists = incidence(&graph);
+        assert_eq!(lists, [vec![1, 2], vec![0], vec![0, 3], vec![2]]);
+        assert_eq!(common(&lists[0], &lists[3]), 1);
+        assert_eq!(common(&lists[1], &lists[3]), 0);
+        assert_eq!(common(&[1, 3, 5], &[0, 1, 2, 5]), 2);
+        assert_eq!(traffic(&graph, 1), [3., 1., 3., 1.]);
+        assert_eq!(traffic(&graph, 0), [0.; 4]);
     }
 }

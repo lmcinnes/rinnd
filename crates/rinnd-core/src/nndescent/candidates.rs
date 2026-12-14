@@ -1014,31 +1014,49 @@ impl CandidatePass<'_> {
                 let start = producer * block;
                 let mut rng = FastRng::new(self.seeds[producer]);
                 let mut buckets = vec![Vec::new(); graph.n_points.div_ceil(bucket_rows)];
-                for i in start..(start + block).min(graph.n_points) {
+                let end = (start + block).min(graph.n_points);
+                #[cfg(feature = "bench-internals")]
+                let mut local = self.weights.producer(producer, want_new, graph.n_points);
+                for i in start..end {
                     let source_active = enabled(i);
                     let row = i * graph.k..(i + 1) * graph.k;
-                    for (&neighbor, &flag) in graph.indices[row.clone()].iter().zip(&graph.flags[row]) {
+                    #[cfg(feature = "bench-internals")]
+                    let norm = if local.is_some() {
+                        let seen = if want_new { i - start } else { end - start };
+                        self.weights.normalizer(seen, graph.k, graph.n_points)
+                    } else {
+                        1.0
+                    };
+                    for (_slot, (&neighbor, &flag)) in graph.indices[row.clone()].iter().zip(&graph.flags[row]).enumerate() {
                         if neighbor < 0 {
                             continue;
                         }
                         let priority = rng.next_float();
+                        let dest = neighbor as usize;
+                        // Count every valid edge during the new scan,
+                        // including old edges skipped by this pass.
+                        #[cfg(feature = "bench-internals")]
+                        let online = local.as_mut().map(|counts| self.weights.online_pair(
+                            counts, want_new, norm, i, dest, priority, reverse_priority(priority, self.single_pass),
+                        ));
                         if (flag != 0) != want_new {
                             continue;
                         }
-                        let dest = neighbor as usize;
+                        #[cfg(feature = "bench-internals")]
+                        let (priority, reverse) = online.unwrap_or_else(|| self.weights.pair(
+                            i, dest, || graph.distances[i * graph.k + _slot],
+                            priority, reverse_priority(priority, self.single_pass),
+                        ));
                         if source_active && cap.is_none_or(|c| c.keep(i, dest)) {
-                            #[cfg(feature = "bench-internals")]
-                            let priority = self.weights.key(dest, priority);
                             push(ids, ranks, i - start, priority, neighbor);
                         }
                         if !enabled(dest) || cap.is_some_and(|c| !c.keep(dest, i)) {
                             continue;
                         }
+                        #[cfg(not(feature = "bench-internals"))]
                         let priority = reverse_priority(priority, self.single_pass);
-                        // The reverse candidate is the source. Weight the
-                        // original reverse draw exactly once before routing.
                         #[cfg(feature = "bench-internals")]
-                        let priority = self.weights.key(i, priority);
+                        let priority = reverse;
                         if dest.wrapping_sub(start) < block {
                             #[cfg(feature = "bench-internals")]
                             self.incoming.record(dest, i);

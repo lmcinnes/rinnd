@@ -3,8 +3,8 @@ import json
 
 import pytest
 
-from candidate_exposure import audit, settings
-from summarize_exposure import builds, diagnostics
+from candidate_exposure import audit, coverage, settings
+from summarize_exposure import builds, diagnostics, recovery
 
 
 def test_exposure_options():
@@ -12,10 +12,42 @@ def test_exposure_options():
     assert settings("anchor-80-3") == dict(
         RINND_EXPOSURE="anchor", RINND_EXPOSURE_LEVEL="80", RINND_EXPOSURE_ROUNDS="3")
     assert settings("old-8-3+fast-12-3") == {**settings("old-8-3"), **settings("fast-12-3")}
+    assert settings("bridge-4-2+width-28-1") == dict(
+        RINND_RANK="bridge", RINND_RANK_SCALE="2", RINND_RANK_POWER="4", RINND_RANK_ROUNDS="2",
+        RINND_EARLY_CANDIDATES="28", RINND_EARLY_ROUNDS="1")
+    assert settings("full-16-99")["RINND_RANK_SCALE"] == "16"
     for value in ("unknown-40-2", "anchor-101-2", "random-257-2", "shared-8-0",
-                  "history-0-3", "old-8-3+degree-8-3"):
+                  "history-0-3", "old-8-3+degree-8-3", "near-3-1", "width-30-1", "width-0-2"):
         with pytest.raises(ValueError):
             settings(value)
+
+
+def test_require_matched_coverage():
+    line = "COVERAGE 35 51 67 49 7 19 8 15"
+    [r] = coverage(line, [35])
+    assert (r["possible"], r["covered"], r["visits"]) == (19, 8, 15)
+    with pytest.raises(ValueError):
+        coverage(line, [36])
+    with pytest.raises(ValueError):
+        coverage(line.replace("19 8", "19 20"), [35])
+
+
+def test_recovery_partitions_true_edges(tmp_path):
+    # First edge present, second met only in the control, third only in
+    # the trial. The trial recovers the second and adds the third.
+    line = "COVERAGE 3 10 10 5 1 2 1 2 1 6 "
+    base = dict(dataset="d", mode="sq4", seed=9, train_sha256="t", reference_sha256="r",
+                extension_sha256="e", graph_only=True, jobs=8, sample_size=1,
+                arm="base", coverage=coverage(line+"2", [3]), final_bits=[3], graph_hits=[2])
+    trial = dict(base, arm="degree-2-1", coverage=coverage(line+"4", [3]), final_bits=[7], graph_hits=[3])
+    path = tmp_path / "trace"
+    path.write_text(json.dumps(base)+"\n"+json.dumps(trial))
+    rows = {r["initial"]: r for r in recovery(path)}
+    assert sum(r["edges"] for r in rows.values()) == 30
+    assert rows["lost"]["final"] == 1
+    assert rows["gained"]["net"] == 1
+    with pytest.raises(ValueError):
+        coverage(line+"8", [3])
 
 
 def test_separate_comparison_and_proposal_counts(tmp_path):
@@ -51,7 +83,7 @@ def test_paired_delivery_and_invalid_inputs(tmp_path):
     assert summary["rss_mib"] == 1
     assert summary["graph_pp"] == pytest.approx(100/60)
     assert "query_pp" not in summary
-    for mismatch in (dict(seed=6), dict(reference_sha256="x"), dict(audit=[1]),
+    for mismatch in (dict(seed=6), dict(reference_sha256="x"), dict(audit=[1]), dict(coverage=[1]),
                      dict(stats=dict(stats, join_pairs=[11, 5]))):
         with pytest.raises(ValueError):
             save([a, dict(b, **mismatch)])

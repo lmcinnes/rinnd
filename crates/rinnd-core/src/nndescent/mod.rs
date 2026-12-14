@@ -409,7 +409,7 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
             #[cfg(all(feature = "bench-internals", feature = "candidate-workspace"))]
             {
                 candidate_workspace.incoming.prepare(n_points, actual_iters);
-                candidate_workspace.sampler.begin($graph, actual_iters);
+                candidate_workspace.sampler.begin($graph, actual_iters, round_width, round_single_pass);
             }
             #[cfg(feature = "candidate-workspace")]
             let (candidates, phases) = CandidateSets::build_from_graph_reusing(
@@ -430,6 +430,10 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
                 #[cfg(not(feature = "candidate-workspace"))]
                 &exposure::Incoming::default(),
             );
+            #[cfg(feature = "bench-internals")]
+            if actual_iters == 1 {
+                priority::audit_first_join($graph, &candidates);
+            }
             candidate_seconds.push(t_cand_start.elapsed().as_secs_f64());
             candidate_phases.push(phases);
 

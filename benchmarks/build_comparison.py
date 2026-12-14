@@ -8,6 +8,7 @@ from pathlib import Path
 import resource
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -51,10 +52,29 @@ def worker(args, seed, arm):
         data = augment_mips(data)
         config = dict(metric="euclidean")
         metric = "augmented_l2"
-    start_rss = peak_bytes()
-    started = time.perf_counter()
-    index = rinnd.RINND(data, **config, **options, graph_only=args.graph_only,
-                       quantization=None if args.graph_only else args.search)
+
+    def construct():
+        return rinnd.RINND(data, **config, **options, graph_only=args.graph_only,
+                           quantization=None if args.graph_only else args.search)
+
+    if args.coverage:
+        # Separate instrumented run. Provide the very same sampled IDs used
+        # to score the final graph, in little-endian rows of 1 + 30 u32.
+        sample, truth = training_reference(data, metric, 30, args.sample, args.sample_seed, args.truth_cache)
+        with tempfile.NamedTemporaryFile() as reference:
+            reference.write(np.column_stack((sample, truth)).astype("<u4").tobytes())
+            reference.flush()
+            os.environ["RINND_RANK_REFERENCE"] = reference.name
+            start_rss = peak_bytes()
+            started = time.perf_counter()
+            try:
+                index = construct()
+            finally:
+                del os.environ["RINND_RANK_REFERENCE"]
+    else:
+        start_rss = peak_bytes()
+        started = time.perf_counter()
+        index = construct()
     seconds = time.perf_counter() - started
     rss = peak_bytes()
     delivery = {}
@@ -67,13 +87,16 @@ def worker(args, seed, arm):
         raise RuntimeError("progressive mode unavailable")
 
     # Keep reference calculations and queries outside both measurements.
-    sample, truth = training_reference(data, metric, 30, args.sample, args.sample_seed, args.truth_cache)
+    if not args.coverage:
+        sample, truth = training_reference(data, metric, 30, args.sample, args.sample_seed, args.truth_cache)
     result = dict(dataset=args.dataset.stem, n=len(data), dim=data.shape[1], metric=metric,
                   jobs=args.jobs, arm=name, seed=seed, mode=mode, wall=seconds,
                   peak_bytes=rss, before_bytes=start_rss, stats=stats, graph_only=args.graph_only,
                   extension_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
                   train_sha256=fingerprint(data), reference_sha256=fingerprint(sample, truth),
                   sample_seed=args.sample_seed, sample_size=len(sample), **delivery)
+    if args.coverage:
+        result["sample_ids"] = sample.tolist()
     if not args.graph_only:
         with h5py.File(args.dataset) as f:
             test = np.asarray(f["test"], dtype=np.float32)
@@ -127,7 +150,10 @@ def worker(args, seed, arm):
     ordered = np.sort(rows, axis=1)
     result.update(missing_graph_ids=int((rows < 0).sum()), self_ids=int((rows == sample[:, None]).sum()),
                   duplicate_graph_ids=int(((np.diff(ordered, axis=1) == 0) & (ordered[:, 1:] >= 0)).sum()))
-    hits = (truth[:, :, None] == rows[:, None, :]).any(axis=2).sum(axis=1)
+    matched = (truth[:, :, None] == rows[:, None, :]).any(axis=2)
+    hits = matched.sum(axis=1)
+    if args.coverage:
+        result["final_bits"] = (matched @ (1 << np.arange(30))).tolist()
     result.update(graph_hits=hits.tolist(), graph_recall=hits.mean() / 30,
                   graph_sha256=fingerprint(ids, distances))
     print(json.dumps(result))
@@ -179,4 +205,8 @@ if __name__ == "__main__":
     parser.add_argument("--initial-single-pass-rounds", type=int)
     parser.add_argument("--graph-only", action="store_true")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
-    run(parser.parse_args())
+    parser.add_argument("--coverage", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.coverage and not args.worker:
+        parser.error("use candidate_exposure.py --coverage for instrumented measurements")
+    run(args)

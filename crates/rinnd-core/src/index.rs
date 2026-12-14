@@ -1008,6 +1008,12 @@ impl<'a> NNDescentBuilder<'a> {
         self
     }
 
+    /// The number of NN-descent iterations a build of `n_points` points uses
+    /// when none is set.
+    pub fn default_n_iters(n_points: usize) -> usize {
+        ((n_points as f64).log2().ceil() as usize).max(5)
+    }
+
     /// Set the convergence delta.
     pub fn delta(mut self, d: f32) -> Self {
         self.delta = d;
@@ -1205,7 +1211,7 @@ impl<'a> NNDescentBuilder<'a> {
             .unwrap_or_else(|| self.n_neighbors.min(60));
         let n_iters = self
             .n_iters
-            .unwrap_or_else(|| ((self.n_points as f64).log2().ceil() as usize).max(5));
+            .unwrap_or_else(|| Self::default_n_iters(self.n_points));
         // Only promote the measured short-vector schedules. A build that
         // falls back to floats or cannot refine must keep ordinary retries.
         let progressive = self.build_precision();
@@ -1324,7 +1330,7 @@ impl<'a> NNDescentBuilder<'a> {
             .unwrap_or_else(|| self.n_neighbors.min(60));
         let n_iters = self
             .n_iters
-            .unwrap_or_else(|| ((self.n_points as f64).log2().ceil() as usize).max(5));
+            .unwrap_or_else(|| Self::default_n_iters(self.n_points));
 
         let params = NNDescentParams {
             n_neighbors: self.n_neighbors,

@@ -658,6 +658,8 @@ dependencies = [
  "rayon",
  "rinnd-core",
  "rinnd-simd",
+ "rmp-serde",
+ "serde",
 ]
 
 [[package]]

@@ -100,6 +100,44 @@ impl AlignedBytes {
     }
 }
 
+/// Serialized as one byte string (its length a multiple of [`LINE`]).
+#[cfg(feature = "serde")]
+impl serde::Serialize for AlignedBytes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(self.as_slice())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for AlignedBytes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BytesVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for BytesVisitor {
+            type Value = AlignedBytes;
+
+            fn expecting(&self, formatter: &mut core::fmt::Formatter) -> core::fmt::Result {
+                write!(formatter, "a byte string whose length is a multiple of {LINE}")
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<AlignedBytes, E> {
+                if bytes.len() % LINE != 0 {
+                    return Err(E::invalid_length(bytes.len(), &self));
+                }
+                let mut aligned = AlignedBytes::zeroed(bytes.len());
+                aligned.as_mut_slice().copy_from_slice(bytes);
+                Ok(aligned)
+            }
+
+            fn visit_byte_buf<E: serde::de::Error>(self, bytes: Vec<u8>) -> Result<AlignedBytes, E> {
+                self.visit_bytes(&bytes)
+            }
+        }
+
+        deserializer.deserialize_bytes(BytesVisitor)
+    }
+}
+
 /// Which implementation computes the dot products.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kernel {
@@ -170,6 +208,12 @@ impl DetectedKernel {
     pub(crate) fn kernel(self) -> Kernel {
         self.kernel
     }
+
+    /// Every name [`Self::tile_name`] returns, so deserialized build stats
+    /// can refer to the same static strings.
+    #[cfg(feature = "serde")]
+    pub(crate) const TILE_NAMES: [&'static str; 5] =
+        ["neon-dotprod", "avx512vnni", "avxvnni", "avx2", "portable"];
 
     pub(crate) fn tile_name(self) -> &'static str {
         match self.kernel {
@@ -688,6 +732,30 @@ mod tests {
             *b = (rng.next_float() * 256.0) as u8;
         }
         out
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn aligned_bytes_serde_round_trip_keeps_alignment_and_rejects_partial_lines() {
+        let bytes = random_bytes(3 * LINE, 7);
+        let restored: AlignedBytes = rmp_serde::from_slice(&rmp_serde::to_vec_named(&bytes).unwrap()).unwrap();
+        assert_eq!(restored.as_slice(), bytes.as_slice());
+        assert_eq!(restored.as_slice().as_ptr() as usize % LINE, 0);
+
+        let partial = rmp_serde::to_vec_named(&serde_bytes_of(&[1u8; LINE + 1])).unwrap();
+        assert!(rmp_serde::from_slice::<AlignedBytes>(&partial).is_err());
+    }
+
+    /// Serializes like `AlignedBytes` (one byte string), for any length.
+    #[cfg(feature = "serde")]
+    fn serde_bytes_of(bytes: &[u8]) -> impl serde::Serialize + '_ {
+        struct Bytes<'a>(&'a [u8]);
+        impl serde::Serialize for Bytes<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_bytes(self.0)
+            }
+        }
+        Bytes(bytes)
     }
 
     #[test]

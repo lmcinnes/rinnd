@@ -62,20 +62,21 @@ def worker(args, seed, arm):
         return rinnd.RINND(data, **config, **options, graph_only=args.graph_only,
                            quantization=None if args.graph_only else args.search)
 
-    if args.coverage:
+    if args.coverage or args.refinement_audit:
         # Separate instrumented run. Provide the very same sampled IDs used
         # to score the final graph, in little-endian rows of 1 + 30 u32.
         sample, truth = training_reference(data, metric, 30, args.sample, args.sample_seed, args.truth_cache)
         with tempfile.NamedTemporaryFile() as reference:
             reference.write(np.column_stack((sample, truth)).astype("<u4").tobytes())
             reference.flush()
-            os.environ["RINND_RANK_REFERENCE"] = reference.name
+            variable = "RINND_RANK_REFERENCE" if args.coverage else "RINND_REFINE_REFERENCE"
+            os.environ[variable] = reference.name
             start_rss = peak_bytes()
             started = time.perf_counter()
             try:
                 index = construct()
             finally:
-                del os.environ["RINND_RANK_REFERENCE"]
+                del os.environ[variable]
     else:
         start_rss = peak_bytes()
         started = time.perf_counter()
@@ -92,7 +93,7 @@ def worker(args, seed, arm):
         raise RuntimeError("progressive mode unavailable")
 
     # Keep reference calculations and queries outside both measurements.
-    if not args.coverage:
+    if not (args.coverage or args.refinement_audit):
         sample, truth = training_reference(data, metric, 30, args.sample, args.sample_seed, args.truth_cache)
     result = dict(dataset=args.dataset.stem, n=len(data), dim=data.shape[1], metric=metric,
                   jobs=args.jobs, arm=name, seed=seed, mode=mode, wall=seconds,
@@ -100,7 +101,7 @@ def worker(args, seed, arm):
                   extension_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
                   train_sha256=fingerprint(data), reference_sha256=fingerprint(sample, truth),
                   sample_seed=args.sample_seed, sample_size=len(sample), **delivery)
-    if args.coverage:
+    if args.coverage or args.refinement_audit:
         result["sample_ids"] = sample.tolist()
     if not args.graph_only:
         with h5py.File(args.dataset) as f:
@@ -124,6 +125,11 @@ def worker(args, seed, arm):
                       short_queries=int(np.any(found < 0, axis=1).sum()),
                       short_query_rows=np.flatnonzero(np.any(found < 0, axis=1)).tolist())
         hits = query_hits(data, test, found, kth, metric)
+        if args.check_distances:
+            batch_ids, distances = index.query_quantized(test, **kwargs)
+            if not np.array_equal(batch_ids, found):
+                raise RuntimeError("single-query and batch IDs differ")
+            result["query_distances_sha256"] = fingerprint(distances)
         result.update(search=args.search, query_hits=hits, query_recall=np.mean(hits) / 100,
                       query_sha256=fingerprint(found), test_sha256=fingerprint(test, kth),
                       query_us=us, pruned_sha256=fingerprint(*index.search_graph),
@@ -190,6 +196,8 @@ def run(args):
                 cmd.append("--graph-only")
             if args.degree_weighting:
                 cmd.append("--degree-weighting")
+            if args.check_distances:
+                cmd.append("--check-distances")
             print(time.ctime(), args.dataset.stem, seed, name, mode, file=sys.stderr, flush=True)
             raw = subprocess.check_output(cmd, env=env, text=True)
             r = json.loads(raw)
@@ -214,9 +222,14 @@ if __name__ == "__main__":
     parser.add_argument("--initial-single-pass-rounds", type=int)
     parser.add_argument("--graph-only", action="store_true")
     parser.add_argument("--degree-weighting", action="store_true")
+    parser.add_argument("--check-distances", action="store_true",
+                        help="also verify batch IDs and hash reranked distances outside timed search")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--coverage", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--refinement-audit", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.coverage and not args.worker:
         parser.error("use candidate_exposure.py --coverage for instrumented measurements")
+    if args.refinement_audit and (args.coverage or not args.worker):
+        parser.error("use join_stages.py --refinement-audit without --coverage")
     run(args)

@@ -16,6 +16,8 @@ mod exposure;
 #[cfg(feature = "bench-internals")]
 mod priority;
 #[cfg(feature = "bench-internals")]
+mod refinement;
+#[cfg(feature = "bench-internals")]
 mod routes;
 #[cfg(feature = "bench-internals")]
 mod emeans;
@@ -394,6 +396,10 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
             "replay requires a valid two-stage precision schedule");
     }
     let mut actual_iters = 0;
+    #[cfg(feature = "bench-internals")]
+    let refinement = refinement::Policy::from_env();
+    #[cfg(feature = "bench-internals")]
+    let mut first_exact = None;
     let adaptive_handoff = params.adaptive_handoff
         && !params.single_pass_candidates
         && params.initial_single_pass_rounds == 0
@@ -464,6 +470,9 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
             #[cfg(feature = "bench-internals")]
             let candidates = {
                 let mut lists = candidates;
+                if first_exact == Some(actual_iters) {
+                    refinement.trim(&mut lists);
+                }
                 #[cfg(feature = "candidate-workspace")]
                 let degrees = candidate_workspace.sampler.degrees();
                 #[cfg(not(feature = "candidate-workspace"))]
@@ -649,6 +658,8 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         #[cfg(feature = "bench-internals")]
         let refresh_count = experiment.refresh.unwrap_or(refresh_count);
         rescore_refresh = refresh_count;
+        #[cfg(feature = "bench-internals")]
+        let refresh_count = if refinement.redistribute(rescore_refresh) { 0 } else { refresh_count };
         let graph = progressive::rescore(
             &approximate,
             &exact,
@@ -656,6 +667,14 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
             &rescore_order,
             refresh_count,
         );
+        #[cfg(feature = "bench-internals")]
+        let graph = {
+            let mut graph = graph;
+            refinement.refresh(&mut graph, rescore_refresh);
+            first_exact = Some(actual_iters + 1);
+            refinement::audit(&approximate, &graph);
+            graph
+        };
         rescore_seconds = started.elapsed().as_secs_f64();
         if params.verbose {
             println!("Re-scored with exact distances in {:.2}s", rescore_seconds);

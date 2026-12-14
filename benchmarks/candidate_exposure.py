@@ -1,0 +1,126 @@
+"""Matched candidate-generation experiments with optional sampled pair accounting."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+from sq8_schedule import order
+
+FIELDS = ("comparisons", "hub_pairs", "pairs", "offers", "distinct_offers", "already_present")
+LISTS = tuple(f"{kind}_{stat}" for kind in ("new", "union")
+              for stat in ("covered", "incidences", "squares", "maximum"))
+
+
+def settings(arm):
+    if arm == "base":
+        return {}
+    if "+" in arm:
+        parts = arm.split("+")
+        if len(parts) != 2:
+            raise ValueError(arm)
+        combined = {**settings(parts[0]), **settings(parts[1])}
+        if "RINND_RANK" not in combined or "RINND_EXPOSURE" not in combined:
+            raise ValueError("combine one heap policy and one filter")
+        return combined
+    method, level, rounds = arm.split("-")
+    if method in ("old", "history", "degree"):
+        if not 1 <= int(level) <= 256 or int(rounds) < 1:
+            raise ValueError(arm)
+        return dict(RINND_RANK=method, RINND_RANK_SCALE=level, RINND_RANK_ROUNDS=rounds)
+    if method not in ("disjoint", "forward", "triangle", "shared", "random", "anchor", "adjusted",
+                      "reverse", "common", "both", "fast", "blend"):
+        raise ValueError(arm)
+    if not 0 <= int(level) <= 256 or int(rounds) < 1:
+        raise ValueError(arm)
+    if method in ("anchor", "adjusted") and int(level) > 100:
+        raise ValueError(arm)
+    return dict(RINND_EXPOSURE=method, RINND_EXPOSURE_LEVEL=level, RINND_EXPOSURE_ROUNDS=rounds)
+
+
+def audit(stderr, rounds, weighted=False):
+    values = []
+    counts = []
+    for line in stderr.splitlines():
+        if line.startswith("EXPOSURE "):
+            values.append(dict(zip(FIELDS, map(int, line.split()[1:]), strict=True)))
+        elif line.startswith("LISTS "):
+            counts.append(dict(zip(LISTS, map(int, line.split()[1:]), strict=True)))
+        else:
+            print(line, file=sys.stderr)
+    if len(values) != rounds or ((weighted or counts) and len(counts) != rounds):
+        raise RuntimeError("missing diagnostics")
+    for v, c in zip(values, counts):
+        v.update(c)
+    return values
+
+
+def run(args):
+    if args.wide and (args.graph_only or args.modes != ["sq8"]):
+        raise ValueError("--wide needs --modes sq8 and a searchable index")
+    for group in [args.seeds, args.datasets, args.arms, args.modes]:
+        if len(set(group)) != len(group):
+            raise ValueError("duplicate run")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("RINND_")}
+    env.update(PYTHONPATH=str(args.extension.resolve()), RAYON_NUM_THREADS=str(args.jobs),
+               OPENBLAS_NUM_THREADS=str(args.jobs), VECLIB_MAXIMUM_THREADS=str(args.jobs))
+    if args.audit:
+        env["RINND_EXPOSURE_AUDIT"] = "1"
+    if args.wide:
+        env["RINND_BUILD_WIDTH"] = "40"
+    script = Path(__file__).with_name("build_comparison.py")
+    for d, dataset in enumerate(args.datasets):
+        for i, seed in enumerate(args.seeds):
+            for mode in order(args.modes, i, d):
+                # Use the stable mode index so reversing the mode order
+                # cannot also undo the reversal of the treatment order.
+                for pos, arm in enumerate(order(args.arms, i, d + args.modes.index(mode))):
+                    cmd = [sys.executable, str(script), str(dataset), "--worker", "--seeds", str(seed),
+                           "--arms", f"{arm}={args.extension}={mode}", "--jobs", str(args.jobs),
+                           "--truth-cache", str(args.truth_cache)]
+                    if args.graph_only:
+                        cmd.append("--graph-only")
+                    if args.wide:
+                        cmd.extend(["--initial-single-pass-rounds", "2"])
+                    p = subprocess.run(cmd, env={**env, **settings(arm)}, text=True, capture_output=True)
+                    if p.returncode:
+                        print(p.stderr, file=sys.stderr)
+                        p.check_returncode()
+                    r = json.loads(p.stdout)
+                    s = r["stats"]
+                    if args.wide and (s["initial_single_pass_rounds"] != 2 or s["approximate_width"] != 40):
+                        raise RuntimeError("width or sampling override ignored")
+                    if (s["progressive_bits"] != int(mode[-1]) or len(r["graph_hits"]) != 4096
+                            or r["graph_only"] != args.graph_only
+                            or any(r[k] for k in ("duplicate_graph_ids", "missing_graph_ids", "self_ids"))
+                            or (not args.graph_only and (len(r["query_hits"]) != 1000
+                                or r["search"] != "sq4" or r["duplicate_query_ids"]))):
+                        raise RuntimeError("invalid build or measurement")
+                    r["position"] = pos
+                    r["audit"] = audit(p.stderr, len(s["updates"]) if args.audit else 0,
+                                       "RINND_RANK" in settings(arm))
+                    print(json.dumps(r), flush=True)
+                    detail = (f"delivered {r['delivered_seconds']:.3f}s" if args.graph_only
+                              else f"Q {100*r['query_recall']:.3f}")
+                    print(time.strftime("%H:%M:%S"), dataset.stem.split("-")[0], seed, mode, arm,
+                          f"{r['wall']:.3f}s {r['peak_bytes']/2**20:.0f}MiB "
+                          f"G {100*r['graph_recall']:.3f} {detail} "
+                          f"P {sum(s['join_pairs'])/1e6:.1f} U {sum(s['emitted_updates'])/1e6:.1f}",
+                          file=sys.stderr, flush=True)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("datasets", type=Path, nargs="+")
+    p.add_argument("--extension", type=Path, required=True)
+    p.add_argument("--truth-cache", type=Path, required=True)
+    p.add_argument("--seeds", nargs="+", type=int, required=True)
+    p.add_argument("--arms", nargs="+", required=True, help="base or strategy-level-rounds")
+    p.add_argument("--modes", nargs="+", choices=("sq4", "sq8"), default=["sq4", "sq8"])
+    p.add_argument("--jobs", type=int, default=8)
+    p.add_argument("--audit", action="store_true")
+    p.add_argument("--graph-only", action="store_true")
+    p.add_argument("--wide", action="store_true", help="use 40 slots and two single-pass rounds for all SQ8 arms")
+    run(p.parse_args())

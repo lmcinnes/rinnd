@@ -8,6 +8,10 @@ mod handoff;
 #[cfg(feature = "bench-internals")]
 mod join_experiment;
 #[cfg(feature = "bench-internals")]
+mod exposure;
+#[cfg(feature = "bench-internals")]
+mod priority;
+#[cfg(feature = "bench-internals")]
 mod emeans;
 pub mod progressive;
 mod update;
@@ -402,6 +406,11 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
             #[cfg(feature = "bench-internals")]
             let settings = experiment.round(actual_iters, settings, rng);
             let (round_width, round_cap, round_single_pass) = settings;
+            #[cfg(all(feature = "bench-internals", feature = "candidate-workspace"))]
+            {
+                candidate_workspace.incoming.prepare(n_points, actual_iters);
+                candidate_workspace.sampler.begin($graph, actual_iters);
+            }
             #[cfg(feature = "candidate-workspace")]
             let (candidates, phases) = CandidateSets::build_from_graph_reusing(
                 $graph, round_width, rng, &mut candidate_workspace,
@@ -413,6 +422,14 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
                 CandidateSets::build_from_graph_profiled(
                     $graph, round_width, rng, round_cap, round_single_pass,
                 );
+            #[cfg(feature = "bench-internals")]
+            let candidates = exposure::filter(
+                $graph, candidates, actual_iters,
+                #[cfg(feature = "candidate-workspace")]
+                &candidate_workspace.incoming,
+                #[cfg(not(feature = "candidate-workspace"))]
+                &exposure::Incoming::default(),
+            );
             candidate_seconds.push(t_cand_start.elapsed().as_secs_f64());
             candidate_phases.push(phases);
 
@@ -1539,6 +1556,19 @@ fn update_iteration_observed_source<S: PairSource, Record: UpdateRecord>(
     observe: impl FnMut(&[Vec<Vec<Record>>], usize, usize),
 ) -> (usize, f64, f64) {
     let ownership = Ownership::from_env(graph.n_points, rayon::current_num_threads());
+    #[cfg(feature = "bench-internals")]
+    if let Some(mut audit) = exposure::Audit::start(graph, candidates) {
+        priority::audit(candidates);
+        let mut observe = observe;
+        let stats = update_iteration_owned::<S, Record>(
+            graph, candidates, source, one_sided, ownership, |buckets, start, pairs| {
+                observe(buckets, start, pairs);
+                audit.observe(buckets, start, candidates, ownership);
+            },
+        );
+        audit.finish();
+        return stats;
+    }
     update_iteration_owned::<S, Record>(graph, candidates, source, one_sided, ownership, observe)
 }
 

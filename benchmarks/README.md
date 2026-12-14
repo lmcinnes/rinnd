@@ -6,6 +6,12 @@ Graph delivery and single-query throughput are separate workloads. The current
 priority is full-corpus graph delivery, especially for large datasets; query timing
 is not an adoption gate for lossless construction changes with identical graphs.
 
+The [candidate exposure study](candidate-exposure.md) tests weighted heap
+priorities, shared incoming and outgoing neighbors, and a packed overlap
+test. It measures duplicate proposals separately from rejected updates,
+compares searchable builds with graph-only delivery and replays Yi queries
+on fixed search graphs.
+
 The [SQ8 width and sampling study](sq8-schedule.md) compares six
 schedules on all five datasets with ten paired seeds. It separates
 the cost of wider heaps from the work saved by early single-pass

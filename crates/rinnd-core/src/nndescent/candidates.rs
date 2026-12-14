@@ -164,6 +164,10 @@ pub struct CandidateSets {
 
 #[derive(Default)]
 pub(crate) struct CandidateWorkspace {
+    #[cfg(feature = "bench-internals")]
+    pub(super) incoming: super::exposure::Incoming,
+    #[cfg(feature = "bench-internals")]
+    pub(super) sampler: super::priority::Sampler,
     new_indices: Vec<i32>,
     old_indices: Vec<i32>,
     new_priority: Vec<f32>,
@@ -751,6 +755,12 @@ impl CandidateSets {
         stats.initialization_seconds = started.map_or(0.0, |time| time.elapsed().as_secs_f64());
         let pass = CandidatePass {
             graph, seeds: &thread_seeds, width: max_candidates, block_size, cap, single_pass,
+            #[cfg(feature = "bench-internals")]
+            incoming: &workspace.incoming,
+            #[cfg(feature = "bench-internals")]
+            new_rows: None,
+            #[cfg(feature = "bench-internals")]
+            weights: workspace.sampler.weights(true),
         };
         pass.run::<PROFILE>(&mut new_indices, &mut priorities, None, &mut stats);
 
@@ -770,7 +780,16 @@ impl CandidateSets {
             .collect();
         stats.active_vertices = active.iter().filter(|&&value| value).count();
         stats.forward_seconds += started.map_or(0.0, |time| time.elapsed().as_secs_f64());
+        #[cfg(feature = "bench-internals")]
+        workspace.sampler.observe_new(&new_indices, max_candidates, after_leaves);
         if !after_leaves && stats.active_vertices != 0 {
+            #[cfg(feature = "bench-internals")]
+            let pass = CandidatePass {
+                new_rows: Some(&new_indices),
+                weights: workspace.sampler.weights(false),
+                graph, seeds: &thread_seeds, width: max_candidates, block_size, cap, single_pass,
+                incoming: &workspace.incoming,
+            };
             pass.run::<PROFILE>(&mut old_indices, &mut priorities, Some(&active), &mut stats);
         }
 
@@ -937,6 +956,12 @@ impl ReverseOffsets for (u32, u32) {
 
 #[cfg(feature = "active-candidates")]
 struct CandidatePass<'a> {
+    #[cfg(feature = "bench-internals")]
+    incoming: &'a super::exposure::Incoming,
+    #[cfg(feature = "bench-internals")]
+    new_rows: Option<&'a [i32]>,
+    #[cfg(feature = "bench-internals")]
+    weights: super::priority::Weights<'a>,
     graph: &'a NeighborHeap,
     seeds: &'a [u64],
     width: usize,
@@ -1002,13 +1027,21 @@ impl CandidatePass<'_> {
                         }
                         let dest = neighbor as usize;
                         if source_active && cap.is_none_or(|c| c.keep(i, dest)) {
+                            #[cfg(feature = "bench-internals")]
+                            let priority = self.weights.key(dest, priority);
                             push(ids, ranks, i - start, priority, neighbor);
                         }
                         if !enabled(dest) || cap.is_some_and(|c| !c.keep(dest, i)) {
                             continue;
                         }
                         let priority = reverse_priority(priority, self.single_pass);
+                        // The reverse candidate is the source. Weight the
+                        // original reverse draw exactly once before routing.
+                        #[cfg(feature = "bench-internals")]
+                        let priority = self.weights.key(i, priority);
                         if dest.wrapping_sub(start) < block {
+                            #[cfg(feature = "bench-internals")]
+                            self.incoming.record(dest, i);
                             push(ids, ranks, dest - start, priority, i as i32);
                         } else {
                             let offsets = R::pack(i - start, dest % bucket_rows);
@@ -1032,9 +1065,13 @@ impl CandidatePass<'_> {
                     let start = producer * block;
                     for &(record, priority) in &source[bucket] {
                         let (offset, row) = record.unpack();
+                        #[cfg(feature = "bench-internals")]
+                        self.incoming.record(bucket * bucket_rows + row, start + offset);
                         push(ids, ranks, row, priority, (start + offset) as i32);
                     }
                 }
+                #[cfg(feature = "bench-internals")]
+                self.incoming.finish_bucket(graph, bucket * bucket_rows, ids, width, self.new_rows);
             });
         drop(remote);
         stats.reverse_seconds += started.map_or(0.0, |time| time.elapsed().as_secs_f64());
@@ -1329,7 +1366,7 @@ fn checked_heap_push_flat(priorities: &mut [f32], indices: &mut [i32], priority:
 }
 
 #[inline(always)]
-fn contains_candidate<const VECTOR: bool>(indices: &[i32], index: i32) -> bool {
+pub(super) fn contains_candidate<const VECTOR: bool>(indices: &[i32], index: i32) -> bool {
     if VECTOR && indices.len() >= 16 {
         indices.iter().fold(0u32, |found, &candidate| found | u32::from(candidate == index)) != 0
     } else {
@@ -1530,6 +1567,12 @@ mod tests {
         let mask: Vec<_> = (0..graph.n_points).map(|i| i % 5 == 0).collect();
         for active in [None, Some(mask.as_slice())] {
             let pass = CandidatePass {
+                #[cfg(feature = "bench-internals")]
+                incoming: &super::super::exposure::Incoming::default(),
+                #[cfg(feature = "bench-internals")]
+                new_rows: None,
+                #[cfg(feature = "bench-internals")]
+                weights: super::super::priority::Weights::default(),
                 graph: &graph, seeds: &[17, 44, 93], width: 9, block_size: graph.n_points.div_ceil(3),
                 cap: Some(&cap), single_pass: true,
             };

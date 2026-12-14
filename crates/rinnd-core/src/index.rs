@@ -341,6 +341,43 @@ impl<D: Distance<f32>> NNDescentIndex<D> {
         epsilon: f32,
         workspace: &mut SearchWorkspace,
     ) -> (Vec<i32>, Vec<f32>) {
+        self.query_codes_impl::<true>(
+            tree_query, query, codes, half, k, candidate_width, rerank_width, epsilon, workspace,
+        )
+    }
+
+    /// IDs-only version of `query_one_codes`. Omits the distance output
+    /// allocation and the final distance correction.
+    pub fn query_one_code_indices(
+        &self,
+        tree_query: &[f32],
+        query: &AffineQuery,
+        codes: &AffineCodes,
+        half: Option<(&HalfRows, &HalfQuery)>,
+        k: usize,
+        candidate_width: usize,
+        rerank_width: usize,
+        epsilon: f32,
+        workspace: &mut SearchWorkspace,
+    ) -> Vec<i32> {
+        self.query_codes_impl::<false>(
+            tree_query, query, codes, half, k, candidate_width, rerank_width, epsilon, workspace,
+        ).0
+    }
+
+    #[inline]
+    fn query_codes_impl<const DISTANCES: bool>(
+        &self,
+        tree_query: &[f32],
+        query: &AffineQuery,
+        codes: &AffineCodes,
+        half: Option<(&HalfRows, &HalfQuery)>,
+        k: usize,
+        candidate_width: usize,
+        rerank_width: usize,
+        epsilon: f32,
+        workspace: &mut SearchWorkspace,
+    ) -> (Vec<i32>, Vec<f32>) {
         let mut rng = FastRng::new(self.rng_seed);
         let search_k = resolve_quantized_candidate_width(k, candidate_width, rerank_width);
         greedy_search_affine_into(
@@ -356,7 +393,7 @@ impl<D: Distance<f32>> NNDescentIndex<D> {
             &mut rng,
             workspace,
         );
-        self.finish_codes(tree_query, half, k, candidate_width, rerank_width, workspace)
+        self.finish_codes::<DISTANCES>(tree_query, half, k, candidate_width, rerank_width, workspace)
     }
 
     /// Experimental graph traversal on packed signs, followed by SQ4 refinement
@@ -380,11 +417,11 @@ impl<D: Distance<f32>> NNDescentIndex<D> {
             self.search_tree_leaf_budget, width, epsilon, self.min_distance,
             &mut FastRng::new(self.rng_seed), workspace,
         );
-        self.finish_codes(tree_query, None, k, width, width, workspace)
+        self.finish_codes::<true>(tree_query, None, k, width, width, workspace)
     }
 
     #[inline]
-    fn finish_codes(
+    fn finish_codes<const DISTANCES: bool>(
         &self,
         tree_query: &[f32],
         half: Option<(&HalfRows, &HalfQuery)>,
@@ -393,14 +430,13 @@ impl<D: Distance<f32>> NNDescentIndex<D> {
         rerank_width: usize,
         workspace: &mut SearchWorkspace,
     ) -> (Vec<i32>, Vec<f32>) {
-        workspace.sort_results();
         let order = |a: &(f32, i32), b: &(f32, i32)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
         let mut finalists = std::mem::take(&mut workspace.reranked);
         finalists.clear();
         let reranked = should_rerank_quantized(k, candidate_width, rerank_width);
         if reranked {
-            let count = rerank_width.min(workspace.results.len());
-            let candidates = &workspace.results[..count];
+            workspace.select_for_rerank(rerank_width);
+            let candidates = &workspace.results;
             // Request every finalist's row up front so their memory accesses
             // overlap, then score four at a time.
             match half {
@@ -441,17 +477,22 @@ impl<D: Distance<f32>> NNDescentIndex<D> {
             }
             finalists.sort_unstable_by(order);
         } else {
+            workspace.sort_results();
             finalists.extend_from_slice(&workspace.results[..k.min(workspace.results.len())]);
         }
         let correction = if reranked { self.distance_correction } else { None };
         let mut indices = Vec::with_capacity(k);
-        let mut distances = Vec::with_capacity(k);
+        let mut distances = if DISTANCES { Vec::with_capacity(k) } else { Vec::new() };
         for &(distance, idx) in finalists.iter().take(k) {
             indices.push(self.vertex_order[idx as usize] as i32);
-            distances.push(correction.map_or(distance, |correct| correct(distance)));
+            if DISTANCES {
+                distances.push(correction.map_or(distance, |correct| correct(distance)));
+            }
         }
         indices.resize(k, -1);
-        distances.resize(k, f32::INFINITY);
+        if DISTANCES {
+            distances.resize(k, f32::INFINITY);
+        }
         workspace.reranked = finalists;
         (indices, distances)
     }
@@ -801,6 +842,7 @@ pub struct NNDescentBuilder<'a> {
     code_trees: bool,
     candidate_cap_multiplier: f32,
     single_pass_candidates: bool,
+    initial_single_pass_rounds: usize,
     one_sided_updates: bool,
     breadth_first_batch_width: Option<usize>,
 }
@@ -837,6 +879,7 @@ impl<'a> NNDescentBuilder<'a> {
             code_trees: true,
             candidate_cap_multiplier: 0.0,
             single_pass_candidates: false,
+            initial_single_pass_rounds: 0,
             one_sided_updates: true,
             breadth_first_batch_width: Some(6),
         }
@@ -868,6 +911,7 @@ impl<'a> NNDescentBuilder<'a> {
             code_trees: true,
             candidate_cap_multiplier: 0.0,
             single_pass_candidates: false,
+            initial_single_pass_rounds: 0,
             one_sided_updates: true,
             breadth_first_batch_width: Some(6),
         }
@@ -1020,6 +1064,21 @@ impl<'a> NNDescentBuilder<'a> {
     /// Experimental, off by default. May reduce recall.
     pub fn single_pass_candidates(mut self, enabled: bool) -> Self {
         self.single_pass_candidates = enabled;
+        if enabled {
+            self.initial_single_pass_rounds = 0;
+        }
+        self
+    }
+
+    /// Sample once in the first `rounds` iterations, then restore retries.
+    /// Keeps the regular precision schedule. Short SQ4 builds refresh up to
+    /// three neighbors at rescore. A positive value replaces all-round
+    /// single-pass sampling. Experimental, off by default.
+    pub fn initial_single_pass_rounds(mut self, rounds: usize) -> Self {
+        self.initial_single_pass_rounds = rounds;
+        if rounds > 0 {
+            self.single_pass_candidates = false;
+        }
         self
     }
 
@@ -1096,6 +1155,7 @@ impl<'a> NNDescentBuilder<'a> {
             code_trees: self.code_trees,
             candidate_cap_multiplier: self.candidate_cap_multiplier,
             single_pass_candidates: self.single_pass_candidates,
+            initial_single_pass_rounds: self.initial_single_pass_rounds,
             one_sided_updates: self.one_sided_updates,
         };
         let mut rng = FastRng::new(self.random_seed);
@@ -1200,6 +1260,7 @@ impl<'a> NNDescentBuilder<'a> {
             code_trees: self.code_trees,
             candidate_cap_multiplier: self.candidate_cap_multiplier,
             single_pass_candidates: self.single_pass_candidates,
+            initial_single_pass_rounds: self.initial_single_pass_rounds,
             one_sided_updates: self.one_sided_updates,
         };
 

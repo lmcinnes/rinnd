@@ -52,6 +52,8 @@ pub use binary::{BinaryCodes, BinaryStage};
 /// Reusable state for greedy graph search.
 #[derive(Clone, Debug)]
 pub struct SearchWorkspace {
+    #[cfg(feature = "bench-internals")]
+    pub code_prefetch_lines: usize,
     visited: VisitedSet,
     result_heap: BoundedHeap,
     seed_set: CandidateHeap,
@@ -59,7 +61,7 @@ pub struct SearchWorkspace {
     tree_leaves: Vec<(usize, usize)>,
     pending: Vec<i32>,
     k: usize,
-    /// The search's results, sorted (see [`SearchWorkspace::sort_results`]).
+    /// Search results, sorted for direct output or partitioned for reranking.
     pub(crate) results: Vec<(f32, i32)>,
     /// Scratch for reranking.
     pub(crate) reranked: Vec<(f32, i32)>,
@@ -68,6 +70,8 @@ pub struct SearchWorkspace {
 impl SearchWorkspace {
     pub fn new(n_points: usize, k: usize) -> Self {
         Self {
+            #[cfg(feature = "bench-internals")]
+            code_prefetch_lines: CODE_PREFETCH_LINES,
             visited: VisitedSet::new(n_points),
             result_heap: BoundedHeap::new(k),
             seed_set: CandidateHeap::with_capacity(k.saturating_mul(4).max(32)),
@@ -84,6 +88,18 @@ impl SearchWorkspace {
     /// index), keeping both allocations for the next query.
     pub(crate) fn sort_results(&mut self) {
         self.result_heap.drain_sorted_into(&mut self.results);
+    }
+
+    #[inline(always)]
+    fn prefetch_lines(&self) -> usize {
+        #[cfg(feature = "bench-internals")]
+        return self.code_prefetch_lines;
+        #[cfg(not(feature = "bench-internals"))]
+        return CODE_PREFETCH_LINES;
+    }
+
+    pub(crate) fn select_for_rerank(&mut self, keep: usize) {
+        self.result_heap.drain_for_rerank(&mut self.results, keep);
     }
 
     #[inline]
@@ -358,7 +374,7 @@ fn search<D: Distance<f32>>(
     min_distance: f32,
     rng: &mut FastRng,
     workspace: &mut SearchWorkspace,
-) -> BoundedHeap {
+) {
     workspace.reset(graph.n_vertices, k);
     initialize_fp32(
         query,
@@ -383,7 +399,7 @@ fn search<D: Distance<f32>>(
             Some(data), dim, graph, epsilon, min_distance, &distance_to, workspace, usize::MAX,
         );
     }
-    workspace.result_heap.clone()
+    workspace.result_heap.drain_distance_order(&mut workspace.results);
 }
 
 pub fn greedy_search_with_workspace_initialized<D: Distance<f32>>(
@@ -413,8 +429,8 @@ pub fn greedy_search_with_workspace_initialized<D: Distance<f32>>(
         min_distance,
         rng,
         workspace,
-    )
-    .into_sorted()
+    );
+    workspace.results.iter().map(|&(d, id)| (id, d)).unzip()
 }
 
 pub fn greedy_search_with_workspace<D: Distance<f32>>(
@@ -474,8 +490,8 @@ pub fn greedy_search_indices_with_workspace_initialized<D: Distance<f32>>(
         min_distance,
         rng,
         workspace,
-    )
-    .into_sorted_indices()
+    );
+    workspace.results.iter().map(|r| r.1).collect()
 }
 
 pub fn greedy_search_indices_with_workspace<D: Distance<f32>>(
@@ -636,7 +652,7 @@ pub fn greedy_search_quantized_custom_with_workspace_initialized<F: Fn(i32) -> f
     workspace.result_heap.clone().into_sorted()
 }
 
-/// Traverse with affine 8-bit code distances: gather each expanded vertex's
+/// Traverse with affine SQ4 or SQ8 distances: gather each expanded vertex's
 /// unvisited neighbors (prefetching their code rows), then score them four
 /// at a time.
 fn traverse_affine(
@@ -663,7 +679,7 @@ fn traverse_affine(
             if neighbor < 0 || workspace.visited.check_and_mark(neighbor) {
                 continue;
             }
-            codes.prefetch(neighbor, CODE_PREFETCH_LINES);
+            codes.prefetch(neighbor, workspace.prefetch_lines());
             pending.push(neighbor);
         }
         let mut chunks = pending.chunks_exact(4);
@@ -711,7 +727,7 @@ fn initialize_affine(
         for &(start, end) in &workspace.tree_leaves {
             for &idx in &tree.indices[start..end] {
                 if idx >= 0 && !workspace.visited.check_and_mark(idx) {
-                    codes.prefetch(idx, CODE_PREFETCH_LINES);
+                    codes.prefetch(idx, workspace.prefetch_lines());
                     pending.push(idx);
                 }
             }

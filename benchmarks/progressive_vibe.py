@@ -1,20 +1,63 @@
 """Compare progressive graph construction modes on VIBE HDF5 files.
 
 Build a fresh graph or searchable index per mode and seed. Search precision
-and test queries stay fixed across builds. See benchmarks/README.md for examples.
+and test queries stay fixed across builds. See benchmarks/README.md and
+benchmarks/vibe-handoff.md for examples.
 """
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import importlib.util
 import json
+import os
+from pathlib import Path
 import sys
+import tempfile
 import time
+from typing import NamedTuple
 
 import h5py
 import numpy as np
 
 import rinnd
+
+
+class Handoff(NamedTuple):
+    """Cap the code phase at two rounds. None leaves exact refinement uncapped."""
+    single_pass_rounds: int
+    refresh: int
+    exact_rounds: int | None
+
+
+HANDOFFS = {
+    "pilot": Handoff(2, 0, 1),
+    "retry": Handoff(0, 0, 1),
+    "refresh": Handoff(2, 3, 1),
+    "two-float": Handoff(2, 0, 2),
+    "refresh-two": Handoff(2, 3, 2),
+    "converge": Handoff(2, 0, None),
+    "codes": Handoff(2, 0, 0),
+}
+
+
+@contextmanager
+def handoff_options(name, options):
+    """The Rust benchmark driver reads these overrides at construction time."""
+    if name not in HANDOFFS:
+        yield options
+        return
+    plan = HANDOFFS[name]
+    overrides = {"RINND_CODE_ITERS": "2", "RINND_REFRESH": str(plan.refresh)}
+    if any(key in os.environ for key in overrides):
+        raise ValueError("unset RINND_CODE_ITERS and RINND_REFRESH before comparing handoffs")
+    os.environ.update(overrides)
+    try:
+        yield dict(options, initial_single_pass_rounds=plan.single_pass_rounds,
+                   n_iters=None if plan.exact_rounds is None else 2 + plan.exact_rounds)
+    finally:
+        for key in overrides:
+            del os.environ[key]
 
 
 def graph_truth(data, cosine, k, count, seed=7021):
@@ -44,9 +87,9 @@ def augment_mips(data):
     return np.column_stack((data, np.sqrt(norm2.max() - norm2)))
 
 
-def query_recall(data, queries, found, kth, metric):
+def query_hits(data, queries, found, kth, metric):
     """Score original rows using the kth ground-truth distance and VIBE tolerance."""
-    hits = 0
+    hits = []
     for query, ids, threshold in zip(queries, found, kth):
         q = query.astype(np.float64)
         x = data[np.unique(ids[ids >= 0])].astype(np.float64)
@@ -56,8 +99,12 @@ def query_recall(data, queries, found, kth, metric):
             d = -np.einsum("ij,j->i", x, q)
             if metric != "ip":
                 d = 1 + d / (np.linalg.norm(q) * np.linalg.norm(x, axis=1))
-        hits += np.count_nonzero(d <= threshold + 1e-3)
-    return hits / found.size
+        hits.append(np.count_nonzero(d <= threshold + 1e-3))
+    return hits
+
+
+def query_recall(data, queries, found, kth, metric):
+    return sum(query_hits(data, queries, found, kth, metric)) / found.size
 
 
 def fingerprint(*arrays):
@@ -67,9 +114,33 @@ def fingerprint(*arrays):
     return digest.hexdigest()
 
 
+def training_reference(data, metric, k, count, seed, cache=None):
+    """Key cached samples by the full training matrix as well as graph settings."""
+    if cache is not None:
+        cache.mkdir(parents=True, exist_ok=True)
+        key = f"v1-{metric}-{len(data)}-{data.shape[1]}-{data.dtype}-{k}-{count}-{seed}"
+        path = cache / f"{key}-{fingerprint(data)}.npz"
+        if path.exists():
+            with np.load(path, allow_pickle=False) as stored:
+                return stored["sample"], stored["neighbors"]
+    sample, neighbors = graph_truth(
+        augment_mips(data) if metric == "ip" else data,
+        metric in ("cosine", "normalized"), k, count, seed,
+    )
+    if cache is not None:
+        # Avoid publishing a partial reference if interrupted during the write.
+        with tempfile.TemporaryDirectory(dir=cache) as temp:
+            pending = Path(temp) / "reference.npz"
+            np.savez(pending, sample=sample, neighbors=neighbors)
+            pending.replace(path)
+    return sample, neighbors
+
+
 def measure(module, args, data, options, mode, seed, truth, queries, kth, metric, sampling):
     if sampling == "single-pass":
         options = dict(options, single_pass_candidates=True)
+    elif sampling == "early":
+        options = dict(options, initial_single_pass_rounds=args.early_rounds)
     elif sampling == "capped":
         options = dict(options, candidate_cap_multiplier=args.cap_multiplier)
     start = time.perf_counter()
@@ -84,7 +155,8 @@ def measure(module, args, data, options, mode, seed, truth, queries, kth, metric
     result = dict(
         dataset=args.dataset, n=len(data), dim=data.shape[1], seed=seed, mode=mode,
         jobs=args.jobs, k=args.neighbors, learn=args.learn, wall=wall,
-        sampling=sampling, cap_multiplier=options.get("candidate_cap_multiplier", 0),
+        sampling=sampling, initial_single_pass_rounds=options.get("initial_single_pass_rounds", 0),
+        cap_multiplier=options.get("candidate_cap_multiplier", 0),
         graph_metric="augmented_l2" if metric in ("ip", "augmented_l2") else metric,
         candidates=sum(stats["candidate_seconds"]),
         graph_only=args.graph_only, bits=stats.get("progressive_bits"),
@@ -94,11 +166,19 @@ def measure(module, args, data, options, mode, seed, truth, queries, kth, metric
         generation=sum(stats["update_generation_seconds"]),
         application=sum(stats["update_application_seconds"]),
         leaf_init=stats["leaf_initialization_seconds"],
+        rescore=stats["rescore_seconds"], generation_per_iter=stats["update_generation_seconds"],
         changes=stats["updates"], emitted=stats.get("emitted_updates"),
         join_pairs=stats.get("join_pairs"),
     )
-    if metric != "ip" and (truth is not None or args.baseline_extension):
-        ids, distances = index.neighbor_graph
+    if sampling in HANDOFFS:
+        plan = HANDOFFS[sampling]
+        result.update(refresh=plan.refresh, exact_limit=plan.exact_rounds)
+        if result["approx_iters"] != 2 or (
+            plan.exact_rounds is not None and result["iters"] > 2 + plan.exact_rounds
+        ):
+            raise RuntimeError(f"unexpected iteration schedule for {sampling}")
+    if truth is not None or (metric != "ip" and args.baseline_extension):
+        ids, distances = index._construction_graph if metric == "ip" else index.neighbor_graph
         if args.baseline_extension:
             result["graph_sha256"] = fingerprint(ids, distances)
         if truth is not None:
@@ -118,6 +198,7 @@ def measure(module, args, data, options, mode, seed, truth, queries, kth, metric
         return [result]
     if args.baseline_extension:
         result["search_graph_sha256"] = fingerprint(*index.search_graph)
+        result["search_tree_sha256"] = fingerprint(*index.export_search_tree())
     results = []
     for epsilon in args.eps:
         def search(q):
@@ -135,7 +216,20 @@ def measure(module, args, data, options, mode, seed, truth, queries, kth, metric
         found = np.stack(answers)
         if found.shape != (len(queries), 100):
             raise RuntimeError(f"expected 100 IDs for each query, got shape {found.shape}")
-        recall = query_recall(data, queries, found, kth, metric)
+        if args.baseline_extension:
+            # Outside timed search, check distances as well as IDs. The
+            # timed single-query calls return IDs only.
+            batch_ids, distances = index.query_quantized(
+                queries, k=100, epsilon=epsilon,
+                candidate_width=args.cw, rerank_width=args.rw,
+            )
+            if not np.array_equal(batch_ids, found):
+                raise RuntimeError("single-query and batch IDs differ")
+            result["query_distances_sha256"] = fingerprint(distances)
+        per_query = query_hits(data, queries, found, kth, metric)
+        recall = sum(per_query) / found.size
+        if args.graph_hits:
+            result["query_hits"] = per_query
         results.append(dict(
             result, epsilon=epsilon, cw=args.cw, rw=args.rw, query_sha256=fingerprint(found),
             recall100=recall, qps=qps, median_qps=np.median(qps),
@@ -185,6 +279,16 @@ def paired_graph_deltas(records):
 
 
 def run(args):
+    if args.handoff:
+        if not hasattr(rinnd.RINND, "_construction_graph"):
+            raise ValueError("--handoff requires a rinnd extension built with --features bench-internals")
+        overrides = {"RINND_CODE_ITERS", "RINND_REFRESH", "RINND_BUILD_WIDTH",
+                     "RINND_EARLY_CANDIDATES", "RINND_EARLY_SINGLE_PASS",
+                     "RINND_EARLY_ROUNDS", "RINND_ADVANCE_CAP_SEED"}
+        conflicts = sorted(overrides.intersection(os.environ))
+        if conflicts:
+            raise ValueError(f"unset conflicting handoff settings {conflicts}")
+        args.sampling = args.handoff
     modules = [("current", rinnd, sampling) for sampling in args.sampling]
     if args.baseline_extension:
         spec = importlib.util.spec_from_file_location("baseline.rinnd", args.baseline_extension)
@@ -213,8 +317,10 @@ def run(args):
                 metric = "augmented_l2"
                 options["metric"] = "euclidean"
             else:
-                if args.graph_hits:
-                    raise ValueError("use --graph-only to measure the augmented training graph for MIPS")
+                if args.graph_hits and any(
+                    not hasattr(module.RINND, "_construction_graph") for _, module, _ in modules
+                ):
+                    raise ValueError("use --graph-only or build with bench-internals to sample the MIPS graph")
                 options["metric"] = "mips"
         elif metric in ("cosine", "normalized"):
             options.update(metric="cosine", normalize=True, cosine_distance_mode="direct")
@@ -226,12 +332,13 @@ def run(args):
                 query_neighbors=np.asarray(f["learn_neighbors"], dtype=np.int32),
             )
 
-    # MIPS indexes use augmented L2 rows internally and expose no IP graph.
+    # Measure the augmented L2 construction graph and the original IP queries
+    # on the very same searchable index in benchmark builds.
     truth = None
-    if metric != "ip" and args.sample:
-        truth = graph_truth(
-            data, metric in ("cosine", "normalized"), args.neighbors,
-            min(args.sample, len(data)), args.sample_seed,
+    if args.sample and (metric != "ip" or args.graph_hits):
+        truth = training_reference(
+            data, metric, args.neighbors, min(args.sample, len(data)), args.sample_seed,
+            args.truth_cache,
         )
     graph_records = []
     for i, seed in enumerate(args.seeds):
@@ -239,19 +346,24 @@ def run(args):
         for mode in modes:
             reference = None
             # Rotate the first strategy across seeds within each precision.
-            shift = i % len(modules)
-            for name, module, sampling in modules[shift:] + modules[:shift]:
-                measurements = measure(
-                    module, args, data, options, mode, seed, truth, queries, kth, metric, sampling
-                )
+            arms = modules
+            if args.baseline_modes and mode not in args.baseline_modes:
+                arms = [arm for arm in arms if arm[0] != "baseline"]
+            shift = (i + int(args.current_first)) % len(arms)
+            for name, module, sampling in arms[shift:] + arms[:shift]:
+                with handoff_options(sampling, options) as settings:
+                    measurements = measure(
+                        module, args, data, settings, mode, seed, truth, queries, kth, metric, sampling
+                    )
                 if args.graph_hits:
                     graph_records.append(measurements[0])
                 for record in measurements:
                     print(json.dumps(dict(record, implementation=name)), flush=True)
                 if args.baseline_extension and reference is not None:
                     for a, b in zip(reference, measurements):
-                        for key in ("changes", "graph_sha256", "search_graph_sha256",
-                                    "query_sha256", "graph_recall", "recall100"):
+                        for key in ("changes", "emitted", "join_pairs", "graph_sha256",
+                                    "search_graph_sha256", "search_tree_sha256", "graph_hits",
+                                    "query_sha256", "query_distances_sha256", "graph_recall", "recall100"):
                             if a.get(key) != b.get(key):
                                 raise RuntimeError(f"mismatch in {key} for {mode}, seed {seed}")
                 reference = measurements
@@ -265,17 +377,26 @@ if __name__ == "__main__":
     parser.add_argument(
         "--baseline-extension", help="path to a second rinnd extension for paired, exact checks"
     )
+    parser.add_argument("--baseline-modes", nargs="+", choices=["auto", "exact", "sq8", "sq4"],
+                        help="only repeat these modes on the baseline extension")
+    parser.add_argument("--current-first", action="store_true",
+                        help="rotate the first paired run to start on the new extension")
     parser.add_argument("--modes", nargs="+", choices=["auto", "exact", "sq8", "sq4"], default=["sq8", "sq4"])
-    parser.add_argument(
-        "--sampling", nargs="+", choices=["default", "single-pass", "capped"], default=["default"],
+    strategies = parser.add_mutually_exclusive_group()
+    strategies.add_argument("--handoff", nargs="+", choices=["default", "early", *HANDOFFS],
+                            help="short-vector schedules for SQ4 and SQ8 (bench-internals)")
+    strategies.add_argument(
+        "--sampling", nargs="+", choices=["default", "single-pass", "early", "capped"], default=["default"],
         help="candidate strategies to compare on each seed",
     )
+    parser.add_argument("--early-rounds", type=int, default=2)
     parser.add_argument("--cap-multiplier", type=float, default=1.5)
     parser.add_argument("--seeds", type=int, nargs="+", default=[42, 73, 101])
     parser.add_argument("--jobs", type=int, default=8)
     parser.add_argument("--neighbors", type=int, default=30)
     parser.add_argument("--sample", type=int, default=1024)
     parser.add_argument("--sample-seed", type=int, default=7021)
+    parser.add_argument("--truth-cache", type=Path, help="reuse exact training references across runs")
     parser.add_argument("--graph-hits", action="store_true", help="include per-row hit counts for paired analysis")
     workload = parser.add_mutually_exclusive_group()
     workload.add_argument("--learn", action="store_true")
@@ -285,6 +406,14 @@ if __name__ == "__main__":
     parser.add_argument("--rw", type=int, default=200)
     parser.add_argument("--runs", type=int, default=3)
     config = parser.parse_args()
+    if config.handoff and (config.baseline_extension or set(config.modes) - {"sq4", "sq8"}):
+        parser.error("--handoff supports --modes sq4 sq8 on the current extension only")
+    if config.early_rounds < 1:
+        parser.error("--early-rounds must be positive")
+    if config.baseline_modes and (
+        not config.baseline_extension or not set(config.baseline_modes).issubset(config.modes)
+    ):
+        parser.error("--baseline-modes requires --baseline-extension and a subset of --modes")
     if config.runs <= 0 or config.sample < 0:
         parser.error("--runs must be positive and --sample must be nonnegative")
     if config.graph_hits and not config.sample:

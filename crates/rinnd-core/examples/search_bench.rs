@@ -13,6 +13,8 @@
 //!   nn=30 pdm=1.5 prob=1.0 alpha=1.0 order=tree|rcm quant=none|sq8|sq4 half=0|1 learn=0|1
 //!   rev=0|1 (diversify reverse edges too)
 //!   eps=0,0.01,0.02 cw=100,150,200 (quantized only) k=100 nq=1000 runs=3 cpu=<query core>
+//!   rw=100,150,200 (default cw, skip rw > cw, 0 skips reranking)
+//!   prefetch=0,1,4,16 (bench-internals, 64-byte code lines, default 16)
 //!   threads=<build threads> seed=42 label=<free text>
 //!   variants=<overrides>;<overrides>... (e.g. rev=0:alpha=1.2;rev=1): build each, interleave timing
 //!   With --features bench-internals, binary=200/64/32,400/128/64 compares
@@ -292,6 +294,7 @@ fn run<D: Distance<f32> + Clone>(
     let k: usize = args.num("k", "100");
     let nq = args.num::<usize>("nq", "1000").min(dump.n_test);
     let runs: usize = args.num("runs", "3");
+    assert!(runs > 0 && nq > 0 && k > 0 && k <= dump.k_true);
     let features = dump.dim;
     let mut workspace = SearchWorkspace::new(dump.n, k);
     let mut pinned = false;
@@ -343,83 +346,80 @@ fn run<D: Distance<f32> + Clone>(
         let mut prepared = AffineQuery::default();
         let mut half_query = HalfQuery::default();
         let quantized = quant != "none";
-        let widths = if quantized {
-            args.list("cw", "100,150,200")
-        } else {
-            vec![0.0]
+        let integers = |key: &str, default: &str| -> Vec<usize> {
+            args.get(key, default).split(',').map(|s| s.parse().expect("expected nonnegative integer")).collect()
         };
+        let widths = if quantized { integers("cw", "100,150,200") } else { vec![0] };
+        let lines = if quantized { integers("prefetch", "16") } else { vec![0] };
+        assert!(cfg!(feature = "bench-internals") || !args.0.contains_key("prefetch"),
+                "prefetch requires --features bench-internals");
+        let reranks = args.0.contains_key("rw").then(|| integers("rw", "0"));
         for &epsilon in &args.list("eps", "0.0,0.01,0.02") {
             for &width in &widths {
-                let width = (width as usize).max(k);
-                let mut best = vec![f64::INFINITY; variants.len()];
-                // The first run's results give the recall.
-                let mut found = vec![Vec::with_capacity(nq * k); variants.len()];
+                let width = width.max(k);
+                let mut policies = Vec::new();
+                let default = [if quantized { width } else { 0 }];
+                let choices = if quantized { reranks.as_deref().unwrap_or(&default) } else { &default };
+                for &rw in choices {
+                    assert!(rw == 0 || rw >= k, "positive rw must be at least k");
+                    if rw > width { continue; }
+                    for &prefetch in &lines {
+                        for v in 0..variants.len() {
+                            policies.push((v, rw, prefetch));
+                        }
+                    }
+                }
+                let mut elapsed = vec![Vec::with_capacity(runs); policies.len()];
+                let mut found = vec![Vec::with_capacity(nq * k); policies.len()];
+                // Rotate all policies at this width over the same index, one
+                // query at a time. Only the first pass is needed for recall.
                 for run in 0..runs {
-                    for (v, (variant, (codes, half, _))) in
-                        variants.iter().zip(&encoded).enumerate()
-                    {
-                        let index = &variant.index;
+                    for j in 0..policies.len() {
+                        let i = (j + run) % policies.len();
+                        let (v, rw, _prefetch) = policies[i];
+                        let index = &variants[v].index;
+                        let (codes, half, _) = &encoded[v];
+                        #[cfg(feature = "bench-internals")]
+                        { workspace.code_prefetch_lines = _prefetch; }
                         let t0 = Instant::now();
                         for query in queries.chunks_exact(index_dim).take(nq) {
                             let result = match codes {
-                                None => index.query_one_indices_with_workspace(
-                                    query,
-                                    k,
-                                    epsilon,
-                                    &mut workspace,
-                                ),
+                                None => index.query_one_indices_with_workspace(query, k, epsilon, &mut workspace),
                                 Some(codes) => {
                                     codes.prepare_query(&query[..features], &mut prepared);
                                     let half = half.as_ref().map(|rows| {
                                         rows.prepare_query(&query[..features], &mut half_query);
                                         (rows, &half_query)
                                     });
-                                    index
-                                        .query_one_codes(
-                                            query,
-                                            &prepared,
-                                            codes,
-                                            half,
-                                            k,
-                                            width,
-                                            width,
-                                            epsilon,
-                                            &mut workspace,
-                                        )
-                                        .0
+                                    index.query_one_code_indices(
+                                        query, &prepared, codes, half, k, width, rw, epsilon, &mut workspace,
+                                    )
                                 }
                             };
-                            if run == 0 {
-                                found[v].extend(result);
-                            }
+                            if run == 0 { found[i].extend(result); }
                         }
-                        best[v] = best[v].min(t0.elapsed().as_secs_f64());
+                        elapsed[i].push(t0.elapsed().as_secs_f64());
                     }
                 }
-                for (v, variant) in variants.iter().enumerate() {
-                    let hits = count_hits(dump, k, &found[v]);
+                for (i, &(v, rw, prefetch)) in policies.iter().enumerate() {
+                    let variant = &variants[v];
+                    let same = policies.iter().position(|&(j, r, _)| j == v && r == rw).unwrap();
+                    assert!(found[same] == found[i], "prefetch changed the answers");
+                    let hits = count_hits(dump, k, &found[i]);
                     let a = &variant.args;
                     let degree = variant.index.search_graph.indices.len() as f64 / dump.n as f64;
+                    let mut sorted = elapsed[i].clone();
+                    sorted.sort_unstable_by(f64::total_cmp);
+                    let median = (sorted[(runs - 1) / 2] + sorted[runs / 2]) * 0.5;
                     println!(
                         "{{\"label\":\"{}\",\"variant\":\"{}\",\"distance\":\"{}\",\"nn\":{},\"pdm\":{},\"alpha\":{},\"order\":\"{}\",\
-\"quant\":\"{}\",\"rev\":{},\"half\":{},\"learn\":{},\"eps\":{},\"cw\":{},\"recall\":{:.5},\"qps\":{:.1},\"build\":{:.2},\"degree\":{:.2}}}",
-                        args.get("label", ""),
-                        variant.label,
-                        dump.distance,
-                        a.get("nn", "30"),
-                        a.get("pdm", "1.5"),
-                        a.num::<f32>("alpha", "1.0"),
-                        a.get("order", "tree"),
-                        quant,
-                        a.get("rev", "0"),
-                        encoded[v].1.is_some(),
-                        learn.is_some(),
-                        epsilon,
-                        if quantized { width } else { 0 },
-                        hits as f64 / (nq * k) as f64,
-                        nq as f64 / best[v],
-                        encoded[v].2,
-                        degree,
+\"quant\":\"{}\",\"rev\":{},\"half\":{},\"learn\":{},\"eps\":{},\"cw\":{},\"rw\":{},\"prefetch\":{},\"recall\":{:.5},\
+\"qps\":{:.1},\"median_qps\":{:.1},\"seconds\":{:?},\"build\":{:.2},\"degree\":{:.2}}}",
+                        args.get("label", ""), variant.label, dump.distance, a.get("nn", "30"),
+                        a.get("pdm", "1.5"), a.num::<f32>("alpha", "1.0"), a.get("order", "tree"),
+                        quant, a.get("rev", "0"), encoded[v].1.is_some(), learn.is_some(), epsilon,
+                        if quantized { width } else { 0 }, rw, prefetch, hits as f64 / (nq * k) as f64,
+                        nq as f64 / sorted[0], nq as f64 / median, elapsed[i], encoded[v].2, degree,
                     );
                 }
             }

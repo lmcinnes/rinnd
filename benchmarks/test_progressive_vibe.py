@@ -3,8 +3,70 @@
 import numpy as np
 import pytest
 
-pytest.importorskip("rinnd")
-from progressive_vibe import augment_mips, graph_truth, paired_graph_deltas, query_recall
+rinnd = pytest.importorskip("rinnd")
+from progressive_vibe import (
+    augment_mips, graph_truth, handoff_options, paired_graph_deltas, query_recall, training_reference,
+)
+
+
+def test_cache_separates_metrics_seeds_and_data(tmp_path):
+    x = np.random.default_rng(19).standard_normal((71, 7), dtype=np.float32)
+    for metric, seed in [("ip", 13), ("ip", 13), ("cosine", 13), ("ip", 14)]:
+        sample, truth = training_reference(x, metric, 5, 32, seed, tmp_path)
+        expected = graph_truth(augment_mips(x) if metric == "ip" else x, metric == "cosine", 5, 32, seed)
+        np.testing.assert_array_equal(sample, expected[0])
+        np.testing.assert_array_equal(truth, expected[1])
+    assert len(list(tmp_path.glob("*.npz"))) == 3
+    x[0, 0] += 1
+    training_reference(x, "ip", 5, 32, 14, tmp_path)
+    assert len(list(tmp_path.glob("*.npz"))) == 4
+
+
+def test_handoff_overrides_are_scoped(monkeypatch):
+    import os
+
+    for name in ("RINND_CODE_ITERS", "RINND_REFRESH"):
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(RuntimeError):
+        with handoff_options("pilot", {}) as opts:
+            assert opts == dict(initial_single_pass_rounds=2, n_iters=3)
+            assert os.environ["RINND_CODE_ITERS"] == "2"
+            assert os.environ["RINND_REFRESH"] == "0"
+            raise RuntimeError
+    assert "RINND_CODE_ITERS" not in os.environ and "RINND_REFRESH" not in os.environ
+    with handoff_options("default", {}) as opts:
+        assert opts == {}
+
+
+@pytest.mark.skipif(not hasattr(rinnd.RINND, "_construction_graph"), reason="needs bench-internals")
+@pytest.mark.parametrize("mode", ["sq4", "sq8"])
+def test_mips_handoff_measures_actual_augmented_build(mode):
+    data = np.random.default_rng(91).standard_normal((650, 63), dtype=np.float32)
+    base = dict(n_jobs=2, n_neighbors=15, n_trees=3, progressive_build=mode,
+                delta=0.0, random_state=28)
+    with handoff_options("pilot", base) as opts:
+        index = rinnd.RINND(data, metric="mips", quantization="sq4", **opts)
+        augmented = rinnd.RINND(augment_mips(data), graph_only=True, **opts)
+    with pytest.raises(NotImplementedError):
+        _ = index.neighbor_graph
+    assert index.build_stats["approximate_iterations"] == 2
+    assert len(index.build_stats["updates"]) == 3
+    np.testing.assert_array_equal(index._construction_graph[0], augmented.neighbor_graph[0])
+    assert index.build_stats["updates"] == augmented.build_stats["updates"]
+
+
+@pytest.mark.skipif(not hasattr(rinnd.RINND, "_construction_graph"), reason="needs bench-internals")
+def test_short_sq4_refresh_two_matches_public_settings():
+    data = np.random.default_rng(117).standard_normal((800, 129), dtype=np.float32)
+    base = dict(n_jobs=2, n_neighbors=30, n_trees=4, progressive_build="sq4",
+                delta=0.0, random_state=32, graph_only=True)
+    with handoff_options("refresh-two", base) as opts:
+        candidate = rinnd.RINND(data, **opts)
+    public = rinnd.RINND(data, initial_single_pass_rounds=2, n_iters=4, **base)
+    assert public.build_stats["approximate_iterations"] == 2
+    assert public.build_stats["updates"] == candidate.build_stats["updates"]
+    for old, new in zip(public.neighbor_graph, candidate.neighbor_graph):
+        assert old.tobytes() == new.tobytes()
 
 
 @pytest.mark.parametrize("metric", ["euclidean", "cosine", "augmented_l2"])
@@ -49,3 +111,32 @@ def test_query_recall_does_not_credit_missing_or_duplicate_ids():
     found = np.array([[0, 0, 1, -1]])
     assert query_recall(data, query, found, [-1.0], "ip") == 0.5
     assert query_recall(data, query, found, [0.0], "normalized") == 0.25
+
+
+def test_serial_latency_sweep_checks_each_query(tmp_path, capsys):
+    from argparse import Namespace
+    import json
+
+    import h5py
+    from single_query_vibe import run
+
+    rng = np.random.default_rng(45)
+    train = rng.standard_normal((175, 37), dtype=np.float32)
+    queries = rng.standard_normal((11, 37), dtype=np.float32)
+    dataset = tmp_path / "small.hdf5"
+    with h5py.File(dataset, "w") as f:
+        f.attrs["distance"] = "euclidean"
+        f["train"] = train
+        f["test"] = queries
+        d = np.linalg.norm(train[None, :, :] - queries[:, None, :], axis=2)
+        f["distances"] = np.sort(d, axis=1)[:, :5]
+    run(Namespace(
+        dataset=str(dataset), k=5, sample_queries=7, seed=42, jobs=2, learn=False,
+        baseline_extension=None, build="sq4", widths=[(12, 0), (12, 9)], eps=[0.01], runs=2,
+    ))
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [r["rerank_width"] for r in rows] == [0, 9]
+    for row in rows:
+        assert row["queries"] == 7 and len(row["seconds"]) == 2
+        assert row["p50_us"] <= row["p95_us"] <= row["p99_us"]
+        assert row["median_qps"] > 0 and 0 <= row["recall"] <= 1

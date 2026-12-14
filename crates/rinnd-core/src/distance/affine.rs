@@ -653,7 +653,27 @@ impl AffineCodes {
                 _mm_prefetch(self.norms.as_ptr().add(index as usize) as *const i8, _MM_HINT_T0);
             }
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        if max_lines != 0 && index >= 0 && (index as usize) < self.n_rows {
+            let row = self.row(index);
+            // AArch64 does not currently have a stable prefetch intrinsic
+            // at the crate's minimum Rust version. Request only in-row bytes.
+            for offset in (0..(row.len() / LINE).min(max_lines) * LINE).step_by(LINE) {
+                // SAFETY: offset is within the row and PRFM is a read hint.
+                unsafe {
+                    core::arch::asm!("prfm pldl1keep, [{addr}]",
+                        addr = in(reg) row.as_ptr().add(offset), options(nostack, preserves_flags, readonly));
+                }
+            }
+            if let Some(norm) = self.norms.get(index as usize) {
+                // SAFETY: norm refers to the current row's stored value.
+                unsafe {
+                    core::arch::asm!("prfm pldl1keep, [{addr}]",
+                        addr = in(reg) norm, options(nostack, preserves_flags, readonly));
+                }
+            }
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let _ = (index, max_lines);
     }
 

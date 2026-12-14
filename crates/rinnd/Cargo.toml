@@ -14,6 +14,7 @@ crate-type = ["cdylib"]
 
 [features]
 default = ["rinnd-core/default"]
+bench-internals = ["rinnd-core/bench-internals"]
 packed-updates = ["rinnd-core/packed-updates"]
 candidate-membership = ["rinnd-core/candidate-membership"]
 candidate-workspace = ["rinnd-core/candidate-workspace"]

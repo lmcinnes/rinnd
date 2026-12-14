@@ -18,7 +18,7 @@
 
 use super::{CandidateSets, PairSource};
 use crate::distance::affine::{AffineCodes, AffineKind, RowQuery, DEFAULT_SQ4_CLIP_QUANTILE};
-use crate::distance::int_dot::{build_tile, dot4_u4, dot4_u8, dot_u4, dot_u8, AlignedBytes, Kernel, LINE};
+use crate::distance::int_dot::{build_tile, build_tile_u4, dot4_u4, dot4_u8, dot_u4, dot_u8, AlignedBytes, Kernel, LINE};
 use crate::distance::Distance;
 use crate::heap::NeighborHeap;
 use rayon::prelude::*;
@@ -119,17 +119,18 @@ impl CodePairs {
         let stride = codes.stride();
         // Only enable a new kernel by default on hardware measured end to end.
         #[cfg(target_arch = "aarch64")]
-        let tile_rows = if !sq4 && codes.kernel() == Kernel::NeonDot { 4 } else { 0 };
+        let tile_rows = if codes.kernel() == Kernel::NeonDot { 4 } else { 0 };
         #[cfg(not(target_arch = "aarch64"))]
         let tile_rows = 0;
         #[cfg(feature = "bench-internals")]
-        let tile_rows = if tile_rows != 0 || (!sq4 && codes.kernel() == Kernel::Vnni) {
-            std::env::var("RINND_SQ8_TILE").map_or(tile_rows, |s| match s.as_str() {
+        let tile_rows = if tile_rows != 0 || codes.kernel() == Kernel::Vnni {
+            let name = if sq4 { "RINND_SQ4_TILE" } else { "RINND_SQ8_TILE" };
+            std::env::var(name).map_or(tile_rows, |s| match s.as_str() {
                 "0" => 0,
                 "1" => 1,
                 "2" => 2,
                 "4" => 4,
-                _ => panic!("RINND_SQ8_TILE must be 0, 1, 2 or 4"),
+                _ => panic!("{name} must be 0, 1, 2 or 4"),
             })
         } else { 0 };
         Self {
@@ -213,7 +214,11 @@ impl CodePairs {
             let records: [RowQuery; M] = std::array::from_fn(|i| self.records[ids[base + i] as usize]);
             for col in (base + 1..count).step_by(4) {
                 let rows = std::array::from_fn(|j| self.codes.row(ids[col + j]));
-                let tile = build_tile::<M>(self.kernel, rows, weights, records.map(|r| r.signed_bias));
+                let tile = if self.codes.bits == 4 {
+                    build_tile_u4(self.kernel, rows, weights)
+                } else {
+                    build_tile(self.kernel, rows, weights, records.map(|r| r.signed_bias))
+                };
                 for i in 0..M {
                     dots[i][col..col + 4].copy_from_slice(&tile[i]);
                 }
@@ -429,10 +434,16 @@ mod tests {
     }
 
     #[test]
-    fn tiled_sq8_preserves_slots_and_replay_order() {
+    fn tiled_codes_preserve_slots_and_replay_order() {
+        for sq4 in [false, true] {
+            check_strip_order(sq4);
+        }
+    }
+
+    fn check_strip_order(sq4: bool) {
         let data = clustered(128, 259, 18);
         for kind in [AffineKind::Dot, AffineKind::SquaredEuclidean] {
-            let mut pairs = CodePairs::encode(&data, 259, kind, false);
+            let mut pairs = CodePairs::encode(&data, 259, kind, sq4);
             for width in [1, 7, 8, 13, 30, 59, 60, 61] {
                 let new: Vec<i32> = (0..width).collect();
                 let holes: Vec<i32> = new.iter().map(|&id| if id % 5 == 2 { -1 } else { id }).collect();

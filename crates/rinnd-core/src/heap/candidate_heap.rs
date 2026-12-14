@@ -166,6 +166,31 @@ impl BoundedHeap {
         self.heap.iter().map(|&(_, idx)| idx)
     }
 
+    /// Like into_sorted, keep the heap's order among equal distances.
+    pub(crate) fn drain_distance_order(&mut self, out: &mut Vec<(f32, i32)>) {
+        out.clear();
+        out.extend(self.heap.as_slice().iter().map(|&(d, idx)| (d.0, idx)));
+        self.heap.clear();
+        out.sort_by_key(|entry| OrderedFloat(entry.0));
+    }
+
+    /// Keep the same approximate prefix as a full sort. Reranking needs
+    /// only the set of IDs. Preserve membership of the final scalar tail
+    /// as well, even for metrics whose scalar and four-way rounding differ.
+    pub(crate) fn drain_for_rerank(&mut self, out: &mut Vec<(f32, i32)>, keep: usize) {
+        out.clear();
+        out.extend(self.heap.drain().map(|(d, idx)| (d.0, idx)));
+        let order = |a: &(f32, i32), b: &(f32, i32)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+        if keep < out.len() {
+            out.select_nth_unstable_by(keep, order);
+            out.truncate(keep);
+        }
+        let tail = out.len() / 4 * 4;
+        if tail > 0 && tail < out.len() {
+            out.select_nth_unstable_by(tail, order);
+        }
+    }
+
     /// Move all entries into `out` (replacing its contents), sorted by
     /// distance and then index; the heap is left empty with its allocation.
     pub fn drain_sorted_into(&mut self, out: &mut Vec<(f32, i32)>) {
@@ -178,6 +203,31 @@ impl BoundedHeap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rerank_prefix_and_scalar_tail_match_full_sort() {
+        for n in [0, 1, 4, 37, 124, 200] {
+            let mut heap = BoundedHeap::new(n);
+            for id in (0..2*n).rev() {
+                heap.push((id % 11) as f32, id as i32);
+            }
+            let mut sorted = vec![];
+            heap.clone().drain_sorted_into(&mut sorted);
+            let mut out = vec![];
+            heap.clone().drain_distance_order(&mut out);
+            let (ids, _) = heap.clone().into_sorted();
+            assert!(out.iter().map(|r| r.1).eq(ids));
+            for keep in 0..=n+1 {
+                heap.clone().drain_for_rerank(&mut out, keep);
+                let len = n.min(keep);
+                let tail = len / 4 * 4;
+                let order = |a: &(f32, i32), b: &(f32, i32)| a.partial_cmp(b).unwrap();
+                out[..tail].sort_by(order);
+                out[tail..].sort_by(order);
+                assert_eq!(out, sorted[..len]);
+            }
+        }
+    }
 
     #[test]
     fn test_candidate_heap_basic() {

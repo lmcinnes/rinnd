@@ -5,6 +5,8 @@
 
 mod candidates;
 #[cfg(feature = "bench-internals")]
+mod join_experiment;
+#[cfg(feature = "bench-internals")]
 mod emeans;
 pub mod progressive;
 mod update;
@@ -103,6 +105,9 @@ pub struct NNDescentParams {
     pub candidate_cap_multiplier: f32,
     /// Sample new edges once, favoring reverse candidates (experimental).
     pub single_pass_candidates: bool,
+    /// Limit single-pass sampling to this many initial iterations, keeping
+    /// the default precision schedule. Zero disables it.
+    pub initial_single_pass_rounds: usize,
     /// Check each endpoint's threshold before queuing its update (default true).
     /// Packed local joins still use two-sided records.
     pub one_sided_updates: bool,
@@ -124,6 +129,7 @@ impl Default for NNDescentParams {
             code_trees: true,
             candidate_cap_multiplier: 0.0,
             single_pass_candidates: false,
+            initial_single_pass_rounds: 0,
             one_sided_updates: true,
         }
     }
@@ -194,6 +200,8 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
 ) -> (NeighborHeap, NNDescentStats) {
     use std::time::Instant;
 
+    #[cfg(feature = "bench-internals")]
+    let experiment = join_experiment::Schedule::from_env();
     let mut effective_max_candidates = params.max_candidates.min(60).min(params.n_neighbors);
 
     // A progressive build encodes first: its forest can split the codes.
@@ -339,16 +347,24 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
             // Build candidate sets (separating new from old); this also marks
             // sampled neighbors (all existing edges in single-pass mode) as old.
             let t_cand_start = Instant::now();
+            let settings = (
+                effective_max_candidates,
+                params.candidate_cap_multiplier,
+                params.single_pass_candidates || actual_iters <= params.initial_single_pass_rounds,
+            );
+            #[cfg(feature = "bench-internals")]
+            let settings = experiment.round(actual_iters, settings, rng);
+            let (round_width, round_cap, round_single_pass) = settings;
             #[cfg(feature = "candidate-workspace")]
             let (candidates, phases) = CandidateSets::build_from_graph_reusing(
-                $graph, effective_max_candidates, rng, &mut candidate_workspace,
-                params.candidate_cap_multiplier, params.single_pass_candidates,
+                $graph, round_width, rng, &mut candidate_workspace,
+                round_cap, round_single_pass,
                 skip_empty_old && actual_iters == 1,
             );
             #[cfg(not(feature = "candidate-workspace"))]
             let (candidates, phases) =
                 CandidateSets::build_from_graph_profiled(
-                    $graph, effective_max_candidates, rng, params.candidate_cap_multiplier, params.single_pass_candidates,
+                    $graph, round_width, rng, round_cap, round_single_pass,
                 );
             candidate_seconds.push(t_cand_start.elapsed().as_secs_f64());
             candidate_phases.push(phases);
@@ -388,6 +404,8 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
     let mut neighbor_graph = if let Some(codes) = codes {
         // Leaf join and early iterations on codes, with wider heaps.
         let width = progressive::approximate_width(params.n_neighbors, n_points, sq4);
+        #[cfg(feature = "bench-internals")]
+        let width = experiment.heap_width(width, params.n_neighbors, n_points);
         approximate_width = width;
         if params.verbose {
             println!(
@@ -416,6 +434,8 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         } else {
             params.n_iters
         };
+        #[cfg(feature = "bench-internals")]
+        let limit = limit.min(experiment.code_iters);
         let label = if sq4 { " (sq4)" } else { " (sq8)" };
         while actual_iters < limit {
             approximate_iterations += 1;
@@ -437,13 +457,17 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         let started = Instant::now();
         // Short SQ4 builds switch after at most two rounds. With no pending
         // retries, seed the float pass from the three closest exact edges.
-        let refresh = params.single_pass_candidates && sq4 && switch_early && actual_iters < params.n_iters;
+        let refresh = (params.single_pass_candidates || params.initial_single_pass_rounds > 0)
+            && sq4 && switch_early && actual_iters < params.n_iters;
+        let refresh_count = if refresh { 3 } else { 0 };
+        #[cfg(feature = "bench-internals")]
+        let refresh_count = experiment.refresh.unwrap_or(refresh_count);
         let graph = progressive::rescore(
             &approximate,
             &exact,
             params.n_neighbors,
             &progressive::leaf_order(&leaf_array, n_points),
-            if refresh { 3 } else { 0 },
+            refresh_count,
         );
         rescore_seconds = started.elapsed().as_secs_f64();
         if params.verbose {

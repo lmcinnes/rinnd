@@ -8,10 +8,12 @@
 //! (default auto); RINND_CODE_TREES=1|0 whether the forest splits codes
 //! (default 1); RINND_N_TREES the forest size (default the builder's);
 //! RINND_CANDIDATE_CAP the candidate cap multiplier (default 0: no cap);
+//! RINND_N_ITERS sets the overall iteration limit across both precisions.
 //! RINND_SINGLE_PASS=1 enables single-pass candidate sampling (default 0);
 //! RINND_ONE_SIDED=0 disables per-endpoint threshold checks (default 1);
 //! With --features bench-internals, RINND_SKIP_EMPTY_OLD=0 restores empty work,
 //! RINND_SQ8_TILE=0|1|2|4 selects the old, 1x4, 2x4 or 4x4 join kernel,
+//! RINND_SQ4_TILE=0|2|4 selects the original 1x4, 2x4 or 4x4 SQ4 kernel,
 //! RINND_EMEANS_TREES replaces that many RP trees with e-means partitions,
 //! RINND_EMEANS_STEPS sets mini-batches per split (0 for random prototypes).
 //! RINND_STRIPED_OWNERS=1 hashed-stripe vertex ownership for update
@@ -56,6 +58,9 @@ fn main() {
     builder = builder.candidate_cap_multiplier(cap).single_pass_candidates(single_pass).one_sided_updates(one_sided);
     if let Ok(trees) = std::env::var("RINND_N_TREES") {
         builder = builder.n_trees(trees.parse().expect("RINND_N_TREES must be an integer"));
+    }
+    if let Ok(iters) = std::env::var("RINND_N_ITERS") {
+        builder = builder.n_iters(iters.parse().expect("RINND_N_ITERS must be an integer"));
     }
     builder = match forest {
         "depth" => builder.depth_first_tree_build(),

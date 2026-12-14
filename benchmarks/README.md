@@ -6,6 +6,16 @@ Graph delivery and single-query throughput are separate workloads. The current
 priority is full-corpus graph delivery, especially for large datasets; query timing
 is not an adoption gate for lossless construction changes with identical graphs.
 
+The [short-vector handoff study](vibe-handoff.md) compares two code
+rounds and one exact round against the current SQ4 and SQ8 schedules
+on five full datasets. The SQ8 graph gains on Yi and Llama did not
+extend to the cosine datasets. Keep the current defaults.
+
+The [SQ4 join and single-query study](sq4-joins.md) reports the
+paired construction checks, early sampling results and
+single-thread search measurements. The historical results below use
+the implementations available at the time of each comparison.
+
 ## Candidate sampling and update routing
 
 **Keep the default sampler.** The [five additional VIBE datasets](vibe-joins.md)

@@ -8,8 +8,8 @@
 //! Code rows and weights are padded to whole 64-byte lines and stored 64-byte
 //! aligned ([`AlignedBytes`]), so a row touches the fewest cache lines. With
 //! AVX-512 VNNI each line costs one `vpdpbusd` (two for 4-bit codes). AArch64
-//! can use SDOT for 4-bit codes. Other cases use a portable loop, compiled
-//! for AVX2 where available.
+//! can use SDOT for 4-bit codes and centered 8-bit build tiles. Other cases
+//! use a portable loop, compiled for AVX2 where available.
 
 /// Bytes per cache line, the unit of code row storage.
 pub const LINE: usize = 64;
@@ -104,7 +104,7 @@ pub enum Kernel {
     Vnni,
     /// The portable loop compiled for AVX2.
     Avx2,
-    /// AArch64 signed dot product for unpacked 4-bit codes.
+    /// AArch64 signed dot product for 4-bit codes and centered SQ8 tiles.
     #[cfg(target_arch = "aarch64")]
     NeonDot,
     /// The portable loop.
@@ -157,6 +157,55 @@ pub fn dot4_u8(kernel: Kernel, rows: [&[u8]; 4], weights: &[i8]) -> [i32; 4] {
         Kernel::Avx2 => unsafe { avx2::dot4_u8(rows, weights) },
         _ => rows.map(|row| portable_dot_u8(row, weights)),
     }
+}
+
+/// Whole-line construction rows. Each query's bias is 128 * sum(weights)
+/// on Arm. Other implementations multiply unsigned codes directly.
+#[inline]
+pub(crate) fn build_tile<const M: usize>(
+    kernel: Kernel, rows: [&[u8]; 4], weights: [&[i8]; M], _bias: [i32; M],
+) -> [[i32; 4]; M] {
+    let n = rows[0].len();
+    assert!(n % LINE == 0 && rows.iter().all(|row| row.len() == n)
+        && weights.iter().all(|w| w.len() == n));
+    match kernel {
+        #[cfg(target_arch = "aarch64")]
+        Kernel::NeonDot if std::arch::is_aarch64_feature_detected!("dotprod") => {
+            // SAFETY: checked CPU support and lengths of all inputs above.
+            unsafe { dotprod_tile(rows, weights, _bias, n) }
+        }
+        #[cfg(target_arch = "x86_64")]
+        Kernel::Vnni if is_x86_feature_detected!("avx512vnni")
+            && is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512f") => {
+            // SAFETY: checked CPU support and full 64-byte blocks above.
+            unsafe { vnni::tile(rows, weights, n) }
+        }
+        _ => weights.map(|w| rows.map(|row| portable_dot_u8(row, w))),
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn dotprod_tile<const M: usize>(
+    rows: [&[u8]; 4], weights: [&[i8]; M], bias: [i32; M], n: usize,
+) -> [[i32; 4]; M] {
+    use core::arch::aarch64::*;
+    let mut acc = [[vdupq_n_s32(0); 4]; M];
+    for offset in (0..n).step_by(16) {
+        let codes = rows.map(|row| veorq_u8(vld1q_u8(row.as_ptr().add(offset)), vdupq_n_u8(128)));
+        for i in 0..M {
+            let w = vld1q_s8(weights[i].as_ptr().add(offset));
+            for j in 0..4 {
+                // vdotq_s32 is newer than the project's minimum Rust version.
+                core::arch::asm!(
+                    "sdot {d:v}.4s, {c:v}.16b, {w:v}.16b",
+                    d = inout(vreg) acc[i][j], c = in(vreg) codes[j], w = in(vreg) w,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+            }
+        }
+    }
+    std::array::from_fn(|i| acc[i].map(|sum| vaddvq_s32(sum).wrapping_add(bias[i])))
 }
 
 /// [`dot_u8`] of one row with the first `count` (at most 4) of `weights`; the
@@ -303,6 +352,23 @@ mod avx2 {
 mod vnni {
     use core::arch::x86_64::*;
 
+    #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+    pub(super) unsafe fn tile<const M: usize>(
+        rows: [&[u8]; 4], weights: [&[i8]; M], n: usize,
+    ) -> [[i32; 4]; M] {
+        let mut acc = [[_mm512_setzero_si512(); 4]; M];
+        for offset in (0..n).step_by(super::LINE) {
+            let codes = rows.map(|row| _mm512_loadu_si512(row.as_ptr().add(offset).cast()));
+            for i in 0..M {
+                let w = _mm512_loadu_si512(weights[i].as_ptr().add(offset).cast());
+                for j in 0..4 {
+                    acc[i][j] = _mm512_dpbusd_epi32(acc[i][j], codes[j], w);
+                }
+            }
+        }
+        acc.map(|row| row.map(|sum| _mm512_reduce_add_epi32(sum)))
+    }
+
     /// Dot products of the first `count` (1 or 4) of `rows`; the rest are zero.
     /// Rows must be whole lines long.
     #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
@@ -384,6 +450,26 @@ mod vnni {
 mod tests {
     use super::*;
     use crate::rng::FastRng;
+
+    #[test]
+    fn sq8_tiles_preserve_unsigned_products() {
+        for n in [64, 192, 768, 2112] {
+            let bytes = random_bytes(n * 8, 45);
+            let mut rows: [&[u8]; 4] = std::array::from_fn(|i| &bytes.as_slice()[n*i..n*(i+1)]);
+            let mut w: [&[i8]; 4] = std::array::from_fn(|i| &bytes.as_i8_slice()[n*(i+4)..n*(i+5)]);
+            let max = vec![255; n];
+            let min = vec![-128; n];
+            rows[0] = &max;
+            w[1] = &min;
+            let bias = w.map(|w| w.iter().map(|&v| v as i32).sum::<i32>() * 128);
+            let expected = w.map(|w| rows.map(|r| portable_dot_u8(r, w)));
+            for kernel in [Kernel::Portable, Kernel::detect()] {
+                assert_eq!(build_tile(kernel, rows, w, bias), expected);
+                assert_eq!(build_tile(kernel, rows, [w[1], w[3]], [bias[1], bias[3]]), [expected[1], expected[3]]);
+                assert_eq!(build_tile(kernel, rows, [w[1]], [bias[1]]), [expected[1]]);
+            }
+        }
+    }
 
     fn random_bytes(n: usize, seed: u64) -> AlignedBytes {
         let mut rng = FastRng::new(seed);

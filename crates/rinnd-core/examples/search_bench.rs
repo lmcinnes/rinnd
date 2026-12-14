@@ -15,6 +15,9 @@
 //!   eps=0,0.01,0.02 cw=100,150,200 (quantized only) k=100 nq=1000 runs=3 cpu=<query core>
 //!   threads=<build threads> seed=42 label=<free text>
 //!   variants=<overrides>;<overrides>... (e.g. rev=0:alpha=1.2;rev=1): build each, interleave timing
+//!   With --features bench-internals, binary=200/64/32,400/128/64 compares
+//!   shortlist width / Hamming expansions / SQ4 expansions against plain SQ4,
+//!   with FP32 rerank (normalized cosine only). cw sets the FP32 rerank width.
 //! Build with RAYON_NUM_THREADS or threads=; the query loop runs on `cpu` alone.
 
 use rinnd_core::distance::affine::{
@@ -65,6 +68,28 @@ fn vibe_distance(distance: &str, a: &[f32], b: &[f32]) -> f32 {
         other => panic!("distance {other}"),
     }
 }
+
+fn count_hits(dump: &Dump, k: usize, found: &[i32]) -> usize {
+    let mut hits = 0usize;
+    for (q, row) in found.chunks_exact(k).enumerate() {
+        let query = &dump.test[q * dump.dim..(q + 1) * dump.dim];
+        let kth = dump.neighbors[q * dump.k_true + k - 1];
+        let threshold = vibe_distance(&dump.distance, query, dump.row(kth)) + 1e-3;
+        hits += row
+            .iter()
+            .filter(|&&i| {
+                i >= 0
+                    && vibe_distance(&dump.distance, query, dump.row(i))
+                        <= threshold
+            })
+            .count();
+    }
+    hits
+}
+
+#[cfg(feature = "bench-internals")]
+#[path = "search_bench/binary.rs"]
+mod binary;
 
 fn read_f32(path: &str) -> Vec<f32> {
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
@@ -270,7 +295,7 @@ fn run<D: Distance<f32> + Clone>(
     let features = dump.dim;
     let mut workspace = SearchWorkspace::new(dump.n, k);
     let mut pinned = false;
-    for quant in args.get("quant", "none").split(',') {
+    for quant in args.get("quant", if args.0.contains_key("binary") { "sq4" } else { "none" }).split(',') {
         let mut encoded = Vec::new();
         for variant in &variants {
             let encode_start = Instant::now();
@@ -288,7 +313,7 @@ fn run<D: Distance<f32> + Clone>(
                         bits,
                         clip,
                     );
-                    let half = (args.get("half", "1") == "1")
+                    let half = (args.get("half", if args.0.contains_key("binary") { "0" } else { "1" }) == "1")
                         .then(|| HalfRows::encode_columns(&index.data, index_dim, features, kind));
                     (Some(codes), half)
                 }
@@ -303,6 +328,17 @@ fn run<D: Distance<f32> + Clone>(
         if let (Some(cpu), false) = (args.0.get("cpu"), pinned) {
             pin(cpu.parse().unwrap());
             pinned = true;
+        }
+        if args.0.contains_key("binary") {
+            #[cfg(not(feature = "bench-internals"))]
+            panic!("binary requires --features bench-internals");
+            #[cfg(feature = "bench-internals")]
+            {
+                assert!(variants.len() == 1 && quant == "sq4" && encoded[0].1.is_none());
+                assert!(matches!(dump.distance.as_str(), "cosine" | "normalized"));
+                binary::compare(args, dump, &variants[0].index, queries, encoded[0].0.as_ref().unwrap(), encoded[0].2);
+                return;
+            }
         }
         let mut prepared = AffineQuery::default();
         let mut half_query = HalfQuery::default();
@@ -361,20 +397,7 @@ fn run<D: Distance<f32> + Clone>(
                     }
                 }
                 for (v, variant) in variants.iter().enumerate() {
-                    let mut hits = 0usize;
-                    for (q, row) in found[v].chunks_exact(k).enumerate() {
-                        let query = &dump.test[q * dump.dim..(q + 1) * dump.dim];
-                        let kth = dump.neighbors[q * dump.k_true + k - 1];
-                        let threshold = vibe_distance(&dump.distance, query, dump.row(kth)) + 1e-3;
-                        hits += row
-                            .iter()
-                            .filter(|&&i| {
-                                i >= 0
-                                    && vibe_distance(&dump.distance, query, dump.row(i))
-                                        <= threshold
-                            })
-                            .count();
-                    }
+                    let hits = count_hits(dump, k, &found[v]);
                     let a = &variant.args;
                     let degree = variant.index.search_graph.indices.len() as f64 / dump.n as f64;
                     println!(

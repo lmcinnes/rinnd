@@ -12,3 +12,5 @@ pub use greedy::{
     greedy_search_with_workspace_initialized, SearchWorkspace,
 };
 pub(crate) use greedy::prefetch_row;
+#[cfg(feature = "bench-internals")]
+pub use greedy::{BinaryCodes, BinaryStage};

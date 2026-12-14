@@ -44,6 +44,11 @@ pub(crate) fn prefetch_row<T>(data: &[T], index: i32, dim: usize) {
     prefetch(data, index, dim);
 }
 
+#[cfg(feature = "bench-internals")]
+mod binary;
+#[cfg(feature = "bench-internals")]
+pub use binary::{BinaryCodes, BinaryStage};
+
 /// Reusable state for greedy graph search.
 #[derive(Clone, Debug)]
 pub struct SearchWorkspace {
@@ -253,10 +258,12 @@ fn traverse<T, F: Fn(i32) -> f32>(
     min_distance: f32,
     distance_to: &F,
     workspace: &mut SearchWorkspace,
+    max_expansions: usize,
 ) {
     let mut bound = distance_bound(&workspace.result_heap, epsilon, min_distance);
     let mut pending = std::mem::take(&mut workspace.pending);
-    while let Some((vertex_distance, vertex)) = workspace.seed_set.pop() {
+    for _ in 0..max_expansions {
+        let Some((vertex_distance, vertex)) = workspace.seed_set.pop() else { break };
         if workspace.result_heap.is_full() && vertex_distance >= bound {
             break;
         }
@@ -373,7 +380,7 @@ fn search<D: Distance<f32>>(
         traverse_four(query, data, dim, graph, epsilon, min_distance, distance, workspace);
     } else {
         traverse(
-            Some(data), dim, graph, epsilon, min_distance, &distance_to, workspace,
+            Some(data), dim, graph, epsilon, min_distance, &distance_to, workspace, usize::MAX,
         );
     }
     workspace.result_heap.clone()
@@ -547,6 +554,7 @@ pub fn greedy_search_quantized_i8_with_workspace_initialized(
         min_distance,
         &distance_to,
         workspace,
+        usize::MAX,
     );
     workspace.result_heap.clone().into_sorted()
 }
@@ -623,6 +631,7 @@ pub fn greedy_search_quantized_custom_with_workspace_initialized<F: Fn(i32) -> f
         min_distance,
         &distance_to,
         workspace,
+        usize::MAX,
     );
     workspace.result_heap.clone().into_sorted()
 }
@@ -637,10 +646,12 @@ fn traverse_affine(
     epsilon: f32,
     min_distance: f32,
     workspace: &mut SearchWorkspace,
+    max_expansions: usize,
 ) {
     let mut bound = distance_bound(&workspace.result_heap, epsilon, min_distance);
     let mut pending = std::mem::take(&mut workspace.pending);
-    while let Some((vertex_distance, vertex)) = workspace.seed_set.pop() {
+    for _ in 0..max_expansions {
+        let Some((vertex_distance, vertex)) = workspace.seed_set.pop() else { break };
         if workspace.result_heap.is_full() && vertex_distance >= bound {
             break;
         }
@@ -706,6 +717,12 @@ fn initialize_affine(
             }
         }
     }
+    seed_affine(query, codes, &pending, workspace);
+    workspace.pending = pending;
+}
+
+#[inline]
+fn seed_affine(query: &AffineQuery, codes: &AffineCodes, pending: &[i32], workspace: &mut SearchWorkspace) {
     let mut chunks = pending.chunks_exact(4);
     for chunk in &mut chunks {
         let candidates = [chunk[0], chunk[1], chunk[2], chunk[3]];
@@ -720,7 +737,6 @@ fn initialize_affine(
         workspace.result_heap.push(d, idx);
         workspace.seed_set.push(d, idx);
     }
-    workspace.pending = pending;
 }
 
 /// Greedy search over affine codes, leaving the best `k` by code distance in
@@ -751,7 +767,7 @@ pub fn greedy_search_affine_into(
         let distance_to = |idx: i32| codes.distance(query, idx);
         fill_random(graph.n_vertices, k, &distance_to, rng, workspace);
     }
-    traverse_affine(query, codes, graph, epsilon, min_distance, workspace);
+    traverse_affine(query, codes, graph, epsilon, min_distance, workspace, usize::MAX);
 }
 
 /// Greedy search over affine codes, returning the best `k` by code distance

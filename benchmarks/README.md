@@ -6,6 +6,311 @@ Graph delivery and single-query throughput are separate workloads. The current
 priority is full-corpus graph delivery, especially for large datasets; query timing
 is not an adoption gate for lossless construction changes with identical graphs.
 
+## Candidate sampling and update routing
+
+**Keep the default sampler.** The [five additional VIBE datasets](vibe-joins.md)
+showed that the original CCNews and Yi result did not generalize. On GloVe
+with SQ8, single pass lost 11.45 points of graph recall and 1.24 points
+of query recall. The follow-up also compares register-tiled SQ8 joins,
+skipping empty first-round work, hierarchical e-means and binary search.
+
+On the two tuning datasets below, single-pass sampling reduced graph
+construction time by 9.7–12.5% and searchable build time by 7.5–8.6%
+across four comparisons. It improved sampled graph recall@30 on every
+seed. Query recall@100 increased by 0.006–0.013 percentage points on
+CCNews and fell by 0.010–0.078 points on Yi. These measurements
+predate the SQ8 join changes.
+
+The frequency cap was fastest on Yi SQ4 but lost 0.269 percentage
+points of graph recall. Single-pass sampling was faster than the cap
+on the other three comparisons.
+
+### What the sampler changes
+
+Each vertex gets two bounded lists. A row with `n` new candidates and
+`o` old candidates proposes up to `n(n-1)/2 + n*o` pairs. With k = 30,
+each list holds 30 points even when the progressive heap has 38 or 40
+slots. By default, a new edge i → j that misses i's forward sample
+remains new next round, even if i appeared in j's reverse sample. This
+is particularly expensive when a large old list has filled up by then.
+
+`single_pass_candidates=True` gives each new edge one sampling round.
+Once both lists are built it clears the new flags in bulk. All heap
+entries survive and can still be old partners. Successful insertions
+start the next round. This also removes the row scans used to decide
+which flags to keep. For a uniform forward priority `u`, use
+`(1 - u) / 2` for the reverse offer, on both old and new lists. Smaller
+keys win. A point can have many chances to enter other lists as a
+forward candidate but has only its own heap's worth of reverse offers.
+The complementary draw gives a weak forward offer a strong reverse
+offer without computing global frequencies.
+
+Single-pass sampling changes when short SQ8 builds switch to float32.
+Below 512 features both SQ8 and SQ4 now switch after at most two rounds
+with this option. For SQ8, the float rounds use half the usual candidate
+limit, rounded up. This reduces the cost of scoring many new edges
+with float32 distances. SQ4 keeps the full candidate width and marks
+up to three closest rescored edges per row new for the first float join.
+This restores opportunities for exact refinement that the missed edges
+would otherwise have supplied. Neither change extends the iteration budget.
+At 512 features and above the precision schedule is unchanged. The sampler is experimental and
+off by default.
+
+`candidate_cap_multiplier=1.5` is the existing frequency cap. It counts
+potential new-list occurrences and samples frequent points with a
+deterministic hash. Counting and hashing cost time even on rows where
+little work is removed. The measurements below use the two methods
+separately. The opt-in Rust `blocked-candidates` builder supports
+single-pass sampling and ignores the frequency cap.
+
+### Candidate comparison
+
+Release extension, Apple M2 Max, eight workers, k = 30, seeds 42, 73 and
+101. We rotated strategy order across seeds within each precision on
+both full [VIBE datasets](https://huggingface.co/datasets/vector-index-bench/vibe).
+All arms used the lossless routing below. Times and counts are medians,
+recalls are means. Graph time sums the instrumented build stages.
+Wall time includes search preparation and encoding. Each run searched
+all 1,000 test queries with SQ4, float32 reranking, epsilon 0.01 and
+candidate and rerank widths both set to 200 on CCNews or 400 on Yi.
+Yi used the supplied learn set. A hit is within 0.001 of the supplied
+100th distance or better. `join_pairs` is an upper bound before skipping
+self matches. Records count writes to update buckets, excluding leaf
+initialization. See [the construction method](#method) for further details.
+
+Graph recall is the primary quality check. For each dataset we sampled
+8,192 training rows uniformly without replacement (seed 37139). We
+computed exact top-30 neighbors against **all** training rows in float64,
+excluding self, and averaged the fraction of IDs recovered. CCNews uses
+normalized cosine. For Yi we rebuilt the internal 129-dimensional graph
+using the same float32 augmentation and compared against exact neighbors
+in that Euclidean space. Its query recall measures the separate MIPS
+task on the original 128 features. The graph-only builds for recall ran
+separately from the timers. We checked that per-iteration pair counts,
+queued records and successful insertions matched the timed builds.
+The graph column below is from the 8,192-row comparisons. Smaller pilot
+samples and the searchable runner's optional graph sample are excluded.
+
+| Dataset | Sampling | Graph R@30 | Pairs (M) | Records (M) | Graph (s) | Wall (s) | Query R@100 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| CCNews SQ4 | Default | 0.98015 | 1296.6 | 449.6 | 11.246 | 14.850 | 0.98058 |
+| CCNews SQ4 | Single pass | 0.98092 | 1085.0 | 291.3 | 10.104 | 13.570 | 0.98064 |
+| CCNews SQ4 | Cap 1.5 | 0.98100 | 1110.4 | 305.4 | 10.450 | 13.961 | 0.98027 |
+| CCNews SQ8 | Default | 0.97921 | 1187.2 | 414.9 | 13.432 | 16.944 | 0.98035 |
+| CCNews SQ8 | Single pass | 0.98009 | 995.0 | 269.5 | 12.123 | 15.631 | 0.98048 |
+| CCNews SQ8 | Cap 1.5 | 0.98000 | 1020.3 | 284.0 | 12.360 | 15.889 | 0.98056 |
+| Yi SQ4 | Default | 0.99095 | 361.4 | 123.7 | 2.784 | 4.171 | 0.97145 |
+| Yi SQ4 | Single pass | 0.99134 | 300.0 | 91.0 | 2.476 | 3.848 | 0.97135 |
+| Yi SQ4 | Cap 1.5 | 0.98826 | 275.9 | 76.3 | 2.383 | 3.675 | 0.97102 |
+| Yi SQ8 | Default | 0.92352 | 400.4 | 121.9 | 2.536 | 3.950 | 0.97144 |
+| Yi SQ8 | Single pass | 0.96945 | 259.3 | 71.6 | 2.219 | 3.654 | 0.97066 |
+| Yi SQ8 | Cap 1.5 | 0.92230 | 320.7 | 79.9 | 2.441 | 3.762 | 0.97032 |
+
+The following differences are relative to default sampling in percentage
+points. We averaged each sampled row's paired recall differences across
+build seeds before estimating the standard error over rows, with a
+finite population correction. The normal 95% intervals describe sampling
+uncertainty conditional on these three builds. They do not measure
+variation across new seeds, CPUs or datasets. We used these two datasets
+for tuning. The last column gives the range of the three seed means.
+
+| Dataset | Sampling | Mean delta (pp) | 95% interval (pp) | Per-seed range (pp) |
+| --- | --- | ---: | ---: | ---: |
+| CCNews SQ4 | Single pass | +0.076 | [+0.040, +0.113] | +0.060 to +0.109 |
+| CCNews SQ4 | Cap 1.5 | +0.085 | [+0.047, +0.122] | +0.076 to +0.096 |
+| CCNews SQ8 | Single pass | +0.088 | [+0.051, +0.125] | +0.056 to +0.139 |
+| CCNews SQ8 | Cap 1.5 | +0.078 | [+0.040, +0.116] | +0.040 to +0.108 |
+| Yi SQ4 | Single pass | +0.039 | [+0.015, +0.062] | +0.027 to +0.055 |
+| Yi SQ4 | Cap 1.5 | -0.269 | [-0.295, -0.243] | -0.327 to -0.228 |
+| Yi SQ8 | Single pass | +4.594 | [+4.434, +4.753] | +4.565 to +4.642 |
+| Yi SQ8 | Cap 1.5 | -0.121 | [-0.151, -0.092] | -0.151 to -0.102 |
+
+### Effect of the precision switch
+
+In a separate Yi comparison, just clearing flags and favoring reverse
+offers reduced sampled SQ8 graph recall by 0.212 percentage points with
+the original convergence schedule. Switching to float after two rounds
+with the full candidate budget raised recall from 92.35% to 98.36%,
+but the searchable build took 3.5% longer despite 26% fewer candidate
+pairs. Halving the float candidate limit retained a 4.594-point
+improvement over default sampling. The SQ8 result in the table
+includes **both** the sampler and this change in refinement. For SQ4, restarting two neighbors gave a 0.045-point loss.
+Restarting three gave a 0.039-point gain. All differences use the
+same sampled rows.
+
+### Where candidate work disappears
+
+On CCNews SQ4 the first iteration still had 215.5M candidate pairs.
+The second had 460.6M versus 458.9M by default. The largest reductions
+came in rounds three (433.4M → 318.6M) and four (156.5M → 73.5M).
+All three builds finished in seven rounds versus eight. Median successful
+heap insertions fell only from 26.01M to 25.91M.
+
+A separate squared-L2 diagnostic on the first 20,000 normalized CCNews
+rows (seed 42) sorted the unordered pairs within each iteration.
+On SQ4 the total candidate slots fell from 45.51M to 36.75M, while the
+sum of per-round distinct non-self pairs fell from 24.29M to 22.30M.
+About 77% of the net reduction was repeated pairs or self matches.
+SQ8 showed the same proportion. These counts compare totals, since
+the two algorithms can choose different pairs. To reproduce, build
+`graph_bench` with `--features bench-internals` and set
+`RINND_DISTINCT_PAIRS=1`. Sorting is expensive and was disabled for
+all timing runs.
+
+Several cheaper-looking sampling rules fared worse in a 60k-row CCNews
+SQ4 pilot. Removing overlap between old and new lists saved about 4% of
+pairs, while retiring an edge if either direction was sampled saved 9%.
+Shrinking the old partner budget by half the number of new candidates
+saved 20% but lost 0.51 percentage points of sampled graph recall.
+Ranking by closeness in both lists while retiring missed edges lost
+0.68 points. These one-seed pilot comparisons used 2,048 sampled rows
+and exact neighbors within the prefix.
+
+### Lossless routing
+
+The default now checks each endpoint against the root distance already
+loaded for the block. A distance greater than or equal to the current
+root cannot become eligible as the root only decreases during replay.
+A record names the target first and stores the complemented other ID
+for a single push. Two eligible endpoints
+with one owner share a record. Application keeps producer order and
+rechecks the current root and membership. Wide heaps use a vectorizable
+equality reduction for membership. The optional packed local-join format
+keeps its two-sided replay. The Rust builder's `.one_sided_updates(false)`
+and `RINND_ONE_SIDED=0` in `graph_bench` disable directed routing.
+
+In a separate paired experiment we compared the previous default with
+the new routing and membership check, alternating order across the same
+three seeds. Search graph fingerprints, query IDs and per-iteration
+insertion counts matched in all 12 pairs. CCNews also matched every
+neighbor ID and distance bit. The MIPS API exposes no neighbor graph.
+
+| Dataset and build | Records (millions) | Application (s) | Searchable wall (s) |
+| --- | ---: | ---: | ---: |
+| CCNews SQ4 | 607.8 → 449.6 | 1.680 → 1.116 | 15.341 → 14.820 |
+| CCNews SQ8 | 561.4 → 414.9 | 1.724 → 1.207 | 17.508 → 16.974 |
+| Yi SQ4 | 170.2 → 123.7 | 0.560 → 0.320 | 4.591 → 4.312 |
+| Yi SQ8 | 169.2 → 121.9 | 0.601 → 0.363 | 4.277 → 3.988 |
+
+Checking for already resident neighbors during generation proved costly.
+In a one-seed 60k-row CCNews squared-L2 screen, checking both endpoints
+cut SQ4 records from 49.6M to 15.5M yet raised generation plus application
+from 0.642 to 0.722 s. SQ8 rose from 0.828 to 0.946 s. These timings
+used separate records for eligible endpoints. The resident check was
+discarded.
+
+### Reproducing the comparisons
+
+Use the same release extension and dependencies as in the [SQ4 benchmark](#reproduce).
+
+```sh
+python benchmarks/progressive_vibe.py .data/vibe/ccnews-nomic-768-normalized.hdf5 --sampling default single-pass capped --runs 1
+python benchmarks/progressive_vibe.py .data/vibe/yi-128-ip.hdf5 --learn --cw 400 --rw 400 --sampling default single-pass capped --runs 1
+python benchmarks/progressive_vibe.py .data/vibe/ccnews-nomic-768-normalized.hdf5 --graph-only --sampling default single-pass capped --sample 8192 --sample-seed 37139 --graph-hits
+python benchmarks/progressive_vibe.py .data/vibe/yi-128-ip.hdf5 --graph-only --sampling default single-pass capped --sample 8192 --sample-seed 37139 --graph-hits
+```
+
+`--graph-hits` includes sampled per-row hits in the JSON lines and prints
+paired recall differences and row-sampling intervals to stderr. On IP
+files use `--graph-only` for the internal augmented graph and a separate
+searchable run for inner-product query recall.
+
+For a lossless comparison, omit `--sampling` and supply
+`--baseline-extension /path/to/previous/rinnd.so`. The runner loads
+both extensions, alternating their order, and fails on a different
+insertion history, graph fingerprint, query fingerprint or recall.
+The earlier extension needs SQ4 build support. Rust `graph_bench`
+accepts `RINND_SINGLE_PASS=1` and `RINND_CANDIDATE_CAP=1.5`.
+
+## Packed SQ4 progressive construction
+
+On the [VIBE datasets](https://huggingface.co/datasets/vector-index-bench/vibe)
+tested here, SQ4 helped the wide CCNews build. Forced SQ8 was the fastest
+on the shorter Yi vectors. SQ4 is opt-in. The automatic policy is unchanged.
+
+### Method
+
+Release build on Apple M2 Max, 64 GiB, eight Rayon workers, k = 30.
+Each mode built a fresh index with seeds 42, 73 and 101, reversing the order
+on the middle seed. Wall time covers the Python constructor, including search
+preparation and encoding for searchable indexes. File loading, truth generation,
+graph export and scoring are outside the timers. Times are medians across
+seeds. Recall is the mean across seeds.
+
+The CCNews run used all 495,328 training rows, 768 features and direct
+normalized cosine. Graph recall measures the overlap with exact top-30
+training IDs for a fixed sample of 1,024 training rows against the full
+corpus, excluding self. Yi used all 187,843 rows and the supplied learn
+queries and IDs for MIPS adaptation. Its 128 features become 129 after
+augmentation. The internal augmented graph has a different metric, so
+only query recall is reported for Yi.
+
+| Dataset and build | Graph-only wall | Searchable wall | Graph recall@30 | Query recall@100 | Single-query QPS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CCNews SQ8 (auto) | 14.16 s | 17.16 s | 0.97688 | 0.98035 | 3,776 |
+| CCNews SQ4 | 12.43 s | 15.54 s | 0.97762 | 0.98058 | 3,754 |
+| Yi auto (float distances) | — | 5.41 s | — | 0.97113 | 1,627 |
+| Yi SQ8 | — | 4.36 s | — | 0.97144 | 1,659 |
+| Yi SQ4 | — | 4.70 s | — | 0.97145 | 1,649 |
+
+For all rows the search index used SQ4 and float32 reranking. At epsilon
+0.01 both widths were 200 on CCNews and 400 on Yi. Each trial warmed up
+on 64 queries, then timed three passes of all 1,000 test queries, one at
+a time through Python. QPS is the median of the per-seed medians. A hit
+has distance on the original data within 0.001 of the supplied 100th
+distance or better. At epsilon 0.05 CCNews recall was 0.99521 for SQ8
+builds and 0.99540 for SQ4 builds. These are local comparisons at fixed
+settings. The results give no clear evidence of a search speedup.
+
+### Where the time goes
+
+SQ4 reduced graph-only wall time by 12.2% and searchable-index wall time
+by 9.4% on CCNews. All three paired builds were faster in both workloads.
+For Yi, SQ4 beat the automatic policy by 13.0% and took 7.8% longer than
+forced SQ8. These percentages compare the medians of the unrounded timings.
+
+On CCNews the SQ4 search-ready builds spent a median 5.10 s generating
+updates versus 6.97 s for SQ8. Application rose to 2.14 s from 1.93 s.
+The SQ4 heap keeps 40 entries versus 38 for SQ8 at k = 30. Both cap local
+join candidates at 30. On a preliminary single-seed squared-L2 graph run
+on the same normalized data, widening SQ4 from 38 to 40 to 45 increased
+sampled graph recall from 0.9772 to 0.9797 to 0.9829 while time rose from
+11.83 to 12.45 to 13.90 s. This screen used a separate 768-row sample.
+
+The SQ4 scorer uses two signed weight planes per point. It centers the
+query on the mean decoded row and compensates for candidate quantization
+error along the direction from the center to that candidate. Estimating the
+query at their midpoint for this correction leaves a first-order dot error
+of `(p - (mean + q)/2) · (decoded_q - q)` before rounding the weights.
+The correction is precomputed once per row. On shorter rows the switch to
+float32 after at most two iterations preserves more new edges for refinement.
+
+The CCNews construction buffers for codes, signed weights and row records
+fell from 768.7 to 578.5 MB. For Yi, 64-byte padding makes both modes use
+75.9 MB. These figures exclude the wider heaps and are not peak RSS.
+The Arm SQ4 kernel uses SDOT when available. SQ8 used the existing portable
+loop here. The relative costs of nibble unpacking, dot products and memory
+traffic can change on AVX2 or AVX-512 VNNI machines. Repeat the comparison
+on the target CPU before choosing a policy. These two datasets were also
+used for tuning, so the three seeds measure run variation on those datasets.
+
+### Reproduce
+
+Build and install the release extension from this checkout. Install
+`numpy` and `h5py` in the same environment and place the two HDF5 files
+under `.data/vibe/`. Each JSON line includes timings and the measured
+construction precision. The runner also accepts independent `--cw` and
+`--rw` search widths.
+
+```sh
+python benchmarks/progressive_vibe.py .data/vibe/ccnews-nomic-768-normalized.hdf5 --graph-only
+python benchmarks/progressive_vibe.py .data/vibe/ccnews-nomic-768-normalized.hdf5 --eps 0.01 0.05
+python benchmarks/progressive_vibe.py .data/vibe/yi-128-ip.hdf5 --learn --modes auto sq8 sq4 --cw 400 --rw 400
+```
+
+For squared-L2 raw dumps, the Rust `graph_bench` example accepts
+`RINND_PROGRESSIVE=sq4` or `sq8` in addition to `auto`, `1` and `0`.
+
 ## Leaf-join update routing (2026-12-01)
 
 The last part of lmcinnes/pynndescent#309, for the RP-forest leaf join, which
@@ -79,9 +384,11 @@ application time fell by 73%; the other datasets write the same records. It is
 lossless and was faster everywhere; recommendation: make it the default
 together with the candidate cap and one-sided updates.
 
-## Candidate cap and one-sided updates (2026-12-01, opt-in, not default)
+## Candidate cap and one-sided updates (2026-12-01)
 
-Ports of two build changes from lmcinnes/pynndescent#309, both off by default:
+This earlier experiment ported two build changes from lmcinnes/pynndescent#309.
+Both were off by default at the time. The current default enables one-sided
+updates as described in [the newer measurements](#candidate-sampling-and-update-routing).
 
 - **Candidate cap** (`NNDescentParams::candidate_cap_multiplier`, builder
   `.candidate_cap_multiplier(m)`, `RINND_CANDIDATE_CAP` in `graph_bench`). Each

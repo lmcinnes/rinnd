@@ -160,6 +160,12 @@ impl BoundedHeap {
         self.heap.clear();
     }
 
+    /// Binary shortlist order is immaterial since SQ4 scores every entry.
+    #[cfg(feature = "bench-internals")]
+    pub(crate) fn indices(&self) -> impl Iterator<Item = i32> + '_ {
+        self.heap.iter().map(|&(_, idx)| idx)
+    }
+
     /// Move all entries into `out` (replacing its contents), sorted by
     /// distance and then index; the heap is left empty with its allocation.
     pub fn drain_sorted_into(&mut self, out: &mut Vec<(f32, i32)>) {

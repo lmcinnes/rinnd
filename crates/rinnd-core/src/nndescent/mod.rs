@@ -4,6 +4,8 @@
 //! k-nearest neighbor graph construction.
 
 mod candidates;
+#[cfg(feature = "bench-internals")]
+mod emeans;
 pub mod progressive;
 mod update;
 
@@ -203,6 +205,11 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
 
     let t_forest_start = Instant::now();
 
+    let rp_trees = params.n_trees;
+    #[cfg(feature = "bench-internals")]
+    let rp_trees = rp_trees.checked_sub(emeans::option("RINND_EMEANS_TREES", 0))
+        .expect("more e-means partitions than trees");
+
     if params.verbose {
         println!("Building RP forest with {} trees...", params.n_trees);
     }
@@ -211,7 +218,7 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
     // features even an exact build can use SQ8 for splits. Only leaves are
     // kept, so their splits need no data-space form.
     #[cfg(feature = "hybrid-forest")]
-    let code_forest = match breadth_first_batch_width.filter(|_| params.code_trees) {
+    let code_forest = match breadth_first_batch_width.filter(|_| params.code_trees && rp_trees > 0) {
         Some(batch_width) => {
             let tree_codes;
             let forest_codes = match &codes {
@@ -229,7 +236,7 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
                 build_space_forest(
                     &space,
                     n_points,
-                    params.n_trees,
+                    rp_trees,
                     params.leaf_size,
                     rng,
                     params.max_depth,
@@ -243,7 +250,9 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
     #[cfg(not(feature = "hybrid-forest"))]
     let code_forest: Option<Vec<Vec<i32>>> = None;
 
-    let leaf_array = if let Some(leaves) = code_forest {
+    let leaf_array = if rp_trees == 0 {
+        vec![]
+    } else if let Some(leaves) = code_forest {
         leaves
     } else if let Some(batch_width) = breadth_first_batch_width {
         #[cfg(feature = "hybrid-forest")]
@@ -251,7 +260,7 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
             data,
             n_points,
             dim,
-            params.n_trees,
+            rp_trees,
             params.leaf_size,
             rng,
             params.angular,
@@ -264,7 +273,7 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
             data,
             n_points,
             dim,
-            params.n_trees,
+            rp_trees,
             params.leaf_size,
             rng,
             params.angular,
@@ -277,12 +286,25 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
             data,
             n_points,
             dim,
-            params.n_trees,
+            rp_trees,
             params.leaf_size,
             rng,
             params.angular,
             params.max_depth,
         )
+    };
+
+    #[cfg(feature = "bench-internals")]
+    let leaf_array = {
+        let mut leaves = leaf_array;
+        if rp_trees < params.n_trees {
+            let mut partition_rng = rng.clone();
+            partition_rng.jump();
+            for _ in rp_trees..params.n_trees {
+                leaves.extend(emeans::partition(data, dim, params, partition_rng.fork()));
+            }
+        }
+        leaves
     };
 
     let t_forest = t_forest_start.elapsed();
@@ -303,6 +325,12 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
     let mut candidate_workspace = candidates::CandidateWorkspace::default();
     let threshold = (params.delta * params.n_neighbors as f32 * n_points as f32) as usize;
 
+    // Only the very first iteration is guaranteed to have no old edges.
+    // Rescoring preserves flags, even when the workspace is reset.
+    #[cfg(feature = "candidate-workspace")]
+    let skip_empty_old = !cfg!(feature = "bench-internals")
+        || !std::env::var("RINND_SKIP_EMPTY_OLD").is_ok_and(|v| v == "0");
+
     // One NN-descent iteration on `$graph` with the distances of `$source`;
     // evaluates to the number of graph changes.
     macro_rules! iterate {
@@ -315,6 +343,7 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
             let (candidates, phases) = CandidateSets::build_from_graph_reusing(
                 $graph, effective_max_candidates, rng, &mut candidate_workspace,
                 params.candidate_cap_multiplier, params.single_pass_candidates,
+                skip_empty_old && actual_iters == 1,
             );
             #[cfg(not(feature = "candidate-workspace"))]
             let (candidates, phases) =
@@ -399,7 +428,11 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
             // With single-pass sampling the early SQ8 handoff leaves many
             // new edges. Refine them against a half-width sample on floats.
             // SQ4 needs the full sample to recover from coarser scores.
-            effective_max_candidates = effective_max_candidates.div_ceil(2);
+            let full_width = cfg!(feature = "bench-internals")
+                && std::env::var("RINND_FULL_SQ8_REFINEMENT").is_ok_and(|v| v == "1");
+            if !full_width {
+                effective_max_candidates = effective_max_candidates.div_ceil(2);
+            }
         }
         let started = Instant::now();
         // Short SQ4 builds switch after at most two rounds. With no pending
@@ -1053,6 +1086,13 @@ pub(crate) trait PairSource: Sync {
     /// candidate's position.
     fn distances(&self, point: i32, candidates: &[i32], skip_self: bool, apply: impl FnMut(usize, i32, f32));
 
+    /// Score a prefix of the new rows. Report original query and neighbor
+    /// slots in replay order, including whether the neighbor belongs to old.
+    #[inline(always)]
+    fn tiled_prefix(&self, _new: &[i32], _old: &[i32], _apply: impl FnMut(usize, usize, i32, bool, f32)) -> usize {
+        0
+    }
+
     /// Hint that `hub`'s candidates are joined next.
     #[inline(always)]
     fn prefetch_hub(&self, _candidates: &CandidateSets, _hub: usize, _graph: &NeighborHeap) {}
@@ -1261,7 +1301,8 @@ fn update_iteration_owned<S: PairSource, Record: UpdateRecord>(
     }
 
     let rows_per_block = UPDATE_BLOCK_SIZE.min(n_points);
-    let max_updates_per_thread = ((max_candidates * max_candidates
+    let old_width = if candidates.old_indices.is_empty() { 0 } else { max_candidates };
+    let max_updates_per_thread = ((max_candidates * old_width
         + max_candidates * (max_candidates - 1) / 2)
         * rows_per_block
         / n_threads)
@@ -1319,7 +1360,27 @@ fn update_iteration_owned<S: PairSource, Record: UpdateRecord>(
                 let new_cands = candidates.get_new(i);
                 let old_cands = candidates.get_old(i);
 
-                for j in 0..max_candidates {
+                let mut emit = |j: usize, p: i32, thresh_p: f32, slot: usize, neighbor: i32, is_old: bool, value: f32| {
+                    let thresh_q = graph.max_distance(neighbor as usize);
+                    if one_sided {
+                        // Roots only fall while this block is applied. An offer that
+                        // fails the strict heap test now can never pass it later.
+                        ownership.route(p, neighbor, value < thresh_p, value < thresh_q, |owner, point, neighbor| {
+                            let update = PotentialUpdate { point, neighbor, distance: value };
+                            local_buckets[owner].push(Record::encode(
+                                update, i - block_start, j, slot, is_old,
+                            ));
+                        });
+                    } else if value <= thresh_p.max(thresh_q) {
+                        let update = PotentialUpdate { point: p, neighbor, distance: value };
+                        bucket_update(local_buckets, update, i - block_start, j, slot, is_old, &ownership);
+                    }
+                };
+                let start = source.tiled_prefix(new_cands, old_cands, |j, slot, neighbor, is_old, value| {
+                    let p = new_cands[j];
+                    emit(j, p, graph.max_distance(p as usize), slot, neighbor, is_old, value);
+                });
+                for j in start..max_candidates {
                     let p = new_cands[j];
                     if p < 0 {
                         continue;
@@ -1328,21 +1389,11 @@ fn update_iteration_owned<S: PairSource, Record: UpdateRecord>(
                     for (neighbors, slot_base, skip_self) in
                         [(&new_cands[j + 1..], j + 1, false), (old_cands, 0, true)]
                     {
+                        if neighbors.is_empty() {
+                            continue;
+                        }
                         source.distances(p, neighbors, skip_self, |slot, neighbor, value| {
-                            let thresh_q = graph.max_distance(neighbor as usize);
-                            if one_sided {
-                                // Roots only fall while this block is applied. An offer that
-                                // fails the strict heap test now can never pass it later.
-                                ownership.route(p, neighbor, value < thresh_p, value < thresh_q, |owner, point, neighbor| {
-                                    let update = PotentialUpdate { point, neighbor, distance: value };
-                                    local_buckets[owner].push(Record::encode(
-                                        update, i - block_start, j, slot_base + slot, skip_self,
-                                    ));
-                                });
-                            } else if value <= thresh_p.max(thresh_q) {
-                                let update = PotentialUpdate { point: p, neighbor, distance: value };
-                                bucket_update(local_buckets, update, i - block_start, j, slot_base + slot, skip_self, &ownership);
-                            }
+                            emit(j, p, thresh_p, slot_base + slot, neighbor, skip_self, value);
                         });
                     }
                 }

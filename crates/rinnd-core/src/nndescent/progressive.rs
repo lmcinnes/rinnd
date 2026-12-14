@@ -18,7 +18,7 @@
 
 use super::{CandidateSets, PairSource};
 use crate::distance::affine::{AffineCodes, AffineKind, RowQuery, DEFAULT_SQ4_CLIP_QUANTILE};
-use crate::distance::int_dot::{dot4_u4, dot4_u8, dot_u4, dot_u8, AlignedBytes, Kernel, LINE};
+use crate::distance::int_dot::{build_tile, dot4_u4, dot4_u8, dot_u4, dot_u8, AlignedBytes, Kernel, LINE};
 use crate::distance::Distance;
 use crate::heap::NeighborHeap;
 use rayon::prelude::*;
@@ -102,6 +102,7 @@ pub(crate) struct CodePairs {
     weight_stride: usize,
     add_norm: bool,
     kernel: Kernel,
+    tile_rows: usize,
     prefetch_lines: usize,
     weight_lines: usize,
 }
@@ -116,7 +117,23 @@ impl CodePairs {
         };
         let (weights, records) = codes.row_queries(data);
         let stride = codes.stride();
+        // Only enable a new kernel by default on hardware measured end to end.
+        #[cfg(target_arch = "aarch64")]
+        let tile_rows = if !sq4 && codes.kernel() == Kernel::NeonDot { 4 } else { 0 };
+        #[cfg(not(target_arch = "aarch64"))]
+        let tile_rows = 0;
+        #[cfg(feature = "bench-internals")]
+        let tile_rows = if tile_rows != 0 || (!sq4 && codes.kernel() == Kernel::Vnni) {
+            std::env::var("RINND_SQ8_TILE").map_or(tile_rows, |s| match s.as_str() {
+                "0" => 0,
+                "1" => 1,
+                "2" => 2,
+                "4" => 4,
+                _ => panic!("RINND_SQ8_TILE must be 0, 1, 2 or 4"),
+            })
+        } else { 0 };
         Self {
+            tile_rows,
             kernel: codes.kernel(),
             weight_stride: codes.weight_stride(),
             weight_lines: prefetch_lines(codes.weight_stride()),
@@ -154,6 +171,68 @@ impl CodePairs {
         }
     }
 
+    /// Score a strip of M new points against four candidates at a time.
+    /// Compact holes but keep original slots for packed updates. Replay the
+    /// strip one row at a time so equal distances and heap flags are stable.
+    fn score_strips<const M: usize>(
+        &self, new: &[i32], old: &[i32], mut emit: impl FnMut(usize, usize, i32, bool, f32),
+    ) -> usize {
+        const WIDTH: usize = 60;
+        if new.len() > WIDTH || old.len() > WIDTH || new.len() < 8 {
+            return 0;
+        }
+        let mut slots = [0u8; 2 * WIDTH];
+        let mut ids = [0i32; 2 * WIDTH + 3];
+        let mut count = 0;
+        for (slot, &id) in new.iter().enumerate() {
+            if id >= 0 {
+                ids[count] = id;
+                slots[count] = slot as u8;
+                count += 1;
+            }
+        }
+        let n_new = count;
+        if n_new < 8 {
+            return 0;
+        }
+        for (slot, &id) in old.iter().enumerate() {
+            if id >= 0 {
+                ids[count] = id;
+                slots[count] = slot as u8;
+                count += 1;
+            }
+        }
+        // Only a strip of dots lives in scratch. Duplicate the last valid
+        // column for SIMD tail loads, never emit a padded score.
+        let last = ids[count - 1];
+        ids[count..count + 3].fill(last);
+        let end = n_new / M * M;
+        let mut dots = [[0i32; 2 * WIDTH + 3]; M];
+        for base in (0..end).step_by(M) {
+            let weights = std::array::from_fn(|i| self.weights(ids[base + i]));
+            let records: [RowQuery; M] = std::array::from_fn(|i| self.records[ids[base + i] as usize]);
+            for col in (base + 1..count).step_by(4) {
+                let rows = std::array::from_fn(|j| self.codes.row(ids[col + j]));
+                let tile = build_tile::<M>(self.kernel, rows, weights, records.map(|r| r.signed_bias));
+                for i in 0..M {
+                    dots[i][col..col + 4].copy_from_slice(&tile[i]);
+                }
+            }
+            for i in 0..M {
+                let j = base + i;
+                for col in j + 1..count {
+                    let old = col >= n_new;
+                    let q = ids[col];
+                    if !old || q != ids[j] {
+                        let value = self.finish(&records[i], dots[i][col], q);
+                        emit(slots[j] as usize, slots[col] as usize, q, old, value);
+                    }
+                }
+            }
+        }
+        slots[end - 1] as usize + 1
+    }
+
     /// Request the lines a join reads of `point`: its code row and record, and
     /// its weights when it acts as the query.
     #[inline(always)]
@@ -183,6 +262,15 @@ impl CodePairs {
 }
 
 impl PairSource for CodePairs {
+    #[inline]
+    fn tiled_prefix(&self, new: &[i32], old: &[i32], apply: impl FnMut(usize, usize, i32, bool, f32)) -> usize {
+        match self.tile_rows {
+            4 => self.score_strips::<4>(new, old, apply),
+            2 => self.score_strips::<2>(new, old, apply),
+            _ => 0,
+        }
+    }
+
     #[inline(always)]
     fn distances(&self, point: i32, candidates: &[i32], skip_self: bool, mut apply: impl FnMut(usize, i32, f32)) {
         let weights = self.weights(point);
@@ -203,6 +291,8 @@ impl PairSource for CodePairs {
                 let rows = group.map(|neighbor| self.codes.row(neighbor));
                 let dots = if self.codes.bits == 4 {
                     dot4_u4(self.kernel, rows, weights)
+                } else if self.tile_rows != 0 {
+                    build_tile(self.kernel, rows, [weights], [record.signed_bias])[0]
                 } else {
                     dot4_u8(self.kernel, rows, weights)
                 };
@@ -336,6 +426,39 @@ mod tests {
             data.extend((0..dim).map(|t| centres[centre * dim + t] + rng.next_float() - 0.5));
         }
         data
+    }
+
+    #[test]
+    fn tiled_sq8_preserves_slots_and_replay_order() {
+        let data = clustered(128, 259, 18);
+        for kind in [AffineKind::Dot, AffineKind::SquaredEuclidean] {
+            let mut pairs = CodePairs::encode(&data, 259, kind, false);
+            for width in [1, 7, 8, 13, 30, 59, 60, 61] {
+                let new: Vec<i32> = (0..width).collect();
+                let holes: Vec<i32> = new.iter().map(|&id| if id % 5 == 2 { -1 } else { id }).collect();
+                let old: Vec<i32> = new.iter().map(|&id| (id * 3) % 119).collect();
+                for new in [&new, &holes] {
+                    for old in [old.as_slice(), holes.as_slice(), &[]] {
+                        let replay = |pairs: &CodePairs| {
+                            let mut out = Vec::new();
+                            let start = pairs.tiled_prefix(new, old, |j, s, q, o, d| out.push((j, s, q, o, d.to_bits())));
+                            for j in start..new.len() {
+                                if new[j] < 0 { continue; }
+                                pairs.distances(new[j], &new[j+1..], false, |s,q,d| out.push((j,s+j+1,q,false,d.to_bits())));
+                                pairs.distances(new[j], old, true, |s,q,d| out.push((j,s,q,true,d.to_bits())));
+                            }
+                            out
+                        };
+                        pairs.tile_rows = 0;
+                        let expected = replay(&pairs);
+                        for rows in [1, 2, 4] {
+                            pairs.tile_rows = rows;
+                            assert_eq!(replay(&pairs), expected);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

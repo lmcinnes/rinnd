@@ -530,7 +530,7 @@ impl AffineCodes {
                     norm: norm + factor * BETA * error,
                     offset: (if l2 { norm } else { 1.0 }) + factor * (correction - base),
                     scale: -factor * step,
-                    _pad: 0.0,
+                    signed_bias: 0,
                 };
             });
         (weights, records)
@@ -585,7 +585,13 @@ impl AffineCodes {
                         (1.0 - total + correction, -step)
                     };
                     let norm = self.norms.get(index).copied().unwrap_or(0.0);
-                    *record = RowQuery { norm, offset, scale, _pad: 0.0 };
+                    // Arm SDOT multiplies signed bytes. Centering a code by
+                    // 128 is exact if we add this correction before casting.
+                    #[cfg(target_arch = "aarch64")]
+                    let signed_bias = weights.iter().map(|&w| i32::from(w)).sum::<i32>().wrapping_mul(128);
+                    #[cfg(not(target_arch = "aarch64"))]
+                    let signed_bias = 0;
+                    *record = RowQuery { norm, offset, scale, signed_bias };
                 },
             );
         (weights, records)
@@ -1075,7 +1081,7 @@ pub(crate) struct RowQuery {
     pub norm: f32,
     pub offset: f32,
     pub scale: f32,
-    _pad: f32,
+    pub signed_bias: i32,
 }
 
 /// A float16 copy of the data for reranking: `data / scale`, with `scale` the

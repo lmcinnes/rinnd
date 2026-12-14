@@ -154,7 +154,7 @@ pub struct CandidateSets {
     /// New candidate indices, flat array shape (n_vertices × max_candidates)
     /// -1 indicates empty slot
     pub new_indices: Vec<i32>,
-    /// Old candidate indices, flat array shape (n_vertices × max_candidates)
+    /// Old candidates, flat like new_indices. Empty on the internal all-new leaf round.
     pub old_indices: Vec<i32>,
     /// Number of vertices
     pub n_vertices: usize,
@@ -260,6 +260,9 @@ impl CandidateSets {
     /// Get old candidates for a vertex as a slice.
     #[inline]
     pub fn get_old(&self, vertex: usize) -> &[i32] {
+        if self.old_indices.is_empty() {
+            return &[];
+        }
         let start = vertex * self.max_candidates;
         &self.old_indices[start..start + self.max_candidates]
     }
@@ -276,7 +279,7 @@ impl CandidateSets {
         max_candidates: usize,
         rng: &mut FastRng,
     ) -> Self {
-        Self::build_from_graph_impl::<false, false>(graph, max_candidates, rng, &mut CandidateWorkspace::default(), 0.0, false).0
+        Self::build_from_graph_impl::<false, false>(graph, max_candidates, rng, &mut CandidateWorkspace::default(), 0.0, false, false).0
     }
 
     /// Like [`build_from_graph`](Self::build_from_graph), with each point kept
@@ -289,7 +292,7 @@ impl CandidateSets {
         rng: &mut FastRng,
         cap_multiplier: f32,
     ) -> Self {
-        Self::build_from_graph_impl::<false, false>(graph, max_candidates, rng, &mut CandidateWorkspace::default(), cap_multiplier, false).0
+        Self::build_from_graph_impl::<false, false>(graph, max_candidates, rng, &mut CandidateWorkspace::default(), cap_multiplier, false, false).0
     }
 
     pub(crate) fn build_from_graph_profiled(
@@ -299,7 +302,7 @@ impl CandidateSets {
         cap_multiplier: f32,
         single_pass: bool,
     ) -> (Self, CandidateBuildStats) {
-        Self::build_from_graph_impl::<true, false>(graph, max_candidates, rng, &mut CandidateWorkspace::default(), cap_multiplier, single_pass)
+        Self::build_from_graph_impl::<true, false>(graph, max_candidates, rng, &mut CandidateWorkspace::default(), cap_multiplier, single_pass, false)
     }
 
     #[cfg(any(feature = "candidate-workspace", test))]
@@ -310,8 +313,9 @@ impl CandidateSets {
         workspace: &mut CandidateWorkspace,
         cap_multiplier: f32,
         single_pass: bool,
+        after_leaves: bool,
     ) -> (Self, CandidateBuildStats) {
-        Self::build_from_graph_impl::<true, true>(graph, max_candidates, rng, workspace, cap_multiplier, single_pass)
+        Self::build_from_graph_impl::<true, true>(graph, max_candidates, rng, workspace, cap_multiplier, single_pass, after_leaves)
     }
 
     fn build_from_graph_impl<const PROFILE: bool, const REUSE: bool>(
@@ -321,7 +325,10 @@ impl CandidateSets {
         workspace: &mut CandidateWorkspace,
         cap_multiplier: f32,
         single_pass: bool,
+        after_leaves: bool,
     ) -> (Self, CandidateBuildStats) {
+        #[cfg(not(feature = "active-candidates"))]
+        let _ = after_leaves;
         let n_vertices = graph.n_points;
         let n_threads = rayon::current_num_threads().max(1);
 
@@ -343,7 +350,7 @@ impl CandidateSets {
         let (candidates, mut stats) = if n_vertices >= 256 && n_threads > 1 {
             #[cfg(feature = "active-candidates")]
             {
-                Self::build_from_graph_parallel_active::<PROFILE, REUSE>(graph, max_candidates, rng, n_threads, workspace, cap, single_pass)
+                Self::build_from_graph_parallel_active::<PROFILE, REUSE>(graph, max_candidates, rng, n_threads, workspace, cap, single_pass, after_leaves)
             }
             #[cfg(not(feature = "active-candidates"))]
             {
@@ -719,6 +726,7 @@ impl CandidateSets {
         workspace: &mut CandidateWorkspace,
         cap: Option<&CandidateCap>,
         single_pass: bool,
+        after_leaves: bool,
     ) -> (Self, CandidateBuildStats) {
         let mut stats = CandidateBuildStats::default();
         let started = PROFILE.then(Instant::now);
@@ -727,7 +735,12 @@ impl CandidateSets {
         let block_size = (n_vertices + n_threads - 1) / n_threads;
 
         let size = n_vertices * max_candidates;
-        let (mut new_indices, mut new_priority, mut old_indices, mut old_priority) = if REUSE {
+        let (mut new_indices, mut new_priority, mut old_indices, mut old_priority) = if after_leaves {
+            // Every valid leaf insertion is new. Avoid allocating the two
+            // old arrays or replaying the per-thread RNG for an empty pass.
+            debug_assert!(graph.flags.iter().zip(&graph.indices).all(|(&f, &i)| i < 0 || f != 0));
+            (vec![-1; size], vec![f32::INFINITY; size], Vec::new(), Vec::new())
+        } else if REUSE {
             workspace.take_arrays_active(size, max_candidates)
         } else {
             (vec![-1; size], vec![f32::INFINITY; size], vec![-1; size], vec![f32::INFINITY; size])
@@ -736,7 +749,7 @@ impl CandidateSets {
         let graph_indices = &graph.indices;
         let graph_flags = &graph.flags;
         let new_heaps = RawHeaps::new(&mut new_indices, &mut new_priority, max_candidates);
-        let old_heaps = RawHeaps::new(&mut old_indices, &mut old_priority, max_candidates);
+        let old_heaps = (!after_leaves).then(|| RawHeaps::new(&mut old_indices, &mut old_priority, max_candidates));
 
         stats.initialization_seconds = started.map_or(0.0, |time| time.elapsed().as_secs_f64());
 
@@ -749,7 +762,7 @@ impl CandidateSets {
             if block_start >= n_vertices {
                 return buckets;
             }
-            let heaps = if want_new { new_heaps } else { old_heaps };
+            let heaps = if want_new { new_heaps } else { old_heaps.unwrap() };
             let mut local_rng = FastRng::new(thread_seeds[thread_idx]);
             for i in block_start..block_end {
                 let source_active = active(i);
@@ -784,7 +797,7 @@ impl CandidateSets {
             buckets
         };
         let apply = |buckets: &[Vec<Vec<ReverseCandidate>>], want_new: bool| {
-            let heaps = if want_new { new_heaps } else { old_heaps };
+            let heaps = if want_new { new_heaps } else { old_heaps.unwrap() };
             (0..n_threads).into_par_iter().for_each(|thread_idx| {
                 for (src_thread, source) in buckets.iter().enumerate() {
                     if src_thread == thread_idx {
@@ -817,14 +830,20 @@ impl CandidateSets {
             .map(|row| row.iter().any(|&candidate| candidate >= 0))
             .collect();
         stats.active_vertices = active.iter().filter(|&&value| value).count();
-        let old_buckets: Vec<_> = (0..n_threads)
-            .into_par_iter()
-            .map(|thread_idx| scan(thread_idx, false, &|vertex| active[vertex]))
-            .collect();
+        let old_buckets = if after_leaves || stats.active_vertices == 0 {
+            Vec::new()
+        } else {
+            (0..n_threads)
+                .into_par_iter()
+                .map(|thread_idx| scan(thread_idx, false, &|vertex| active[vertex]))
+                .collect()
+        };
         forward_seconds += started.map_or(0.0, |time| time.elapsed().as_secs_f64());
 
         let started = PROFILE.then(Instant::now);
-        apply(&old_buckets, false);
+        if !old_buckets.is_empty() {
+            apply(&old_buckets, false);
+        }
         reverse_seconds += started.map_or(0.0, |time| time.elapsed().as_secs_f64());
         stats.forward_seconds = forward_seconds;
         stats.reverse_seconds = reverse_seconds;
@@ -944,8 +963,9 @@ impl CandidateSets {
         let width = self.max_candidates.max(1);
         self.new_indices
             .par_chunks(width)
-            .zip(self.old_indices.par_chunks(width))
-            .map(|(new, old)| {
+            .enumerate()
+            .map(|(vertex, new)| {
+                let old = self.get_old(vertex);
                 let n_new = new.iter().filter(|&&x| x >= 0).count();
                 if n_new == 0 {
                     return 0;
@@ -966,8 +986,9 @@ impl CandidateSets {
         let mut pairs: Vec<u64> = self
             .new_indices
             .par_chunks(width)
-            .zip(self.old_indices.par_chunks(width))
-            .flat_map_iter(|(new, old)| {
+            .enumerate()
+            .flat_map_iter(|(vertex, new)| {
+                let old = self.get_old(vertex);
                 let mut row = Vec::new();
                 for (j, &p) in new.iter().enumerate().filter(|(_, &p)| p >= 0) {
                     for &q in new[j + 1..].iter().chain(old).filter(|&&q| q >= 0 && q != p) {
@@ -1404,7 +1425,7 @@ mod tests {
                         }
                         let fresh = CandidateSets::build_from_graph(&mut fresh_graph, width, &mut fresh_rng);
                         let (reused, _) = CandidateSets::build_from_graph_reusing(
-                            &mut reused_graph, width, &mut reused_rng, &mut workspace, 0.0, false,
+                            &mut reused_graph, width, &mut reused_rng, &mut workspace, 0.0, false, false,
                         );
                         assert_eq!(fresh.new_indices, reused.new_indices);
                         assert_eq!(fresh.old_indices, reused.old_indices);
@@ -1513,7 +1534,7 @@ mod tests {
                             &mut default_graph, width, &mut default_rng, threads, &mut workspace, cap.as_ref(), single_pass,
                         );
                         let (actual, stats) = CandidateSets::build_from_graph_parallel_active::<true, false>(
-                            &mut active_graph, width, &mut active_rng, threads, &mut workspace, cap.as_ref(), single_pass,
+                            &mut active_graph, width, &mut active_rng, threads, &mut workspace, cap.as_ref(), single_pass, false,
                         );
                         assert_eq!(expected.new_indices, actual.new_indices);
                         assert_eq!(default_graph.flags, active_graph.flags);
@@ -1634,6 +1655,47 @@ mod tests {
         graph
     }
 
+    #[cfg(feature = "active-candidates")]
+    #[test]
+    fn leaf_round_omits_only_empty_work() {
+        for threads in [2, 5] {
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+                for single_pass in [false, true] {
+                    let mut graph = hub_graph(501, 15, 14);
+                    graph.indices[0] = -1;
+                    graph.flags[0] = 0;
+                    let mut reference = graph.clone();
+                    let mut reused = CandidateWorkspace::default();
+                    let mut rng = FastRng::new(77);
+                    let mut expected_rng = rng.clone();
+                    for round in 0..3 {
+                        let cap = CandidateCap::new(&graph, 15.0, 11);
+                        let (expected, _) = CandidateSets::build_from_graph_parallel_active::<true, false>(
+                            &mut reference, 12, &mut expected_rng, threads, &mut CandidateWorkspace::default(),
+                            Some(&cap), single_pass, false,
+                        );
+                        let (lists, _) = CandidateSets::build_from_graph_parallel_active::<true, true>(
+                            &mut graph, 12, &mut rng, threads, &mut reused, Some(&cap), single_pass, round == 0,
+                        );
+                        assert_eq!(lists.new_indices, expected.new_indices);
+                        assert_eq!(lists.join_pairs(), expected.join_pairs());
+                        assert_eq!(graph.flags, reference.flags);
+                        assert_eq!(rng.clone().next_u64(), expected_rng.clone().next_u64());
+                        if round == 0 {
+                            assert!(lists.old_indices.is_empty() && reused.old_priority.is_empty());
+                            assert_eq!(expected.total_old(), 0);
+                        } else {
+                            assert_eq!(lists.old_indices, expected.old_indices);
+                        }
+                        reused.recycle(lists);
+                        graph.flags[5] = 1;
+                        reference.flags[5] = 1;
+                    }
+                }
+            });
+        }
+    }
+
     #[test]
     fn single_pass_retires_unsampled_edges_without_deleting_neighbors() {
         for threads in [1, 4] {
@@ -1645,7 +1707,7 @@ mod tests {
                 // More edges per heap than the sample can hold.
                 let mut sample = |graph: &mut NeighborHeap| {
                     let (lists, _) = CandidateSets::build_from_graph_reusing(
-                        graph, 5, &mut rng, &mut scratch, 0.0, true,
+                        graph, 5, &mut rng, &mut scratch, 0.0, true, false,
                     );
                     let count = lists.total_new();
                     scratch.recycle(lists);

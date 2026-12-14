@@ -356,6 +356,43 @@ impl<D: Distance<f32>> NNDescentIndex<D> {
             &mut rng,
             workspace,
         );
+        self.finish_codes(tree_query, half, k, candidate_width, rerank_width, workspace)
+    }
+
+    /// Experimental graph traversal on packed signs, followed by SQ4 refinement
+    /// and an exact float32 rerank. Requires normalized cosine rows in index order.
+    #[cfg(feature = "bench-internals")]
+    pub fn query_one_binary(
+        &self,
+        tree_query: &[f32],
+        query: &AffineQuery,
+        codes: &AffineCodes,
+        stage: &mut crate::search::BinaryStage<'_>,
+        k: usize,
+        width: usize,
+        epsilon: f32,
+        workspace: &mut SearchWorkspace,
+    ) -> (Vec<i32>, Vec<f32>) {
+        assert!(width >= k && k > 0 && codes.bits == 4);
+        assert_eq!(codes.kind(), crate::distance::affine::AffineKind::Dot);
+        stage.search(
+            tree_query, query, codes, &self.search_graph, self.search_tree.as_slice(),
+            self.search_tree_leaf_budget, width, epsilon, self.min_distance,
+            &mut FastRng::new(self.rng_seed), workspace,
+        );
+        self.finish_codes(tree_query, None, k, width, width, workspace)
+    }
+
+    #[inline]
+    fn finish_codes(
+        &self,
+        tree_query: &[f32],
+        half: Option<(&HalfRows, &HalfQuery)>,
+        k: usize,
+        candidate_width: usize,
+        rerank_width: usize,
+        workspace: &mut SearchWorkspace,
+    ) -> (Vec<i32>, Vec<f32>) {
         workspace.sort_results();
         let order = |a: &(f32, i32), b: &(f32, i32)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
         let mut finalists = std::mem::take(&mut workspace.reranked);
@@ -1268,6 +1305,41 @@ mod tests {
 
         assert_eq!(index.n_points, n);
         assert_eq!(index.dim, dim);
+    }
+
+    #[cfg(feature = "bench-internals")]
+    #[test]
+    fn binary_refinement_reranks_original_rows_and_resets_state() {
+        use crate::distance::{affine::AffineKind, DirectNormalizedCosine};
+        use crate::search::{BinaryCodes, BinaryStage};
+
+        let (n, dim) = (256, 65);
+        let mut rng = FastRng::new(27);
+        let mut rows: Vec<f32> = (0..n * dim).map(|_| rng.next_float() - 0.5).collect();
+        for row in rows.chunks_exact_mut(dim) {
+            let norm = row.iter().map(|x| x * x).sum::<f32>().sqrt();
+            row.iter_mut().for_each(|x| *x /= norm);
+        }
+        let index = NNDescentBuilder::new(&rows, n, dim).metric(Metric::Cosine)
+            .n_neighbors(15).random_seed(57).build_with_distance(DirectNormalizedCosine, None);
+        let binary = BinaryCodes::encode(&index.data, dim);
+        let codes = AffineCodes::encode_bits(&index.data, dim, AffineKind::Dot, 4, None);
+        let mut prepared = AffineQuery::default();
+        let mut ws = SearchWorkspace::new(n, 5);
+        let mut stage = BinaryStage::new(&binary, 16, 8, 32);
+        for id in [50, 71, 5, 50] {
+            let q = &rows[id * dim..(id + 1) * dim];
+            codes.prepare_query(q, &mut prepared);
+            let (ids, d) = index.query_one_binary(q, &prepared, &codes, &mut stage, 5, 24, 0.01, &mut ws);
+            assert_eq!(ids[0], id as i32);
+            assert!(d.windows(2).all(|w| w[0] <= w[1]));
+            for (j, &neighbor) in ids.iter().enumerate() {
+                assert!(neighbor >= 0 && !ids[..j].contains(&neighbor));
+                let offset = neighbor as usize * dim;
+                let exact = DirectNormalizedCosine.distance(q, &rows[offset..offset + dim]);
+                assert!((d[j] - exact).abs() < 1e-5);
+            }
+        }
     }
 
     #[test]

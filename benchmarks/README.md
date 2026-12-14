@@ -6,6 +6,25 @@ Graph delivery and single-query throughput are separate workloads. The current
 priority is full-corpus graph delivery, especially for large datasets; query timing
 is not an adoption gate for lossless construction changes with identical graphs.
 
+The [high-dimensional MIPS study](wide-mips.md) compares query-aware
+SQ4 rounding with ordinary SQ4 and SQ8 search on LeMUR and MUVERA.
+It holds construction fixed and separates the effect of clipping
+from the effect of rounding.
+
+The [centered SQ8 and SQ4 search study](centered-mips.md) traces Llama's
+recall regression to a change in the rows used to estimate clipping
+ranges. It tests a fixed sample and rounding guided by learn queries.
+
+The [progressive construction and MIPS study](progressive-mips-bounds.md)
+compares automatic precision with explicit SQ8 and SQ4 builds, tests
+centered weights on lifted MIPS graphs and measures stopping rules
+against the VIBE epsilon and candidate width settings.
+
+The [join and refinement study](join-stages.md) measures the cost of
+gathering heap thresholds, tiling the progressive leaf joins and writing
+directly to disjoint heaps. It also tests which rows benefit from
+additional work after the switch to FP32.
+
 The [path scarcity study](path-scarcity.md) compares one-way links and
 repeated partners with degree weighting and the packed filter. It tests
 how well these signals predict alternative routes through unseen hubs

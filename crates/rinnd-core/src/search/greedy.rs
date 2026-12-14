@@ -689,6 +689,49 @@ pub fn greedy_search_quantized_custom_with_workspace_initialized<F: Fn(i32) -> f
     workspace.result_heap.clone().into_sorted()
 }
 
+/// Greedy search seeded by a caller's tree search, for data not stored as
+/// dense rows (e.g. sparse rows).
+///
+/// `find_leaves(rng, frontier, leaves)` writes the `(start, end)` ranges of
+/// `tree_indices` the search starts from into `leaves` (`frontier` is
+/// scratch); their points are scored with `distance_to`, random points are
+/// added when the leaves give none, and the graph is traversed as by
+/// [`greedy_search_with_workspace_initialized`]. Returns the sorted results.
+pub fn greedy_search_from_leaves<L, F>(
+    tree_indices: &[i32],
+    find_leaves: L,
+    graph: &SearchGraph,
+    k: usize,
+    epsilon: f32,
+    min_distance: f32,
+    rng: &mut FastRng,
+    workspace: &mut SearchWorkspace,
+    distance_to: F,
+) -> (Vec<i32>, Vec<f32>)
+where
+    L: FnOnce(&mut FastRng, &mut Vec<(f32, usize)>, &mut Vec<(usize, usize)>),
+    F: Fn(i32) -> f32,
+{
+    workspace.reset(graph.n_vertices, k);
+    let mut leaves = std::mem::take(&mut workspace.tree_leaves);
+    find_leaves(rng, &mut workspace.tree_frontier, &mut leaves);
+    for &(start, end) in &leaves {
+        for &idx in &tree_indices[start..end] {
+            if idx >= 0 && !workspace.visited.check_and_mark(idx) {
+                let d = distance_to(idx);
+                workspace.result_heap.push(d, idx);
+                workspace.seed_set.push(d, idx);
+            }
+        }
+    }
+    workspace.tree_leaves = leaves;
+    if workspace.seed_set.is_empty() {
+        fill_random(graph.n_vertices, k, &distance_to, rng, workspace);
+    }
+    traverse::<f32, _>(None, 0, graph, epsilon, min_distance, &distance_to, workspace, usize::MAX);
+    workspace.result_heap.clone().into_sorted()
+}
+
 /// Traverse with affine SQ4 or SQ8 distances: gather each expanded vertex's
 /// unvisited neighbors (prefetching their code rows), then score them four
 /// at a time.

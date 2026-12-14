@@ -836,6 +836,83 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
     (neighbor_graph, stats)
 }
 
+/// NN-descent from the leaves of an already built forest, with the
+/// distances of `source`: for data the dense forest builders cannot split
+/// (sparse rows). Runs the same leaf join, candidate building and update
+/// iterations as the exact phase of [`nn_descent`], with the same sampling
+/// options; there is no progressive phase, so the options that only steer
+/// one (`adaptive_handoff`) have no effect. `forest_seconds` is recorded in
+/// the stats.
+pub(crate) fn nn_descent_from_leaves<S: PairSource>(
+    leaves: &[Vec<i32>],
+    n_points: usize,
+    source: &S,
+    params: &NNDescentParams,
+    rng: &mut FastRng,
+    forest_seconds: f64,
+) -> (NeighborHeap, NNDescentStats) {
+    use std::time::Instant;
+
+    let effective_max_candidates = params.max_candidates.min(60).min(params.n_neighbors);
+    let threshold = (params.delta * params.n_neighbors as f32 * n_points as f32) as usize;
+    let mut stats = NNDescentStats { forest_seconds, ..Default::default() };
+
+    let mut graph = NeighborHeap::new(n_points, params.n_neighbors);
+    let started = Instant::now();
+    if params.verbose {
+        println!("Initializing graph from {} leaves...", leaves.len());
+    }
+    initialize_from_leaves_source(&mut graph, leaves, params.leaf_size, source, params.one_sided_updates);
+    stats.leaf_initialization_seconds = started.elapsed().as_secs_f64();
+
+    let mut candidate_workspace = candidates::CandidateWorkspace::default();
+    for iteration in 1..=params.n_iters {
+        let started = Instant::now();
+        let single_pass = params.single_pass_candidates || iteration <= params.initial_single_pass_rounds;
+        if params.degree_weighting {
+            candidate_workspace.sampling.begin(&graph, iteration);
+        }
+        // As in nn_descent: only the first iteration follows the leaf join
+        // directly, so only it is known to have no old edges.
+        #[cfg(feature = "candidate-workspace")]
+        let (candidates, phases) = CandidateSets::build_from_graph_reusing(
+            &mut graph, effective_max_candidates, rng, &mut candidate_workspace,
+            params.candidate_cap_multiplier, single_pass, iteration == 1,
+        );
+        #[cfg(not(feature = "candidate-workspace"))]
+        let (candidates, phases) = CandidateSets::build_from_graph_profiled(
+            &mut candidate_workspace, &mut graph, effective_max_candidates, rng,
+            params.candidate_cap_multiplier, single_pass,
+        );
+        stats.candidate_seconds.push(started.elapsed().as_secs_f64());
+        stats.candidate_phases.push(phases);
+
+        let started = Instant::now();
+        let (changes, generation_seconds, application_seconds, load) =
+            update_iteration_counted(&mut graph, &candidates, source, params.one_sided_updates);
+        stats.join_pairs.push(load.pairs);
+        stats.emitted_updates.push(load.emitted);
+        stats.apply_imbalance.push(load.imbalance());
+        stats.update_seconds.push(started.elapsed().as_secs_f64());
+        stats.update_generation_seconds.push(generation_seconds);
+        stats.update_application_seconds.push(application_seconds);
+        stats.updates.push(changes);
+        #[cfg(feature = "candidate-workspace")]
+        candidate_workspace.recycle(candidates);
+
+        if params.verbose {
+            println!("Iteration {iteration}: {changes} updates");
+        }
+        if changes <= threshold {
+            if params.verbose {
+                println!("Converged after {iteration} iterations");
+            }
+            break;
+        }
+    }
+    (graph, stats)
+}
+
 fn leaf_update_capacity(block_size: usize, max_leaf_size: usize, n_threads: usize) -> usize {
     block_size
         .saturating_mul(max_leaf_size)
@@ -1034,11 +1111,11 @@ fn apply_leaf_updates(graph: &mut NeighborHeap, updates: &[LeafBuckets], ownersh
 
 /// Initialize the neighbor graph from RP tree leaves with the distances of
 /// `source` (all pairs of each leaf, as [`initialize_from_leaves`] does).
-fn initialize_from_leaves_source(
+fn initialize_from_leaves_source<S: PairSource>(
     graph: &mut NeighborHeap,
     leaves: &[Vec<i32>],
     leaf_size: usize,
-    source: &progressive::CodePairs,
+    source: &S,
     one_sided: bool,
 ) {
     let leaves = leaf_chunks(leaves, leaf_size);
@@ -1055,7 +1132,7 @@ fn initialize_from_leaves_source(
         Err(_) => (tile, direct),
         Ok(name) => panic!("unknown leaf policy {name}"),
     };
-    if direct && leaves::direct(graph, &leaves, source, tile) {
+    if direct && source.direct_leaves(graph, &leaves, tile) {
         return;
     }
     let n_points = graph.n_points;
@@ -1428,6 +1505,23 @@ pub(crate) trait PairSource: Sync {
     /// Hint that `points` are joined (all pairs) next.
     #[inline(always)]
     fn prefetch_points(&self, _points: &[i32]) {}
+
+    /// Call `emit(leaf[i], leaf[j], distance)` for every pair `i < j` of a
+    /// leaf, for each `i` in order; `tile` allows a tiled scorer that visits
+    /// the same ordered pairs.
+    #[inline(always)]
+    fn leaf_pairs(&self, leaf: &[i32], _tile: bool, mut emit: impl FnMut(i32, i32, f32)) {
+        for (i, &point) in leaf.iter().enumerate() {
+            self.distances(point, &leaf[i + 1..], false, |_, neighbor, value| emit(point, neighbor, value));
+        }
+    }
+
+    /// Join all `leaves` into `graph` at once if this source has a direct
+    /// writer for them; false leaves the join to the generic blocked path.
+    #[inline(always)]
+    fn direct_leaves(&self, _graph: &mut NeighborHeap, _leaves: &[&[i32]], _tile: bool) -> bool {
+        false
+    }
 }
 
 /// Exact distances between rows of the data.

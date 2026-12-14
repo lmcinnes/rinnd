@@ -47,11 +47,15 @@ pub(crate) fn prefetch_row<T>(data: &[T], index: i32, dim: usize) {
 #[cfg(feature = "bench-internals")]
 mod binary;
 #[cfg(feature = "bench-internals")]
+mod mips_bound;
+#[cfg(feature = "bench-internals")]
 pub use binary::{BinaryCodes, BinaryStage};
 
 /// Reusable state for greedy graph search.
 #[derive(Clone, Debug)]
 pub struct SearchWorkspace {
+    #[cfg(feature = "bench-internals")]
+    mips_bound: mips_bound::Monitor,
     #[cfg(feature = "bench-internals")]
     pub code_prefetch_lines: usize,
     visited: VisitedSet,
@@ -68,8 +72,22 @@ pub struct SearchWorkspace {
 }
 
 impl SearchWorkspace {
+    /// Configure or read the experimental MIPS traversal for this workspace.
+    /// Counters report expanded vertices and scored neighbors, excluding seeds.
+    #[cfg(feature = "bench-internals")]
+    pub fn mips_bound(&mut self, config: Option<(&str, f32)>) -> Option<(usize, usize, bool)> {
+        if let Some((name, rate)) = config {
+            if !self.mips_bound.configure(name, rate) {
+                return None;
+            }
+        }
+        Some(self.mips_bound.counts())
+    }
+
     pub fn new(n_points: usize, k: usize) -> Self {
         Self {
+            #[cfg(feature = "bench-internals")]
+            mips_bound: mips_bound::Monitor::default(),
             #[cfg(feature = "bench-internals")]
             code_prefetch_lines: CODE_PREFETCH_LINES,
             visited: VisitedSet::new(n_points),
@@ -664,11 +682,22 @@ fn traverse_affine(
     workspace: &mut SearchWorkspace,
     max_expansions: usize,
 ) {
+    #[cfg(not(feature = "bench-internals"))]
     let mut bound = distance_bound(&workspace.result_heap, epsilon, min_distance);
+    #[cfg(feature = "bench-internals")]
+    let mut bound = workspace.mips_bound.radius(
+        &workspace.result_heap, epsilon, min_distance, f32::INFINITY,
+    );
+    #[cfg(feature = "bench-internals")]
+    let consider_neighbor = mips_bound::consider;
     let mut pending = std::mem::take(&mut workspace.pending);
     for _ in 0..max_expansions {
         let Some((vertex_distance, vertex)) = workspace.seed_set.pop() else { break };
         if workspace.result_heap.is_full() && vertex_distance >= bound {
+            break;
+        }
+        #[cfg(feature = "bench-internals")]
+        if !workspace.mips_bound.expand(vertex_distance, &workspace.result_heap) {
             break;
         }
         if let Some((_, next)) = workspace.seed_set.peek() {
@@ -682,6 +711,8 @@ fn traverse_affine(
             codes.prefetch(neighbor, workspace.prefetch_lines());
             pending.push(neighbor);
         }
+        #[cfg(feature = "bench-internals")]
+        workspace.mips_bound.record_scores(pending.len());
         let mut chunks = pending.chunks_exact(4);
         for chunk in &mut chunks {
             let candidates = [chunk[0], chunk[1], chunk[2], chunk[3]];
@@ -811,6 +842,10 @@ pub fn greedy_search_affine_into(
         let distance_to = |idx: i32| codes.distance(query, idx);
         fill_random(graph.n_vertices, k, &distance_to, rng, workspace);
     }
+    #[cfg(feature = "bench-internals")]
+    let min_distance = workspace.mips_bound.start(
+        k, &workspace.result_heap, codes.kind(), tree_query, min_distance,
+    );
     traverse_affine(query, codes, graph, epsilon, min_distance, workspace, usize::MAX);
 }
 

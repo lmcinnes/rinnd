@@ -29,6 +29,9 @@
 
 use super::int_dot::{dot4_u4, dot4_u8, dot_u4, dot_u8, AlignedBytes, DetectedKernel, Kernel, LINE};
 
+#[cfg(feature = "bench-internals")]
+pub mod mips_fit;
+
 /// The distance the codes approximate.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AffineKind {
@@ -381,6 +384,20 @@ impl AffineCodes {
         low: &[f32],
         high: &[f32],
     ) -> Self {
+        Self::encode_adjusted(data, row_stride, dim, kind, bits, low, high, |_, _| {})
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_adjusted(
+        data: &[f32],
+        row_stride: usize,
+        dim: usize,
+        kind: AffineKind,
+        bits: u32,
+        low: &[f32],
+        high: &[f32],
+        adjust: impl Fn(&[f32], &mut [u8]) + Sync,
+    ) -> Self {
         use rayon::prelude::*;
         assert!(bits == 8 || bits == 4, "codes have 8 or 4 bits");
         let n_rows = data.len() / row_stride;
@@ -421,6 +438,7 @@ impl AffineCodes {
                     norm += squares[j] * code * code;
                     out[j >> 1] |= (code as u8) << (4 * (j & 1));
                 }
+                adjust(&row[..dim], out);
                 norm
             })
             .collect();
@@ -534,8 +552,9 @@ impl AffineCodes {
     /// Using p - m as the query removes the shared mean from the dot-product
     /// error. Store a correction for the component of e along q - m, since
     /// nearby queries are correlated with q. This adds no work per pair.
-    fn row_queries_sq4(&self, data: &[f32]) -> (AlignedBytes, Vec<RowQuery>) {
+    fn centered_row_queries<const PACKED: bool>(&self, data: &[f32]) -> (AlignedBytes, Vec<RowQuery>) {
         use rayon::prelude::*;
+        debug_assert_eq!(self.bits, if PACKED { 4 } else { 8 });
         let width = self.weight_stride();
         let center = self.decoded_mean();
         let mut weights = AlignedBytes::zeroed(self.n_rows * width);
@@ -557,7 +576,11 @@ impl AffineCodes {
                 for j in 0..self.dim {
                     let x = row[j];
                     let delta = x - center[j];
-                    let code = (codes[j >> 1] >> (4 * (j & 1))) & 15;
+                    let code = if PACKED {
+                        (codes[j >> 1] >> (4 * (j & 1))) & 15
+                    } else {
+                        codes[j]
+                    };
                     let decoded = self.offsets[j] + self.scales[j] * f32::from(code);
                     let weight = delta * self.scales[j];
                     u[self.weight_position(j)] = weight;
@@ -574,11 +597,14 @@ impl AffineCodes {
                 let step = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
                 let correction = round_weights_i8(u, step, &self.means, weights);
                 let factor = if l2 { 2.0 } else { 1.0 };
+                let signed_bias = if !PACKED && cfg!(target_arch = "aarch64") {
+                    weights.iter().map(|&w| i32::from(w)).sum::<i32>().wrapping_mul(128)
+                } else { 0 };
                 *record = RowQuery {
                     norm: norm + factor * BETA * error,
                     offset: (if l2 { norm } else { 1.0 }) + factor * (correction - base),
                     scale: -factor * step,
-                    signed_bias: 0,
+                    signed_bias,
                 };
             });
         (weights, records)
@@ -594,7 +620,16 @@ impl AffineCodes {
     pub(crate) fn row_queries(&self, data: &[f32]) -> (AlignedBytes, Vec<RowQuery>) {
         assert_eq!(data.len(), self.n_rows * self.dim);
         if self.bits == 4 {
-            return self.row_queries_sq4(data);
+            return self.centered_row_queries::<true>(data);
+        }
+        // In a lifted MIPS graph the last feature can set the int8
+        // weight step for the entire row. Try the SQ4 centering and
+        // candidate correction with full bytes in the L2 builder.
+        #[cfg(feature = "bench-internals")]
+        if self.kind == AffineKind::SquaredEuclidean
+            && std::env::var("RINND_CENTER_SQ8").is_ok_and(|s| s == "1")
+        {
+            return self.centered_row_queries::<false>(data);
         }
         let weights = AlignedBytes::zeroed(self.n_rows * self.stride);
         let records = vec![RowQuery::default(); self.n_rows];
@@ -1093,11 +1128,17 @@ fn quantile_ranges(
     q: f32,
     max_rows: usize,
 ) -> (Vec<f32>, Vec<f32>) {
-    use rayon::prelude::*;
-    const BLOCK: usize = LINE / 4;
     let n_rows = data.len() / row_stride;
     let step = n_rows.div_ceil(max_rows).max(1);
     let sample: Vec<usize> = (0..n_rows).step_by(step).collect();
+    sampled_ranges(data, row_stride, dim, q, &sample)
+}
+
+fn sampled_ranges(
+    data: &[f32], row_stride: usize, dim: usize, q: f32, sample: &[usize],
+) -> (Vec<f32>, Vec<f32>) {
+    use rayon::prelude::*;
+    const BLOCK: usize = LINE / 4;
     let n = sample.len();
     if n == 0 {
         return (vec![0.0; dim], vec![0.0; dim]);
@@ -1611,6 +1652,30 @@ mod tests {
             let top: std::collections::HashSet<_> = by_exact[..10].iter().collect();
             let found = by_code[..40].iter().filter(|i| top.contains(i)).count();
             assert!(found >= 9, "{bits} bits: {found} of the 10 nearest in the 40 nearest by code");
+        }
+    }
+
+    #[cfg(feature = "bench-internals")]
+    #[test]
+    fn centered_sq8_keeps_the_l2_scale_and_signed_tile_correction() {
+        let (n, dim) = (80, 129);
+        let mut data = sample(n, dim, 42);
+        for row in data.chunks_mut(dim) {
+            row[dim - 1] += 12.0;
+        }
+        let kind = AffineKind::SquaredEuclidean;
+        let codes = AffineCodes::encode_for_build(&data, dim, kind);
+        let (weights, records) = codes.centered_row_queries::<false>(&data);
+        for (i, (w, rec)) in weights.as_i8_slice().chunks(codes.stride()).zip(&records).enumerate() {
+            assert!(w[dim..].iter().all(|&v| v == 0));
+            #[cfg(target_arch = "aarch64")]
+            assert_eq!(rec.signed_bias, w.iter().map(|&v| i32::from(v)).sum::<i32>() * 128);
+            let j = (i + 17) % n;
+            let dot: i32 = w.iter().zip(codes.row(j as i32))
+                .map(|(&p, &q)| i32::from(p) * i32::from(q)).sum();
+            let d = rec.offset + rec.scale * dot as f32 + records[j].norm;
+            let truth = exact(kind, &data[i*dim..(i+1)*dim], &data[j*dim..(j+1)*dim]);
+            assert!((d - truth).abs() < 0.5, "row {i}: {d} vs {truth}");
         }
     }
 

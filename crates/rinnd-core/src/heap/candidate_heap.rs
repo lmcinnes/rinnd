@@ -166,6 +166,11 @@ impl BoundedHeap {
         self.heap.iter().map(|&(_, idx)| idx)
     }
 
+    #[cfg(feature = "bench-internals")]
+    pub(crate) fn distance_sum(&self) -> f64 {
+        self.heap.iter().map(|(distance, _)| distance.0 as f64).sum()
+    }
+
     /// Like into_sorted, keep the heap's order among equal distances.
     pub(crate) fn drain_distance_order(&mut self, out: &mut Vec<(f32, i32)>) {
         out.clear();

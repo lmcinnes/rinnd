@@ -110,6 +110,7 @@ impl<'a> BinaryStage<'a> {
         }
         seed_affine(query, sq4, &pending, workspace);
         workspace.pending = pending;
+        workspace.mips_bound = Default::default();
         traverse_affine(query, sq4, graph, epsilon, min_distance, workspace, self.sq4_steps);
     }
 }

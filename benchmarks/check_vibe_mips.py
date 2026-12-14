@@ -2,6 +2,7 @@
 import argparse
 from collections import defaultdict
 import contextlib
+import csv
 import json
 from pathlib import Path
 import sys
@@ -76,6 +77,36 @@ def smoke(root):
     log("VIBE smoke passed", len(defs), "builds x", len(defs[0].query_argument_groups), "queries")
 
 
+def check_coverage(root, directory):
+    """Require at least one measured 95% point per dataset and precision in the YAML."""
+    defs = definitions(root, 128)
+    queries = {(d.arguments[1], d.arguments[4], tuple(group[0]))
+               for d in defs for group in d.query_argument_groups}
+    for stage in ("runner", "held", "wide"):
+        best = {}
+        with (directory/f"{stage}.csv").open(newline="") as f:
+            for row in csv.DictReader(f):
+                arm = "sq4-aware" if row["arm"] == "aware" else row["arm"]
+                key = row["dataset"], arm
+                best.setdefault(key, None)
+                args = (float(row["epsilon"]), int(row["width"]))
+                if row["budget"]:
+                    args += (int(row["budget"]),)
+                if (int(row["n"]), arm, args) not in queries:
+                    if stage == "runner":
+                        raise ValueError(f"runner setting removed from grid: {key} {args}")
+                    continue
+                if float(row["min_seed"]) < 95:
+                    continue
+                choice = float(row["mean_us"]), row["n"], args, float(row["recall"])
+                if best[key] is None or choice < best[key]:
+                    best[key] = choice
+        if len(best) != 4 or not all(best.values()):
+            raise ValueError(f"incomplete 95% coverage for {stage}: {best}")
+        for key, (us, n, args, recall) in sorted(best.items()):
+            log(stage, *key, n, args, round(recall, 3), round(us, 2))
+
+
 def benchmark(args):
     x, q, distances = read_split(args.dataset)
     learn, labels = learn_split(args.dataset)
@@ -138,8 +169,11 @@ if __name__ == "__main__":
     p.add_argument("--neighbors", type=int, default=30)
     p.add_argument("--runs", type=int, default=3)
     p.add_argument("--points", type=Path, help="optional JSON array of settings from config.yml")
+    p.add_argument("--results", type=Path, help="verify grid coverage of summarized results")
     args = p.parse_args()
-    if args.dataset is None:
+    if args.results:
+        check_coverage(args.vibe, args.results)
+    elif args.dataset is None:
         smoke(args.vibe)
     else:
         with contextlib.redirect_stdout(sys.stderr):

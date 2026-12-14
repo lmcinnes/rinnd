@@ -8,6 +8,7 @@ mod allocation;
 mod candidates;
 mod degree;
 mod handoff;
+mod leaves;
 #[cfg(feature = "bench-internals")]
 mod join_experiment;
 #[cfg(feature = "bench-internals")]
@@ -989,14 +990,30 @@ fn apply_leaf_updates(graph: &mut NeighborHeap, updates: &[LeafBuckets], ownersh
 
 /// Initialize the neighbor graph from RP tree leaves with the distances of
 /// `source` (all pairs of each leaf, as [`initialize_from_leaves`] does).
-pub(crate) fn initialize_from_leaves_source<S: PairSource>(
+fn initialize_from_leaves_source(
     graph: &mut NeighborHeap,
     leaves: &[Vec<i32>],
     leaf_size: usize,
-    source: &S,
+    source: &progressive::CodePairs,
     one_sided: bool,
 ) {
     let leaves = leaf_chunks(leaves, leaf_size);
+    if graph.k == 0 || graph.n_points == 0 {
+        return;
+    }
+    let (tile, direct) = (cfg!(feature = "tiled-leaves"), true);
+    #[cfg(feature = "bench-internals")]
+    let (tile, direct) = match std::env::var("RINND_CODE_LEAVES").as_deref() {
+        Ok("tile") => (true, false),
+        Ok("direct") => (false, true),
+        Ok("both") => (true, true),
+        Ok("off") => (false, false),
+        Err(_) => (tile, direct),
+        Ok(name) => panic!("unknown leaf policy {name}"),
+    };
+    if direct && leaves::direct(graph, &leaves, source, tile) {
+        return;
+    }
     let n_points = graph.n_points;
     let n_threads = rayon::current_num_threads();
     let block_size = (n_threads * 64).max(128);
@@ -1024,15 +1041,12 @@ pub(crate) fn initialize_from_leaves_source<S: PairSource>(
                     if let Some(next) = mine.get(position + 1) {
                         source.prefetch_points(next);
                     }
-                    for (offset, &point) in leaf.iter().enumerate() {
-                        let point_threshold = graph_ref.max_distance(point as usize);
-                        source.distances(point, &leaf[offset + 1..], false, |_, neighbor, value| {
-                            thread_updates.emit(
-                                point, neighbor, value, point_threshold,
-                                graph_ref.max_distance(neighbor as usize), one_sided, &ownership,
-                            );
-                        });
-                    }
+                    source.leaf_pairs(leaf, tile, |point, neighbor, value| {
+                        thread_updates.emit(
+                            point, neighbor, value, graph_ref.max_distance(point as usize),
+                            graph_ref.max_distance(neighbor as usize), one_sided, &ownership,
+                        );
+                    });
                 }
             });
         apply_leaf_updates(graph, &updates, ownership);
@@ -1731,7 +1745,8 @@ fn update_iteration_owned<S: PairSource, Record: UpdateRecord>(
                     source.prefetch_hub(candidates, i + 1, graph);
                 }
 
-                let mut emit = |j: usize, p: i32, thresh_p: f32, slot: usize, neighbor: i32, is_old: bool, value: f32, thresh_q: f32| {
+                let mut emit = |j: usize, p: i32, thresh_p: f32, slot: usize, neighbor: i32,
+                                is_old: bool, value: f32, thresh_q: f32| {
                     if one_sided {
                         // Roots only fall while this block is applied. An offer that
                         // fails the strict heap test now can never pass it later.

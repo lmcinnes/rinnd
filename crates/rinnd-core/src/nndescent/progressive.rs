@@ -191,6 +191,69 @@ impl CodePairs {
         }
     }
 
+    /// Evaluate a strip of the upper triangle, including padded tail
+    /// columns. Callers replay only the original pairs, in row order.
+    #[inline(always)]
+    fn dot_strip<const M: usize, const N: usize>(
+        &self, ids: &[i32], base: usize, count: usize, dots: &mut [[i32; N]; M],
+    ) -> [RowQuery; M] {
+        let weights = std::array::from_fn(|i| self.weights(ids[base + i]));
+        let records: [RowQuery; M] = std::array::from_fn(|i| self.records[ids[base + i] as usize]);
+        for col in (base + 1..count).step_by(4) {
+            let rows = std::array::from_fn(|j| self.codes.row(ids[col + j]));
+            let tile = if self.codes.bits == 4 {
+                build_tile_u4(self.codes.detected_kernel(), rows, weights)
+            } else {
+                build_tile(self.codes.detected_kernel(), rows, weights, records.map(|r| r.signed_bias))
+            };
+            for i in 0..M {
+                dots[i][col..col + 4].copy_from_slice(&tile[i]);
+            }
+        }
+        records
+    }
+
+    /// Both leaf writers must visit identical ordered pairs. The code
+    /// distance is asymmetric, so swapping endpoints can change the heap.
+    pub(super) fn leaf_pairs(
+        &self, leaf: &[i32], tile: bool, mut emit: impl FnMut(i32, i32, f32),
+    ) {
+        let start = match (tile, self.tile_rows) {
+            (true, 4) => self.leaf_strips::<4>(leaf, &mut emit),
+            (true, 2) => self.leaf_strips::<2>(leaf, &mut emit),
+            _ => 0,
+        };
+        for i in start..leaf.len() {
+            self.distances(leaf[i], &leaf[i + 1..], false, |_, q, d| emit(leaf[i], q, d));
+        }
+    }
+
+    fn leaf_strips<const M: usize>(
+        &self, leaf: &[i32], emit: &mut impl FnMut(i32, i32, f32),
+    ) -> usize {
+        // Leaf size defaults to min(5*k, 256), with a floor of 60.
+        // Bound stack use even for very large user-specified leaves.
+        const WIDTH: usize = 256;
+        if !(8..=WIDTH).contains(&leaf.len()) {
+            return 0;
+        }
+        let mut ids = [0; WIDTH + 3];
+        ids[..leaf.len()].copy_from_slice(leaf);
+        ids[leaf.len()..leaf.len() + 3].fill(leaf[leaf.len() - 1]);
+        let mut dots = [[0; WIDTH + 3]; M];
+        let end = leaf.len() / M * M;
+        for base in (0..end).step_by(M) {
+            let records = self.dot_strip(&ids, base, leaf.len(), &mut dots);
+            for i in 0..M {
+                let j = base + i;
+                for col in j + 1..leaf.len() {
+                    emit(ids[j], ids[col], self.finish(&records[i], dots[i][col], ids[col]));
+                }
+            }
+        }
+        end
+    }
+
     /// Score a strip of M new points against four candidates at a time.
     /// Compact holes but keep original slots for packed updates. Replay the
     /// strip one row at a time so equal distances and heap flags are stable.
@@ -240,19 +303,7 @@ impl CodePairs {
         }
         let mut dots = [[0i32; 2 * WIDTH + 3]; M];
         for base in (0..end).step_by(M) {
-            let weights = std::array::from_fn(|i| self.weights(ids[base + i]));
-            let records: [RowQuery; M] = std::array::from_fn(|i| self.records[ids[base + i] as usize]);
-            for col in (base + 1..count).step_by(4) {
-                let rows = std::array::from_fn(|j| self.codes.row(ids[col + j]));
-                let tile = if self.codes.bits == 4 {
-                    build_tile_u4(self.codes.detected_kernel(), rows, weights)
-                } else {
-                    build_tile(self.codes.detected_kernel(), rows, weights, records.map(|r| r.signed_bias))
-                };
-                for i in 0..M {
-                    dots[i][col..col + 4].copy_from_slice(&tile[i]);
-                }
-            }
+            let records = self.dot_strip(&ids, base, count, &mut dots);
             for i in 0..M {
                 let j = base + i;
                 for col in j + 1..count {

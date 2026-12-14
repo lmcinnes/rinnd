@@ -7,8 +7,9 @@
 //!
 //! Code rows and weights are padded to whole 64-byte lines and stored 64-byte
 //! aligned ([`AlignedBytes`]), so a row touches the fewest cache lines. With
-//! AVX-512 VNNI each line costs one `vpdpbusd` (two for 4-bit codes); without
-//! it a portable loop is used, compiled for AVX2 where available.
+//! AVX-512 VNNI each line costs one `vpdpbusd` (two for 4-bit codes). AArch64
+//! can use SDOT for 4-bit codes. Other cases use a portable loop, compiled
+//! for AVX2 where available.
 
 /// Bytes per cache line, the unit of code row storage.
 pub const LINE: usize = 64;
@@ -103,6 +104,9 @@ pub enum Kernel {
     Vnni,
     /// The portable loop compiled for AVX2.
     Avx2,
+    /// AArch64 signed dot product for unpacked 4-bit codes.
+    #[cfg(target_arch = "aarch64")]
+    NeonDot,
     /// The portable loop.
     Portable,
 }
@@ -121,6 +125,10 @@ impl Kernel {
             if is_x86_feature_detected!("avx2") {
                 return Kernel::Avx2;
             }
+        }
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            return Kernel::NeonDot;
         }
         Kernel::Portable
     }
@@ -184,6 +192,8 @@ pub fn dot_u4(kernel: Kernel, row: &[u8], weights: &[i8]) -> i32 {
         Kernel::Vnni => unsafe { vnni::dot4_u4([row; 4], weights, 1)[0] },
         #[cfg(target_arch = "x86_64")]
         Kernel::Avx2 => unsafe { avx2::dot_u4(row, weights) },
+        #[cfg(target_arch = "aarch64")]
+        Kernel::NeonDot => neon_dot_u4([row], weights)[0],
         _ => portable_dot_u4(row, weights),
     }
 }
@@ -196,8 +206,52 @@ pub fn dot4_u4(kernel: Kernel, rows: [&[u8]; 4], weights: &[i8]) -> [i32; 4] {
         Kernel::Vnni => unsafe { vnni::dot4_u4(rows, weights, 4) },
         #[cfg(target_arch = "x86_64")]
         Kernel::Avx2 => unsafe { avx2::dot4_u4(rows, weights) },
+        #[cfg(target_arch = "aarch64")]
+        Kernel::NeonDot => neon_dot_u4(rows, weights),
         _ => rows.map(|row| portable_dot_u4(row, weights)),
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn neon_dot_u4<const N: usize>(rows: [&[u8]; N], weights: &[i8]) -> [i32; N] {
+    // Kernel is public, so the caller can supply it without running detect().
+    let n = rows[0].len();
+    if n % 16 != 0 || !std::arch::is_aarch64_feature_detected!("dotprod") {
+        return rows.map(|row| portable_dot_u4(row, weights));
+    }
+    assert!(rows.iter().all(|row| row.len() == n) && weights.len() == 2 * n);
+    // SAFETY: each input plane contains n bytes in complete 16-byte blocks.
+    unsafe { dotprod_u4(rows, weights, n) }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn dotprod_u4<const N: usize>(rows: [&[u8]; N], weights: &[i8], n: usize) -> [i32; N] {
+    use core::arch::aarch64::*;
+    let mut low = [vdupq_n_s32(0); N];
+    let mut high = low;
+    for offset in (0..n).step_by(16) {
+        let lo = vld1q_s8(weights.as_ptr().add(offset));
+        let hi = vld1q_s8(weights.as_ptr().add(n + offset));
+        for i in 0..N {
+            let bytes = vld1q_u8(rows[i].as_ptr().add(offset));
+            // Both nibbles fit in signed bytes. Keep the two dependency
+            // chains separate and share query loads across all four rows.
+            let even = vandq_u8(bytes, vdupq_n_u8(15));
+            let odd = vshrq_n_u8::<4>(bytes);
+            // vdotq_s32 requires Rust 1.98, above the crate's MSRV.
+            core::arch::asm!(
+                "sdot {l:v}.4s, {even:v}.16b, {lo:v}.16b",
+                "sdot {h:v}.4s, {odd:v}.16b, {hi:v}.16b",
+                l = inout(vreg) low[i], h = inout(vreg) high[i],
+                even = in(vreg) even, odd = in(vreg) odd,
+                lo = in(vreg) lo, hi = in(vreg) hi,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+    }
+    std::array::from_fn(|i| vaddvq_s32(vaddq_s32(low[i], high[i])))
 }
 
 #[inline(always)]
@@ -352,11 +406,11 @@ mod tests {
     fn kernels_match_the_portable_loops() {
         let mut kernels = vec![Kernel::Portable];
         let detected = Kernel::detect();
-        if detected != Kernel::Portable {
+        if detected == Kernel::Vnni {
             kernels.push(Kernel::Avx2);
         }
-        if detected == Kernel::Vnni {
-            kernels.push(Kernel::Vnni);
+        if detected != Kernel::Portable {
+            kernels.push(detected);
         }
         for n in [64, 128, 384, 1024] {
             let rows: Vec<AlignedBytes> = (0..4).map(|i| random_bytes(n, 10 + i)).collect();

@@ -97,12 +97,14 @@ fn install_in_pool<R: Send>(
 ///     ``diversify_alpha`` (alpha-pruning). Values above 1.0 keep more long
 ///     edges, giving a denser graph that can help harder (e.g.
 ///     out-of-distribution) queries.
-/// progressive_build : {'auto', True, False}, optional
+/// progressive_build : {'auto', 'sq8', 'sq4', True, False}, optional
 ///     Whether the RP-tree leaf join and the first NN-descent iterations run
-///     on 8-bit codes (integer dot products, AVX-512 VNNI where available),
+///     on affine codes (8-bit by default, packed 4-bit for 'sq4'),
 ///     with wider heaps, before every candidate is re-scored exactly and
 ///     NN-descent finishes with float32 distances. ``None`` or 'auto' does so
 ///     from 512 features up, for euclidean metrics and normalized cosine.
+///     True or 'sq8' forces SQ8 on supported metrics. 'sq4' is opt-in
+///     and independent of the search-time quantization setting.
 /// vertex_order : {'tree', 'rcm'}, default='tree'
 ///     How the search index numbers (and lays out) the points: in the leaf
 ///     order of the first search tree, or by reverse Cuthill-McKee on the
@@ -1338,18 +1340,29 @@ impl PyNNDescent {
                     } else {
                         ProgressiveBuild::Never
                     }
-                } else if value.extract::<String>().is_ok_and(|text| text == "auto") {
-                    ProgressiveBuild::Auto
                 } else {
-                    return Err(PyValueError::new_err(
-                        "progressive_build must be 'auto', True or False",
-                    ));
+                    match value.extract::<String>().as_deref() {
+                        Ok("auto") => ProgressiveBuild::Auto,
+                        Ok("sq8") => ProgressiveBuild::Always,
+                        Ok("sq4") => ProgressiveBuild::Sq4,
+                        _ => return Err(PyValueError::new_err(
+                            "progressive_build must be 'auto', 'sq8', 'sq4', True or False",
+                        )),
+                    }
                 }
             }
         };
 
         // For cosine, optional pre-normalization lets query-time distance use a dot-only path.
         let normalize_cosine = normalize && matches!(parsed_metric, Metric::Cosine);
+        if progressive == ProgressiveBuild::Sq4
+            && !normalize_cosine
+            && !matches!(parsed_metric, Metric::Euclidean | Metric::SquaredEuclidean | Metric::L2)
+        {
+            return Err(PyValueError::new_err(
+                "progressive_build='sq4' requires euclidean, normalized cosine or mips",
+            ));
+        }
         if input_normalized && !normalize_cosine {
             return Err(PyValueError::new_err(
                 "input_normalized=True requires metric='cosine' and normalize=True",
@@ -2086,6 +2099,9 @@ impl PyNNDescent {
         let stats = self.index_data.build_stats();
         let result = PyDict::new(py);
         result.set_item("forest_seconds", stats.nn_descent.forest_seconds)?;
+        result.set_item("progressive_bits", stats.nn_descent.progressive_bits)?;
+        result.set_item("progressive_bytes", stats.nn_descent.progressive_bytes)?;
+        result.set_item("approximate_width", stats.nn_descent.approximate_width)?;
         result.set_item("code_seconds", stats.nn_descent.code_seconds)?;
         result.set_item("approximate_iterations", stats.nn_descent.approximate_iterations)?;
         result.set_item("rescore_seconds", stats.nn_descent.rescore_seconds)?;
@@ -2122,6 +2138,8 @@ impl PyNNDescent {
             "update_application_seconds",
             stats.nn_descent.update_application_seconds.clone(),
         )?;
+        result.set_item("join_pairs", stats.nn_descent.join_pairs.clone())?;
+        result.set_item("emitted_updates", stats.nn_descent.emitted_updates.clone())?;
         result.set_item("updates", stats.nn_descent.updates.clone())?;
         result.set_item("nn_descent_seconds", stats.nn_descent.total_seconds())?;
         result.set_item("sort_seconds", stats.sort_seconds)?;

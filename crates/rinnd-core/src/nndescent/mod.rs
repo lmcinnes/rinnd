@@ -44,7 +44,13 @@ pub struct NNDescentStats {
     /// Distinct unordered pairs among `join_pairs`, per iteration; only
     /// measured with `bench-internals` and `RINND_DISTINCT_PAIRS=1`.
     pub distinct_join_pairs: Vec<usize>,
-    /// Encoding the progressive build's 8-bit codes (zero without one).
+    /// Bits per feature during progressive construction, or zero for exact builds.
+    pub progressive_bits: u32,
+    /// Slots per row before exact rescoring, or zero without a progressive stage.
+    pub approximate_width: usize,
+    /// Bytes in code and weight rows, records and code norms during construction.
+    pub progressive_bytes: usize,
+    /// Encoding the progressive build's codes (zero without one).
     pub code_seconds: f64,
     /// Iterations (the first ones) run on the codes.
     pub approximate_iterations: usize,
@@ -84,9 +90,9 @@ pub struct NNDescentParams {
     pub max_depth: usize,
     /// Verbose output
     pub verbose: bool,
-    /// Whether early phases run on 8-bit codes (see [`progressive`]).
+    /// Precision of the early phases (see [`progressive`]).
     pub progressive: ProgressiveBuild,
-    /// Whether the (breadth-first) forest splits 8-bit codes (see
+    /// Whether the (breadth-first) forest splits codes (see
     /// [`CODE_TREE_MIN_DIM`]).
     pub code_trees: bool,
     /// Keep each point in about `candidate_cap_multiplier * max_candidates`
@@ -187,8 +193,9 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
 
     // A progressive build encodes first: its forest can split the codes.
     let code_started = Instant::now();
+    let sq4 = params.progressive == ProgressiveBuild::Sq4;
     let codes = progressive::code_kind(params.progressive, distance, n_points, dim, params.n_neighbors)
-        .map(|kind| progressive::CodePairs::encode(data, dim, kind));
+        .map(|kind| progressive::CodePairs::encode(data, dim, kind, sq4));
     let code_seconds = if codes.is_some() { code_started.elapsed().as_secs_f64() } else { 0.0 };
 
     let t_forest_start = Instant::now();
@@ -197,8 +204,8 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         println!("Building RP forest with {} trees...", params.n_trees);
     }
 
-    // The forest splits 8-bit codes: the progressive build's, or (from
-    // CODE_TREE_MIN_DIM features) codes encoded for it alone. Only leaves are
+    // The forest reuses the progressive build's codes. From CODE_TREE_MIN_DIM
+    // features even an exact build can use SQ8 for splits. Only leaves are
     // kept, so their splits need no data-space form.
     #[cfg(feature = "hybrid-forest")]
     let code_forest = match breadth_first_batch_width.filter(|_| params.code_trees) {
@@ -340,20 +347,24 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
     }
 
     let exact = FloatPairs { data, dim, distance };
+    let progressive_bits = codes.as_ref().map_or(0, |pairs| pairs.codes().bits);
+    let progressive_bytes = codes.as_ref().map_or(0, progressive::CodePairs::storage_bytes);
+    let mut approximate_width = 0;
     let mut approximate_iterations = 0;
     let mut rescore_seconds = 0.0;
     let t_init;
     let mut neighbor_graph = if let Some(codes) = codes {
-        // Leaf join and early iterations on 8-bit codes, with wider heaps.
-        let width = progressive::approximate_width(params.n_neighbors, n_points);
+        // Leaf join and early iterations on codes, with wider heaps.
+        let width = progressive::approximate_width(params.n_neighbors, n_points, sq4);
+        approximate_width = width;
         if params.verbose {
             println!(
-                "Progressive build: {:.1} MB of 8-bit codes in {:.2}s; heaps {} wide",
-                codes.storage_bytes() as f64 / 1e6,
+                "Progressive build: {:.1} MB of {progressive_bits}-bit codes in {:.2}s; heaps {} wide",
+                progressive_bytes as f64 / 1e6,
                 code_seconds,
                 width,
             );
-            println!("Initializing graph from {} leaves (sq8)...", leaf_array.len());
+            println!("Initializing graph from {} leaves (sq{progressive_bits})...", leaf_array.len());
         }
         let mut approximate = NeighborHeap::new(n_points, width);
         let t_init_start = Instant::now();
@@ -363,9 +374,18 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         t_init = t_init_start.elapsed();
         // Updates on the codes do not measure exact convergence: converging
         // on them only switches to exact distances.
-        while actual_iters < params.n_iters {
+        // On short rows exact joins are cheap enough to switch while there
+        // are still many new edges. A converged SQ4 graph leaves few such
+        // edges to recover neighbours lost at the approximate cutoff.
+        let limit = if sq4 && dim < progressive::MIN_DIMENSION {
+            params.n_iters.min(2)
+        } else {
+            params.n_iters
+        };
+        let label = if sq4 { " (sq4)" } else { " (sq8)" };
+        while actual_iters < limit {
             approximate_iterations += 1;
-            if iterate!(&mut approximate, &codes, " (sq8)") <= threshold {
+            if iterate!(&mut approximate, &codes, label) <= threshold {
                 break;
             }
         }
@@ -467,6 +487,9 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         emitted_updates,
         apply_imbalance,
         distinct_join_pairs,
+        progressive_bits,
+        progressive_bytes,
+        approximate_width,
         code_seconds,
         approximate_iterations,
         rescore_seconds,
@@ -1775,7 +1798,7 @@ mod tests {
     fn one_sided_updates_preserve_built_graphs() {
         let (n, dim, k) = (1500, 48, 10);
         let data = random_data(n, dim, 31);
-        for progressive in [ProgressiveBuild::Never, ProgressiveBuild::Always] {
+        for progressive in [ProgressiveBuild::Never, ProgressiveBuild::Always, ProgressiveBuild::Sq4] {
             for threads in [1, 4] {
                 rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
                     let build = |one_sided_updates| {
@@ -1787,7 +1810,7 @@ mod tests {
                         (graph, stats.approximate_iterations)
                     };
                     let ((two, approx), (one, _)) = (build(false), build(true));
-                    assert_eq!(approx > 0, matches!(progressive, ProgressiveBuild::Always));
+                    assert_eq!(approx > 0, progressive != ProgressiveBuild::Never);
                     assert_eq!(two.indices, one.indices);
                     assert_eq!(two.distances, one.distances);
                     assert_eq!(two.flags, one.flags);

@@ -3,35 +3,36 @@
 //! On data with many features most of a build's time goes into distance
 //! evaluations in the RP-tree leaf join and the first NN-descent iterations.
 //! Those phases only need to find roughly the right neighbours, so they can run
-//! on 8-bit codes ([`AffineCodes::encode_for_build`]) scored with integer dot
+//! on 8-bit or packed 4-bit codes scored with integer dot
 //! products (AVX-512 VNNI where available): each point acts as a query, with
 //! int8 weights and a 16-byte record ([`AffineCodes::row_queries`]), against
 //! the other points' code rows, four at a time. Code and weight rows are padded
 //! to whole 64-byte cache lines and start on one.
 //!
-//! The approximate phase keeps wider heaps ([`APPROX_WIDTH`] times
-//! `n_neighbors`): pairs compared on the codes are not compared again, so the
-//! true neighbours have to survive the approximate phase somewhere in the heap.
-//! Once the update count converges on the codes, every heap entry is re-scored
+//! Wider heaps keep extra candidates for exact rescoring, since pairs
+//! compared on the codes may never be visited again.
+//! At the precision switch, every heap entry is re-scored
 //! exactly ([`rescore`]), the heaps are cut to `n_neighbors`, and float
 //! NN-descent runs to convergence from there. The resulting graph has exact
 //! distances.
 
 use super::{CandidateSets, PairSource};
-use crate::distance::affine::{AffineCodes, AffineKind, RowQuery};
-use crate::distance::int_dot::{dot4_u8, dot_u8, AlignedBytes, Kernel, LINE};
+use crate::distance::affine::{AffineCodes, AffineKind, RowQuery, DEFAULT_SQ4_CLIP_QUANTILE};
+use crate::distance::int_dot::{dot4_u4, dot4_u8, dot_u4, dot_u8, AlignedBytes, Kernel, LINE};
 use crate::distance::Distance;
 use crate::heap::NeighborHeap;
 use rayon::prelude::*;
 
-/// Whether a build runs its early phases on 8-bit codes.
+/// Precision for the leaf join and early NN-descent iterations.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ProgressiveBuild {
-    /// From [`MIN_DIMENSION`] features up, for distances with a code form.
+    /// SQ8 from [`MIN_DIMENSION`] features up, for distances with a code form.
     #[default]
     Auto,
-    /// Whenever the distance has a code form.
+    /// SQ8 whenever the distance has a code form.
     Always,
+    /// Packed 4-bit codes for supported distances, followed by exact rescoring.
+    Sq4,
     /// Never: every distance is exact.
     Never,
 }
@@ -40,7 +41,7 @@ pub enum ProgressiveBuild {
 /// wider approximate heaps and the final re-score.
 pub const MIN_DIMENSION: usize = 512;
 
-/// Width of the approximate phase's heaps, relative to `n_neighbors`.
+/// Width of the SQ8 phase's heaps, relative to `n_neighbors`.
 pub const APPROX_WIDTH: f32 = 1.25;
 
 /// Code (and weight) rows of up to this many cache lines are requested whole
@@ -74,41 +75,52 @@ pub(crate) fn code_kind<D: Distance<f32>>(
     }
     match mode {
         ProgressiveBuild::Never => None,
-        ProgressiveBuild::Always => Some(kind),
+        ProgressiveBuild::Always | ProgressiveBuild::Sq4 => Some(kind),
         ProgressiveBuild::Auto => (dim >= MIN_DIMENSION).then_some(kind),
     }
 }
 
 /// Heap width of the approximate phase.
-pub(crate) fn approximate_width(n_neighbors: usize, n_points: usize) -> usize {
-    let wide = (APPROX_WIDTH * n_neighbors as f32).round() as usize;
+pub(crate) fn approximate_width(n_neighbors: usize, n_points: usize, sq4: bool) -> usize {
+    // SQ4 needs a few more slots near the cutoff. Keep the join candidate
+    // cap tied to the requested k so widening does not square the pair budget.
+    let wide = if sq4 {
+        n_neighbors + n_neighbors.div_ceil(3)
+    } else {
+        (APPROX_WIDTH * n_neighbors as f32).round() as usize
+    };
     wide.max(n_neighbors).min(n_points.saturating_sub(1).max(n_neighbors))
 }
 
-/// Approximate distances between points from their 8-bit codes: point `p`'s
-/// int8 weights against point `q`'s codes, `offset_p + scale_p <w_p, c_q>`
-/// (plus `q`'s code norm for squared euclidean distances), in the units of the
-/// exact distance's code form.
+/// Point p's signed weights against point q's unsigned codes. SQ4 and SQ8
+/// use the same score form, offset_p + scale_p * dot(w_p, c_q) + norm_q.
+/// The candidate term is zero for SQ8 dot distances.
 pub(crate) struct CodePairs {
     codes: AffineCodes,
     weights: AlignedBytes,
     records: Vec<RowQuery>,
-    stride: usize,
-    squared_euclidean: bool,
+    weight_stride: usize,
+    add_norm: bool,
     kernel: Kernel,
     prefetch_lines: usize,
+    weight_lines: usize,
 }
 
 impl CodePairs {
     /// Encode `data` (`dim` values per row).
-    pub(crate) fn encode(data: &[f32], dim: usize, kind: AffineKind) -> Self {
-        let codes = AffineCodes::encode_for_build(data, dim, kind);
+    pub(crate) fn encode(data: &[f32], dim: usize, kind: AffineKind, sq4: bool) -> Self {
+        let codes = if sq4 {
+            AffineCodes::encode_bits(data, dim, kind, 4, Some(DEFAULT_SQ4_CLIP_QUANTILE))
+        } else {
+            AffineCodes::encode_for_build(data, dim, kind)
+        };
         let (weights, records) = codes.row_queries(data);
         let stride = codes.stride();
         Self {
             kernel: codes.kernel(),
-            stride,
-            squared_euclidean: kind == AffineKind::SquaredEuclidean,
+            weight_stride: codes.weight_stride(),
+            weight_lines: prefetch_lines(codes.weight_stride()),
+            add_norm: sq4 || kind == AffineKind::SquaredEuclidean,
             prefetch_lines: prefetch_lines(stride),
             codes,
             weights,
@@ -128,14 +140,14 @@ impl CodePairs {
 
     #[inline(always)]
     fn weights(&self, point: i32) -> &[i8] {
-        let start = point as usize * self.stride;
-        &self.weights.as_i8_slice()[start..start + self.stride]
+        let start = point as usize * self.weight_stride;
+        &self.weights.as_i8_slice()[start..start + self.weight_stride]
     }
 
     #[inline(always)]
     fn finish(&self, record: &RowQuery, dot: i32, neighbor: i32) -> f32 {
         let distance = record.offset + record.scale * dot as f32;
-        if self.squared_euclidean {
+        if self.add_norm {
             distance + self.records[neighbor as usize].norm
         } else {
             distance
@@ -154,10 +166,12 @@ impl CodePairs {
             }
             let index = point as usize;
             let codes = self.codes.row(point).as_ptr() as *const i8;
-            let weights = self.weights.as_slice().as_ptr().add(index * self.stride) as *const i8;
+            let weights = self.weights.as_slice().as_ptr().add(index * self.weight_stride) as *const i8;
             for line in 0..self.prefetch_lines {
                 _mm_prefetch(codes.add(line * LINE), _MM_HINT_T0);
-                if with_weights {
+            }
+            if with_weights {
+                for line in 0..self.weight_lines {
                     _mm_prefetch(weights.add(line * LINE), _MM_HINT_T0);
                 }
             }
@@ -173,12 +187,25 @@ impl PairSource for CodePairs {
     fn distances(&self, point: i32, candidates: &[i32], skip_self: bool, mut apply: impl FnMut(usize, i32, f32)) {
         let weights = self.weights(point);
         let record = self.records[point as usize];
+        let dot_one = |neighbor| {
+            let row = self.codes.row(neighbor);
+            if self.codes.bits == 4 {
+                dot_u4(self.kernel, row, weights)
+            } else {
+                dot_u8(self.kernel, row, weights)
+            }
+        };
         let valid = |neighbor: i32| neighbor >= 0 && (!skip_self || neighbor != point);
         let mut offset = 0;
         while offset + 4 <= candidates.len() {
             let group = [candidates[offset], candidates[offset + 1], candidates[offset + 2], candidates[offset + 3]];
             if group.iter().all(|&neighbor| valid(neighbor)) {
-                let dots = dot4_u8(self.kernel, group.map(|neighbor| self.codes.row(neighbor)), weights);
+                let rows = group.map(|neighbor| self.codes.row(neighbor));
+                let dots = if self.codes.bits == 4 {
+                    dot4_u4(self.kernel, rows, weights)
+                } else {
+                    dot4_u8(self.kernel, rows, weights)
+                };
                 for slot in 0..4 {
                     apply(offset + slot, group[slot], self.finish(&record, dots[slot], group[slot]));
                 }
@@ -186,7 +213,7 @@ impl PairSource for CodePairs {
             } else {
                 let neighbor = group[0];
                 if valid(neighbor) {
-                    let dot = dot_u8(self.kernel, self.codes.row(neighbor), weights);
+                    let dot = dot_one(neighbor);
                     apply(offset, neighbor, self.finish(&record, dot, neighbor));
                 }
                 offset += 1;
@@ -194,7 +221,7 @@ impl PairSource for CodePairs {
         }
         for (slot, &neighbor) in candidates.iter().enumerate().skip(offset) {
             if valid(neighbor) {
-                let dot = dot_u8(self.kernel, self.codes.row(neighbor), weights);
+                let dot = dot_one(neighbor);
                 apply(slot, neighbor, self.finish(&record, dot, neighbor));
             }
         }
@@ -308,6 +335,27 @@ mod tests {
     }
 
     #[test]
+    fn sq4_four_way_joins_match_single_scores_with_skips_and_tails() {
+        let (n, dim) = (80, 257);
+        let data = clustered(n, dim, 99);
+        let candidates = [1, 7, -1, 2, 3, 4, 5, 6, 8, 9];
+        for kind in [AffineKind::SquaredEuclidean, AffineKind::Dot] {
+            let pairs = CodePairs::encode(&data, dim, kind, true);
+            let mut slots = Vec::new();
+            pairs.distances(7, &candidates, true, |slot, q, score| {
+                assert_eq!(q, candidates[slot]);
+                pairs.distances(7, &[q], true, |_, _, single| {
+                    assert_eq!(score.to_bits(), single.to_bits());
+                });
+                slots.push(slot);
+            });
+            assert_eq!(slots, [0, 3, 4, 5, 6, 7, 8, 9]);
+        }
+        assert_eq!(approximate_width(30, 100, true), 40);
+        assert_eq!(approximate_width(30, 33, true), 32);
+    }
+
+    #[test]
     fn code_pairs_approximate_exact_distances() {
         let (n, dim) = (600, 96);
         let mut data = clustered(n, dim, 3);
@@ -318,7 +366,7 @@ mod tests {
                     row.iter_mut().for_each(|x| *x /= norm);
                 }
             }
-            let pairs = CodePairs::encode(&data, dim, kind);
+            let pairs = CodePairs::encode(&data, dim, kind, false);
             let candidates: Vec<i32> = (0..n as i32).collect();
             let mut worst = 0.0f32;
             let mut scale = 0.0f32;

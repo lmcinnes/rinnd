@@ -940,8 +940,8 @@ impl<'a> NNDescentBuilder<'a> {
         self
     }
 
-    /// Set whether the leaf join and first iterations run on 8-bit codes
-    /// (default: from 512 features up, for euclidean and dot-ordered
+    /// Select the precision of the leaf join and early iterations
+    /// (default: SQ8 from 512 features up, for euclidean and dot-ordered
     /// distances; see [`crate::nndescent::progressive`]).
     pub fn progressive_build(mut self, mode: ProgressiveBuild) -> Self {
         self.progressive = mode;
@@ -954,7 +954,7 @@ impl<'a> NNDescentBuilder<'a> {
         self
     }
 
-    /// Whether the breadth-first forest splits 8-bit codes rather than the
+    /// Whether the breadth-first forest splits affine codes rather than the
     /// data, in progressive builds and from
     /// [`crate::nndescent::CODE_TREE_MIN_DIM`] features (default true).
     #[doc(hidden)]

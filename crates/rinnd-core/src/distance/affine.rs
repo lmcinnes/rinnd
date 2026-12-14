@@ -466,17 +466,89 @@ impl AffineCodes {
         }
     }
 
-    /// Each coded row of `data` (`dim` values per row) prepared as a query
-    /// against these 8-bit codes, as [`Self::prepare_query`] prepares one, after
+    /// Signed weights use one plane per nibble, each as wide as a padded row.
+    pub(crate) fn weight_stride(&self) -> usize {
+        if self.bits == 4 { 2 * self.stride } else { self.stride }
+    }
+
+    fn weight_position(&self, feature: usize) -> usize {
+        if self.bits == 4 {
+            (feature & 1) * self.stride + (feature >> 1)
+        } else {
+            feature
+        }
+    }
+
+    /// Center both endpoints on the decoded per-feature mean m. For a pair
+    /// p,q, only the candidate q is coarsely quantized (q_hat = q + e).
+    /// Using p - m as the query removes the shared mean from the dot-product
+    /// error. Store a correction for the component of e along q - m, since
+    /// nearby queries are correlated with q. This adds no work per pair.
+    fn row_queries_sq4(&self, data: &[f32]) -> (AlignedBytes, Vec<RowQuery>) {
+        use rayon::prelude::*;
+        let width = self.weight_stride();
+        let center: Vec<f32> = (0..self.dim).map(|j| {
+            self.offsets[j] + self.scales[j] * self.means[self.weight_position(j)]
+        }).collect();
+        let mut weights = AlignedBytes::zeroed(self.n_rows * width);
+        let mut records = vec![RowQuery::default(); self.n_rows];
+        // Model the query as halfway from the center to the candidate.
+        // The residual dot error is then (p - (m + q)/2) · e. This is a
+        // ranking heuristic only. Final distances use the original rows.
+        const BETA: f32 = 0.5;
+        weights.as_mut_i8_slice().par_chunks_mut(width)
+            .zip(data.par_chunks_exact(self.dim))
+            .zip(records.par_iter_mut())
+            .enumerate()
+            .with_min_len(256)
+            .for_each_init(|| vec![0.0f32; width], |u, (index, ((weights, row), record))| {
+                let codes = self.row(index as i32);
+                let l2 = self.kind == AffineKind::SquaredEuclidean;
+                let mut max_abs = 0.0f32;
+                let (mut norm, mut base, mut error) = (0.0, 0.0, 0.0);
+                for j in 0..self.dim {
+                    let x = row[j];
+                    let delta = x - center[j];
+                    let code = (codes[j >> 1] >> (4 * (j & 1))) & 15;
+                    let decoded = self.offsets[j] + self.scales[j] * f32::from(code);
+                    let weight = delta * self.scales[j];
+                    u[self.weight_position(j)] = weight;
+                    max_abs = max_abs.max(weight.abs());
+                    error += delta * (decoded - x);
+                    if l2 {
+                        norm += delta * delta;
+                        base += delta * (self.offsets[j] - center[j]);
+                    } else {
+                        norm -= center[j] * x;
+                        base += delta * self.offsets[j];
+                    }
+                }
+                let step = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
+                let correction = round_weights_i8(u, step, &self.means, weights);
+                let factor = if l2 { 2.0 } else { 1.0 };
+                *record = RowQuery {
+                    norm: norm + factor * BETA * error,
+                    offset: (if l2 { norm } else { 1.0 }) + factor * (correction - base),
+                    scale: -factor * step,
+                    _pad: 0.0,
+                };
+            });
+        (weights, records)
+    }
+
+    /// Prepare the rows of `data` once for all construction joins. SQ4 uses
+    /// centered queries. SQ8 follows [`Self::prepare_query`] after
     /// clamping it to the code range (an out-of-range value would otherwise set
     /// the int8 step and round every other weight of the row to zero). Returns
-    /// the int8 weights, in rows of [`Self::stride`] bytes, and a record per row
-    /// that also holds the row's code norm, so that the distance between rows
+    /// the int8 weights, in rows of [`Self::weight_stride`] bytes, and a record per row
+    /// that holds the candidate term, so that the distance between rows
     /// `p` and `q` is `offset_p + scale_p <w_p, c_q> + norm_q`.
     pub(crate) fn row_queries(&self, data: &[f32]) -> (AlignedBytes, Vec<RowQuery>) {
         use rayon::prelude::*;
-        assert_eq!(self.bits, 8, "row queries need 8-bit codes");
         assert_eq!(data.len(), self.n_rows * self.dim);
+        if self.bits == 4 {
+            return self.row_queries_sq4(data);
+        }
         let (dim, stride) = (self.dim, self.stride);
         let high: Vec<f32> = self
             .offsets
@@ -582,14 +654,13 @@ impl AffineCodes {
     /// Transform `query` (in the coded space) into `out`.
     pub fn prepare_query(&self, query: &[f32], out: &mut AffineQuery) {
         assert_eq!(query.len(), self.dim);
-        let halves = if self.bits == 8 { 1 } else { 2 };
-        let width = halves * self.stride;
+        let width = self.weight_stride();
         out.u.clear();
         out.u.resize(width, 0.0);
         let mut total = 0.0f32;
         let mut query_norm2 = 0.0f32;
         for (j, &q) in query.iter().enumerate() {
-            let position = if self.bits == 8 { j } else { (j & 1) * self.stride + (j >> 1) };
+            let position = self.weight_position(j);
             let (offset, scale) = (self.offsets[j], self.scales[j]);
             match self.kind {
                 AffineKind::SquaredEuclidean => {
@@ -994,13 +1065,13 @@ fn outlier_clipped_ranges(data: &[f32], row_stride: usize, dim: usize) -> (Vec<f
     (low, high)
 }
 
-/// A row prepared as a query against 8-bit codes (see
+/// A row prepared as a query against affine codes (see
 /// [`AffineCodes::row_queries`]): one aligned 16-byte record, so a distance
 /// reads a single cache line of scalars per row.
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C, align(16))]
 pub(crate) struct RowQuery {
-    /// `|scale * c|^2` of the row's codes (squared euclidean codes only).
+    /// Candidate term (SQ8 code norm or SQ4 centered correction).
     pub norm: f32,
     pub offset: f32,
     pub scale: f32,
@@ -1334,6 +1405,49 @@ mod tests {
             AffineKind::Mips { norm2 } => {
                 query.iter().map(|q| q * q).sum::<f32>() + norm2
                     - 2.0 * row.iter().zip(query).map(|(x, q)| x * q).sum::<f32>()
+            }
+        }
+    }
+
+    #[test]
+    fn sq4_build_scores_match_centered_residual_formula() {
+        for dim in [1, 15, 128, 129, 769] {
+            let mut data = sample(101, dim, 871);
+            for row in data.chunks_exact_mut(dim) {
+                row[0] = 0.25; // Constant column, including the all-constant case.
+            }
+            for kind in [AffineKind::Dot, AffineKind::SquaredEuclidean] {
+                let codes = AffineCodes::encode_bits(&data, dim, kind, 4, Some(0.01));
+                let (weights, records) = codes.row_queries(&data);
+                let stride = codes.stride();
+                assert_eq!(weights.len(), 2 * stride * records.len());
+                let factor = if kind == AffineKind::Dot { 1.0 } else { 2.0 };
+                let row = |i: usize| &data[i * dim..(i + 1) * dim];
+                for p in [0, 3, 100] {
+                    let w = &weights.as_i8_slice()[p * 2 * stride..(p + 1) * 2 * stride];
+                    assert!(w[dim.div_ceil(2)..stride].iter().all(|&v| v == 0));
+                    assert!(w[stride + dim / 2..].iter().all(|&v| v == 0));
+                    for q in [4, 5, 6, 7] {
+                        let candidate = codes.row(q as i32);
+                        let dot = dot_u4(codes.kernel(), candidate, w);
+                        let r = records[p];
+                        let score = r.offset + r.scale * dot as f32 + records[q].norm;
+                        // Independent scalar reconstruction, including the int8 rounding error.
+                        let mut expected = exact(kind, row(q), row(p));
+                        for j in 0..dim {
+                            let pos = (j % 2) * stride + j / 2;
+                            let c = f32::from((candidate[j / 2] >> (4 * (j % 2))) & 15);
+                            let scale = codes.scales[j];
+                            let mean = codes.means[pos];
+                            let m = codes.offsets[j] + scale * mean;
+                            let e = codes.offsets[j] + scale * c - row(q)[j];
+                            let rounding = (-r.scale / factor) * f32::from(w[pos]) - (row(p)[j] - m) * scale;
+                            expected -= factor * ((row(p)[j] - 0.5 * (m + row(q)[j])) * e + rounding * (c - mean));
+                        }
+                        assert!((score - expected).abs() < 2e-4 * (1.0 + expected.abs()),
+                            "{kind:?}, dim {dim}: {score} vs {expected}");
+                    }
+                }
             }
         }
     }

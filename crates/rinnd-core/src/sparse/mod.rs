@@ -1,0 +1,11 @@
+//! Sparse (CSR) input: storage, distances, random projection trees and the
+//! sparse NN-descent index.
+//!
+//! The dense core is built around contiguous `f32` rows (SIMD kernels,
+//! 8-bit codes, tiled leaves), so sparse data takes a separate path that
+//! reuses NN-descent's local join and update machinery, the search graph
+//! construction, and greedy search through distance callbacks.
+
+pub mod csr;
+
+pub use csr::{CsrError, CsrIndex, CsrMatrix, SparseRow};

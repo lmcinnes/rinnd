@@ -42,7 +42,7 @@ macro_rules! le_scalar {
     )*};
 }
 
-le_scalar!(f32, i32, i8);
+le_scalar!(f32, i32, i8, u32, u64);
 
 /// Serialize `values` as one byte string.
 pub fn serialize<T: LeScalar, V: AsRef<[T]> + ?Sized, S: Serializer>(

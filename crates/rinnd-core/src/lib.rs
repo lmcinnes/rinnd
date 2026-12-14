@@ -47,6 +47,7 @@ pub mod search;
 #[cfg(feature = "serde")]
 #[doc(hidden)]
 pub mod serde_le;
+pub mod sparse;
 pub mod tree;
 pub mod visited;
 

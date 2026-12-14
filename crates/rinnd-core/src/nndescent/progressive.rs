@@ -352,6 +352,9 @@ pub(crate) fn leaf_order(leaves: &[Vec<i32>], n_points: usize) -> Vec<u32> {
     for &point in leaves.iter().flatten() {
         if point >= 0 && !std::mem::replace(&mut seen[point as usize], true) {
             order.push(point as u32);
+            if order.len() == n_points {
+                return order;
+            }
         }
     }
     order.extend((0..n_points as u32).filter(|&point| !seen[point as usize]));
@@ -433,6 +436,15 @@ mod tests {
             data.extend((0..dim).map(|t| centres[centre * dim + t] + rng.next_float() - 0.5));
         }
         data
+    }
+
+    #[test]
+    fn rescore_order_visits_each_row_once_even_with_incomplete_leaves() {
+        let mut leaves = vec![vec![3, -1, 0], vec![0, 1, 3]];
+        assert_eq!(leaf_order(&leaves, 5), [3, 0, 1, 2, 4]);
+        leaves.extend([vec![4, 3, 2], vec![3, 2, 0]]);
+        assert_eq!(leaf_order(&leaves, 5), [3, 0, 1, 4, 2]);
+        assert!(leaf_order(&[], 0).is_empty());
     }
 
     #[test]

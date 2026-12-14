@@ -1323,12 +1323,15 @@ impl<'a> NNDescentBuilder<'a> {
         neighbor_heap.sort_all();
         let sort_seconds = sort_start.elapsed().as_secs_f64();
 
-        // Apply distance correction to stored distances if needed
+        // Keep the original proxy distances for pruning only when the public
+        // graph needs corrected distances. Move the buffer in either case.
         let distance_correction_start = Instant::now();
-        let neighbor_distances = if let Some(corr) = correction {
-            neighbor_heap.distances.iter().map(|&d| corr(d)).collect()
+        drop(neighbor_heap.flags);
+        let (neighbor_distances, construction_distances) = if let Some(corr) = correction {
+            let public = neighbor_heap.distances.iter().map(|&d| corr(d)).collect();
+            (public, Some(neighbor_heap.distances))
         } else {
-            neighbor_heap.distances.clone()
+            (neighbor_heap.distances, None)
         };
         let distance_correction_seconds = distance_correction_start.elapsed().as_secs_f64();
 
@@ -1344,8 +1347,6 @@ impl<'a> NNDescentBuilder<'a> {
             raw_graph_seconds,
             total_seconds: build_start.elapsed().as_secs_f64(),
         };
-
-        let construction_distances = correction.map(|_| neighbor_heap.distances.clone());
 
         NNDescentIndex {
             data: self.data.into_owned(),
@@ -1406,6 +1407,29 @@ mod tests {
 
         assert_eq!(index.n_points, n);
         assert_eq!(index.dim, dim);
+    }
+
+    #[test]
+    fn deferred_pruning_uses_original_distances_before_and_after_correction() {
+        let data = create_test_data(300, 17);
+        let builder = || NNDescentBuilder::new(&data, 300, 17)
+            .n_neighbors(15).n_trees(3).random_seed(47);
+        let mut raw = builder().build_unprepared_with_distance(SquaredEuclidean, None);
+        let mut corrected = builder().build_unprepared_with_distance(SquaredEuclidean, Some(f32::sqrt));
+        assert!(raw.construction_distances.is_none());
+        assert_eq!(raw.neighbor_indices, corrected.neighbor_indices);
+        let proxy = corrected.construction_distances.as_ref().unwrap();
+        assert_eq!(proxy.len(), raw.neighbor_distances.len());
+        for ((&d, &p), &public) in raw.neighbor_distances.iter().zip(proxy).zip(&corrected.neighbor_distances) {
+            assert_eq!(d.to_bits(), p.to_bits());
+            assert_eq!(d.sqrt().to_bits(), public.to_bits());
+        }
+        raw.prepare();
+        corrected.prepare();
+        assert!(corrected.construction_distances.is_none());
+        assert_eq!(raw.search_graph.indptr, corrected.search_graph.indptr);
+        assert_eq!(raw.search_graph.indices, corrected.search_graph.indices);
+        assert_eq!(raw.min_distance.to_bits(), corrected.min_distance.to_bits());
     }
 
     #[cfg(feature = "bench-internals")]

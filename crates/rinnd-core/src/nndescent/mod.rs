@@ -406,17 +406,17 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
             candidate_seconds.push(t_cand_start.elapsed().as_secs_f64());
             candidate_phases.push(phases);
 
-            join_pairs.push(candidates.join_pairs());
             #[cfg(feature = "bench-internals")]
             if std::env::var("RINND_DISTINCT_PAIRS").is_ok_and(|v| v == "1") {
                 distinct_join_pairs.push(candidates.distinct_join_pairs());
             }
 
             let t_upd_start = Instant::now();
-            let (n_changes, generation_seconds, application_seconds, emitted, imbalance) =
+            let (n_changes, generation_seconds, application_seconds, load) =
                 update_iteration_counted($graph, &candidates, $source, params.one_sided_updates);
-            emitted_updates.push(emitted);
-            apply_imbalance.push(imbalance);
+            join_pairs.push(load.pairs);
+            emitted_updates.push(load.emitted);
+            apply_imbalance.push(load.imbalance());
             update_seconds.push(t_upd_start.elapsed().as_secs_f64());
             update_generation_seconds.push(generation_seconds);
             update_application_seconds.push(application_seconds);
@@ -462,6 +462,10 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         initialize_from_leaves_source(
             &mut approximate, &leaf_array, params.leaf_size, &codes, params.one_sided_updates,
         );
+        // Rescoring only needs the first visit to each vertex. Keep that
+        // permutation instead of all trees throughout the code iterations.
+        let rescore_order = progressive::leaf_order(&leaf_array, n_points);
+        drop(leaf_array);
         t_init = t_init_start.elapsed();
         // Updates on the codes do not measure exact convergence: converging
         // on them only switches to exact distances.
@@ -495,6 +499,12 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
             }
         }
         drop(codes);
+        // The exact phase starts with a fresh workspace. Free the old one
+        // before allocating the exact heap alongside the approximate heap.
+        #[cfg(feature = "candidate-workspace")]
+        {
+            candidate_workspace = candidates::CandidateWorkspace::default();
+        }
         if switch_early && !sq4 {
             // With single-pass sampling the early SQ8 handoff leaves many
             // new edges. Refine them against a half-width sample on floats.
@@ -525,17 +535,12 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
             &approximate,
             &exact,
             params.n_neighbors,
-            &progressive::leaf_order(&leaf_array, n_points),
+            &rescore_order,
             refresh_count,
         );
         rescore_seconds = started.elapsed().as_secs_f64();
         if params.verbose {
             println!("Re-scored with exact distances in {:.2}s", rescore_seconds);
-        }
-        // The exact graph is new: start the candidate workspace afresh.
-        #[cfg(feature = "candidate-workspace")]
-        {
-            candidate_workspace = candidates::CandidateWorkspace::default();
         }
         graph
     } else {
@@ -547,6 +552,7 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         initialize_from_leaves(
             &mut graph, &leaf_array, data, dim, distance, params.leaf_size, params.one_sided_updates,
         );
+        drop(leaf_array);
         t_init = t_init_start.elapsed();
         graph
     };
@@ -1294,31 +1300,40 @@ pub(crate) fn update_iteration_source<S: PairSource>(
 ) -> (usize, f64, f64) {
     #[cfg(feature = "packed-updates")]
     if CandidateRefUpdate::supports(UPDATE_BLOCK_SIZE, candidates.max_candidates) {
-        return update_iteration_observed_source::<S, CandidateRefUpdate>(graph, candidates, source, false, |_, _| {});
+        return update_iteration_observed_source::<S, CandidateRefUpdate>(graph, candidates, source, false, |_, _, _| {});
     }
-    update_iteration_observed_source::<S, PotentialUpdate>(graph, candidates, source, false, |_, _| {})
+    update_iteration_observed_source::<S, PotentialUpdate>(graph, candidates, source, false, |_, _, _| {})
 }
 
-/// [`update_iteration_source`] that also returns the number of update records
+#[derive(Default)]
+struct UpdateLoad {
+    pairs: usize,
+    emitted: usize,
+    max_sum: usize,
+    mean_sum: f64,
+}
+
+impl UpdateLoad {
+    fn imbalance(&self) -> f64 {
+        if self.mean_sum > 0.0 { self.max_sum as f64 / self.mean_sum } else { 1.0 }
+    }
+}
+
+/// [`update_iteration_source`] that also returns pair counts, the number of update records
 /// written to destination buckets and the application load imbalance (summed
 /// over rounds, the largest owner's records over the mean owner's: 1 is
 /// perfectly balanced, the thread count fully serial), optionally sending updates only to the
 /// endpoints whose heaps can take them (`one_sided`; ignored by the packed
 /// record format).
-pub(crate) fn update_iteration_counted<S: PairSource>(
+fn update_iteration_counted<S: PairSource>(
     graph: &mut NeighborHeap,
     candidates: &CandidateSets,
     source: &S,
     one_sided: bool,
-) -> (usize, f64, f64, usize, f64) {
-    #[derive(Default)]
-    struct Load {
-        emitted: usize,
-        max_sum: usize,
-        mean_sum: f64,
-    }
-    fn count<Record>(load: &mut Load) -> impl FnMut(&[Vec<Vec<Record>>], usize) + '_ {
-        move |buckets, _| {
+) -> (usize, f64, f64, UpdateLoad) {
+    fn count<Record>(load: &mut UpdateLoad) -> impl FnMut(&[Vec<Vec<Record>>], usize, usize) + '_ {
+        move |buckets, _, pairs| {
+            load.pairs += pairs;
             let n_owners = buckets.first().map_or(0, Vec::len);
             let per_owner = (0..n_owners).map(|owner| buckets.iter().map(|producer| producer[owner].len()).sum::<usize>());
             let (total, max) = per_owner.fold((0, 0), |(total, max), records| (total + records, max.max(records)));
@@ -1327,19 +1342,18 @@ pub(crate) fn update_iteration_counted<S: PairSource>(
             load.mean_sum += total as f64 / n_owners.max(1) as f64;
         }
     }
-    let mut load = Load::default();
-    let imbalance = |load: &Load| if load.mean_sum > 0.0 { load.max_sum as f64 / load.mean_sum } else { 1.0 };
+    let mut load = UpdateLoad::default();
     #[cfg(feature = "packed-updates")]
     if CandidateRefUpdate::supports(UPDATE_BLOCK_SIZE, candidates.max_candidates) {
         let (changes, generation, application) = update_iteration_observed_source::<S, CandidateRefUpdate>(
             graph, candidates, source, one_sided, count(&mut load),
         );
-        return (changes, generation, application, load.emitted, imbalance(&load));
+        return (changes, generation, application, load);
     }
     let (changes, generation, application) = update_iteration_observed_source::<S, PotentialUpdate>(
         graph, candidates, source, one_sided, count(&mut load),
     );
-    (changes, generation, application, load.emitted, imbalance(&load))
+    (changes, generation, application, load)
 }
 
 #[allow(dead_code)]
@@ -1360,9 +1374,12 @@ fn update_iteration_observed<D: Distance<f32> + Sync, Record: UpdateRecord>(
     data: &[f32],
     dim: usize,
     distance: &D,
-    observe: impl FnMut(&[Vec<Vec<Record>>], usize),
+    mut observe: impl FnMut(&[Vec<Vec<Record>>], usize),
 ) -> (usize, f64, f64) {
-    update_iteration_observed_source::<_, Record>(graph, candidates, &FloatPairs { data, dim, distance }, false, observe)
+    update_iteration_observed_source::<_, Record>(
+        graph, candidates, &FloatPairs { data, dim, distance }, false,
+        |buckets, start, _| observe(buckets, start),
+    )
 }
 
 fn update_iteration_observed_source<S: PairSource, Record: UpdateRecord>(
@@ -1370,7 +1387,7 @@ fn update_iteration_observed_source<S: PairSource, Record: UpdateRecord>(
     candidates: &CandidateSets,
     source: &S,
     one_sided: bool,
-    observe: impl FnMut(&[Vec<Vec<Record>>], usize),
+    observe: impl FnMut(&[Vec<Vec<Record>>], usize, usize),
 ) -> (usize, f64, f64) {
     let ownership = Ownership::from_env(graph.n_points, rayon::current_num_threads());
     update_iteration_owned::<S, Record>(graph, candidates, source, one_sided, ownership, observe)
@@ -1382,7 +1399,7 @@ fn update_iteration_owned<S: PairSource, Record: UpdateRecord>(
     source: &S,
     one_sided: bool,
     ownership: Ownership,
-    mut observe: impl FnMut(&[Vec<Vec<Record>>], usize),
+    mut observe: impl FnMut(&[Vec<Vec<Record>>], usize, usize),
 ) -> (usize, f64, f64) {
     use std::time::Instant;
 
@@ -1448,16 +1465,29 @@ fn update_iteration_owned<S: PairSource, Record: UpdateRecord>(
 
         // Generate updates and bucket by destination vertex block
         let generation_started = Instant::now();
-        thread_buckets.par_iter_mut().enumerate().for_each(|(t, local_buckets)| {
+        let pairs = thread_buckets.par_iter_mut().enumerate().map(|(t, local_buckets)| {
             let row_start = block_start + t * rows_per_thread;
             let row_end = (row_start + rows_per_thread).min(block_end);
+            let mut pairs = 0usize;
 
             for i in row_start..row_end {
+                // Count while these lists are hot. Heaps can have holes.
+                // In sparse rounds most hubs have no work, including some
+                // with one new entry but no old partners.
+                let new_cands = candidates.get_new(i);
+                let new = new_cands.iter().filter(|&&id| id >= 0).count();
+                if new == 0 {
+                    continue;
+                }
+                let old_cands = candidates.get_old(i);
+                let old = old_cands.iter().filter(|&&id| id >= 0).count();
+                if new == 1 && old == 0 {
+                    continue;
+                }
+                pairs += new * (new - 1) / 2 + new * old;
                 if i + 1 < row_end {
                     source.prefetch_hub(candidates, i + 1, graph);
                 }
-                let new_cands = candidates.get_new(i);
-                let old_cands = candidates.get_old(i);
 
                 let mut emit = |j: usize, p: i32, thresh_p: f32, slot: usize, neighbor: i32, is_old: bool, value: f32| {
                     let thresh_q = graph.max_distance(neighbor as usize);
@@ -1497,10 +1527,11 @@ fn update_iteration_owned<S: PairSource, Record: UpdateRecord>(
                     }
                 }
             }
-        });
+            pairs
+        }).sum::<usize>();
 
         generation_seconds += generation_started.elapsed().as_secs_f64();
-        observe(&thread_buckets, block_start);
+        observe(&thread_buckets, block_start, pairs);
 
         // Apply updates - each thread only reads buckets destined for the vertices it owns
         let thread_buckets_apply = &thread_buckets;
@@ -1783,11 +1814,13 @@ mod tests {
                     assert_eq!(changes, expected_changes);
                     assert_same_heap(&wide, &expected);
                     let mut directed = initial.clone();
+                    let mut pairs = 0;
                     let changes = update_iteration_observed_source::<_, PotentialUpdate>(
                         &mut directed, &candidates,
                         &FloatPairs { data: &data, dim: dimension, distance: &SquaredEuclidean },
-                        true, |_, _| {},
+                        true, |_, _, count| pairs += count,
                     ).0;
+                    assert_eq!(pairs, candidates.join_pairs());
                     assert_eq!(changes, expected_changes);
                     assert_same_heap(&directed, &expected);
                     if CandidateRefUpdate::supports(UPDATE_BLOCK_SIZE, width) {
@@ -1992,18 +2025,20 @@ mod tests {
                     let candidates = CandidateSets::build_from_graph(&mut two_sided, k, &mut FastRng::new(seed));
                     let same = CandidateSets::build_from_graph(&mut one_sided, k, &mut FastRng::new(seed));
                     assert_eq!(candidates.new_indices, same.new_indices);
-                    let (changes, _, _, emitted, _) = update_iteration_counted(&mut two_sided, &candidates, &pairs, false);
-                    let (one_changes, _, _, one_emitted, _) = update_iteration_counted(&mut one_sided, &candidates, &pairs, true);
+                    let (changes, _, _, load) = update_iteration_counted(&mut two_sided, &candidates, &pairs, false);
+                    let (one_changes, _, _, directed) = update_iteration_counted(&mut one_sided, &candidates, &pairs, true);
+                    assert_eq!(load.pairs, candidates.join_pairs());
+                    assert_eq!(load.pairs, directed.pairs);
                     assert_eq!(two_sided.indices, one_sided.indices);
                     assert_eq!(two_sided.distances, one_sided.distances);
                     assert_eq!(two_sided.flags, one_sided.flags);
                     assert_eq!(changes, one_changes);
-                    assert!(one_emitted <= emitted);
+                    assert!(directed.emitted <= load.emitted);
                     // Packed records reconstruct both endpoints from candidate slots.
                     if cfg!(feature = "packed-updates") {
-                        assert_eq!(one_emitted, emitted);
+                        assert_eq!(directed.emitted, load.emitted);
                     } else if changes > 0 {
-                        assert!(one_emitted < emitted);
+                        assert!(directed.emitted < load.emitted);
                     }
                 }
             });
@@ -2106,7 +2141,7 @@ mod tests {
                     for ((graph, ownership), changes) in graphs.iter_mut().zip(owners).zip(&mut changes) {
                         let candidates = CandidateSets::build_from_graph(graph, k, &mut FastRng::new(seed));
                         *changes = update_iteration_owned::<_, PotentialUpdate>(
-                            graph, &candidates, &pairs, true, ownership, |_, _| {},
+                            graph, &candidates, &pairs, true, ownership, |_, _, _| {},
                         ).0;
                     }
                     assert_eq!(changes[0], changes[1]);

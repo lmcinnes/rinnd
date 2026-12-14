@@ -12,10 +12,13 @@ from sq8_schedule import order
 FIELDS = ("comparisons", "hub_pairs", "pairs", "offers", "distinct_offers", "already_present")
 LISTS = tuple(f"{kind}_{stat}" for kind in ("new", "union")
               for stat in ("covered", "incidences", "squares", "maximum"))
-PRIORS = ("degree", "newdegree", "front", "square", "sparse", "frozen", "online", "full", "traffic",
+WEIGHTED = ("radius", "sketch", "repeat", "combined")
+ROUTES = (*WEIGHTED, "mutual", "external", "support", "redundant", "breadth", "avoid", "prefer")
+PRIORS = (*ROUTES, "degree", "newdegree", "front", "square", "sparse", "frozen", "online", "full", "traffic",
           "direction", "near", "margin", "bridge", "stalled", "moving", "taper", "fresh", "quiet")
 COVERAGE = ("id", "degree", "hubs", "lists", "present", "possible", "covered", "visits")
 MASKS = ("present_bits", "possible_bits", "covered_bits")
+PROBES = ("sample_degree", "radius", "repeat", "redundant", "reachable", "alternatives")
 
 
 def settings(arm):
@@ -38,6 +41,12 @@ def settings(arm):
             raise ValueError("combine one heap policy with a filter or width")
         return combined
     method, level, rounds = arm.split("-")
+    if method in ROUTES:
+        minimum = 1 if method in WEIGHTED else 0
+        if not minimum <= int(level) <= 100 or int(rounds) < 1:
+            raise ValueError(arm)
+        return dict(RINND_RANK=method, RINND_RANK_SCALE="2", RINND_RANK_ROUNDS=rounds,
+                    RINND_ROUTE_LEVEL=level)
     if method == "width":
         if not 1 <= int(level) < 30 or int(rounds) < 1:
             raise ValueError(arm)
@@ -80,7 +89,10 @@ def audit(stderr, rounds, weighted=False):
 def coverage(stderr, sample):
     records = []
     paths = []
+    probes = []
     for line in stderr.splitlines():
+        if line.startswith("ROUTES "):
+            probes.append(tuple(map(int, line.split()[1:])))
         if line.startswith("PARTNERS "):
             paths.append(tuple(map(int, line.split()[1:])))
         if line.startswith("COVERAGE "):
@@ -97,6 +109,13 @@ def coverage(stderr, sample):
             records.append(r)
     if not records or [r["id"] for r in records] != sample:
         raise ValueError("unmatched coverage sample")
+    if probes:
+        for r, (q, *values) in zip(records, probes, strict=True):
+            r.update(zip(PROBES, values, strict=True))
+            if (q != r["id"] or not 0 <= r["alternatives"] <= r["reachable"] <= r["possible"]
+                    or not 0 <= r["sample_degree"] <= r["degree"] or r["redundant"] < 0
+                    or any(not r["sample_degree"] <= r[k] <= 255 for k in ("radius", "repeat"))):
+                raise ValueError("inconsistent route estimates")
     if paths:
         for r, (q, visits, distinct, old, code, exact) in zip(records, paths, strict=True):
             bits = code | exact
@@ -131,6 +150,9 @@ def budget_settings(reference, percent):
 
 
 def run(args):
+    if args.control != "base" and ("base" not in args.arms or args.control in args.arms
+                                   or args.control.startswith("free+")):
+        raise ValueError("a custom control replaces base and cannot also be a treatment")
     if args.wide and (args.graph_only or args.modes != ["sq8"]):
         raise ValueError("--wide needs --modes sq8 and a searchable index")
     for group in [args.seeds, args.datasets, args.arms, args.modes]:
@@ -153,7 +175,7 @@ def run(args):
                 if args.budget:
                     arms.insert(0, "calibration")
                 for pos, arm in enumerate(arms):
-                    overrides = settings("base" if arm == "calibration" else arm)
+                    overrides = settings(args.control if arm in ("base", "calibration") else arm)
                     capped = args.budget and arm not in ("base", "calibration") and not arm.startswith("free+")
                     if "RINND_KEEP" in overrides and not capped:
                         raise ValueError("hub allocation needs a comparison budget")
@@ -185,6 +207,7 @@ def run(args):
                                 or r["search"] != "sq4" or r["duplicate_query_ids"]))):
                         raise RuntimeError("invalid build or measurement")
                     r["position"] = pos - int(bool(args.budget))
+                    r["control"] = args.control
                     stderr = p.stderr
                     if arm == "calibration":
                         counts, stderr = budget_records(stderr, s)
@@ -206,13 +229,15 @@ def run(args):
                             credit += cap - row["used"]
                             if credit < 0:
                                 raise RuntimeError("exceeded comparison budget")
-                        if arm == "uniform" and args.budget == 100 and r["graph_sha256"] != reference["graph"]:
+                        if (arm == "uniform" and args.control == "base" and args.budget == 100
+                                and r["graph_sha256"] != reference["graph"]):
                             raise RuntimeError("replay changed the baseline graph")
                     if args.coverage:
                         r["coverage"] = coverage(stderr, r.pop("sample_ids"))
-                        stderr = "\n".join(s for s in stderr.splitlines() if not s.startswith(("COVERAGE ", "PARTNERS ")))
+                        stderr = "\n".join(s for s in stderr.splitlines()
+                                           if not s.startswith(("COVERAGE ", "PARTNERS ", "ROUTES ")))
                     r["audit"] = audit(stderr, len(s["updates"]) if args.audit else 0,
-                                       "RINND_RANK" in settings(arm))
+                                       "RINND_RANK" in overrides)
                     print(json.dumps(r), flush=True)
                     detail = (f"delivered {r['delivered_seconds']:.3f}s" if args.graph_only
                               else f"Q {100*r['query_recall']:.3f}")
@@ -232,6 +257,7 @@ if __name__ == "__main__":
     p.add_argument("--arms", nargs="+", required=True, help="base or strategy-level-rounds")
     p.add_argument("--modes", nargs="+", choices=("sq4", "sq8"), default=["sq4", "sq8"])
     p.add_argument("--jobs", type=int, default=8)
+    p.add_argument("--control", default="base", help="strategy used for the base arm and budget calibration")
     p.add_argument("--audit", action="store_true")
     p.add_argument("--coverage", action="store_true", help="trace first-join coverage and all sampled partners, invalidates timings")
     p.add_argument("--graph-only", action="store_true")

@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from precision_policy import recall_stats
-from candidate_exposure import PRIORS, budget_settings
+from candidate_exposure import PRIORS, PROBES, budget_settings
 
 
 def write(path, rows):
@@ -88,14 +88,54 @@ def coverage_groups(path):
         if "base" not in group or len(group) < 2:
             raise ValueError("coverage needs a base and a treatment")
         base = group["base"]
+        fields = ("id", "degree", "hubs", "present", "possible")
+        if any("sample_degree" in r["coverage"][0] for r in group.values()):
+            fields += PROBES
         for arm, r in group.items():
+            if r.get("control", "base") != base.get("control", "base"):
+                raise ValueError("unmatched control")
             for field in ("train_sha256", "reference_sha256", "extension_sha256", "graph_only", "jobs"):
                 if r[field] != base[field]:
                     raise ValueError(f"unmatched {field}")
             for a, b in zip(base["coverage"], r["coverage"], strict=True):
-                if any(a[k] != b[k] for k in ("id", "degree", "hubs", "present", "possible")):
+                if any(k not in a or a[k] != b.get(k) for k in fields):
                     raise ValueError("first-join inputs changed")
         yield d, mode, seed, group
+
+
+def route_auc(rows, score, match):
+    """Rank a multiple-route edge against a single-route edge, ties worth half."""
+    groups = defaultdict(lambda: defaultdict(lambda: [0, 0]))
+    for r in rows:
+        counts = groups[tuple(r[k] for k in match)][r[score]]
+        counts[0] += r["reachable"] - r["alternatives"]
+        counts[1] += r["alternatives"]
+    pairs = wins = ties = 0
+    for group in groups.values():
+        negatives = positives = 0
+        for value in sorted(group):
+            single, multiple = group[value]
+            ties += multiple * single
+            wins += multiple * negatives
+            negatives += single
+            positives += multiple
+        pairs += negatives * positives
+    return dict(pairs=pairs, wins=wins, ties=ties,
+                auc=(wins + 0.5 * ties) / pairs if pairs else None)
+
+
+def alternatives(path):
+    """Only the unsampled hubs label first-round opportunities. No heap decisions enter."""
+    for d, mode, seed, group in coverage_groups(path):
+        rows = group["base"]["coverage"]
+        for match in [(), ("sample_degree",), ("sample_degree", "degree")]:
+            for score in ["sample_degree", "degree", "radius", "repeat", "redundant"]:
+                if score in match:
+                    continue
+                yield dict(dataset=d, mode=mode, seed=seed, match="+".join(match) or "none", score=score,
+                           reachable=sum(r["reachable"] for r in rows),
+                           alternatives=sum(r["alternatives"] for r in rows),
+                           **route_auc(rows, score, match))
 
 
 def recovery(path):
@@ -266,14 +306,17 @@ def builds(path):
                           "jobs", "sample_seed", "n", "dim", "sample_size", *extra):
                 if r[field] != a[0][field]:
                     raise ValueError(f"unmatched {field}")
+        control = a[0].get("control", "base")
+        if any(r.get("control", "base") != control for r in a+b):
+            raise ValueError("unmatched control")
         for ref, trial in zip(a, b):
             for field in ("updates", "emitted_updates", "join_pairs"):
                 # Degree weighting has a prior even on the initial all-new pass.
-                prior = any(s.split("-")[0] in (*PRIORS, "width") for s in arm.split("+"))
+                prior = any(s.split("-")[0] in (*PRIORS, "width") for s in (arm+"+"+control).split("+"))
                 if (len(ref["stats"][field]) < 2 or len(trial["stats"][field]) < 2
                         or (not prior and ref["stats"][field][0] != trial["stats"][field][0])):
                     raise ValueError(f"unmatched first round or missing second round in {field}")
-        out = dict(dataset=dataset, mode=mode, arm=arm, graph_only=graph_only, seeds=len(a))
+        out = dict(dataset=dataset, mode=mode, control=control, arm=arm, graph_only=graph_only, seeds=len(a))
         if any("calibration" in r for r in a+b):
             metrics = [budget_metrics(x, y) for x, y in zip(a, b)]
             for k in ("budget_pct", "comparisons_base", "comparisons", "comparisons_pct",
@@ -308,7 +351,8 @@ def builds(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     functions = {"builds": builds, "audit": diagnostics, "yi": replays,
-                 "coverage": first_join, "recovery": recovery, "partners": partners}
+                 "coverage": first_join, "recovery": recovery, "partners": partners,
+                 "alternatives": alternatives}
     parser.add_argument("kind", choices=functions)
     parser.add_argument("input", type=Path)
     parser.add_argument("output", type=Path)

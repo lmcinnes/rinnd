@@ -6,6 +6,7 @@
 //! extra RNG draws or changes to the retry flags for losing offers.
 
 use super::{CandidateSets, NeighborHeap};
+use super::routes::{self, Estimate, Evidence, Meetings};
 use std::sync::{Mutex, MutexGuard};
 
 #[derive(Default, PartialEq, Clone, Copy)]
@@ -15,6 +16,10 @@ enum Policy {
     Old,
     History,
     Degree,
+    Routes(Evidence),
+    Weighted(Estimate),
+    Avoid,
+    Prefer,
     Stalled,
     Moving,
     Taper,
@@ -40,6 +45,7 @@ pub(super) struct Sampler {
     scale: f32,
     round: usize,
     counts: Vec<u8>,
+    meetings: Meetings,
     previous: Vec<f32>,
     factors: Vec<f32>,
     power: u32,
@@ -49,6 +55,7 @@ pub(super) struct Sampler {
 #[derive(Default, Clone, Copy)]
 pub(super) struct Weights<'a> {
     counts: &'a [u8],
+    meetings: Option<&'a Meetings>,
     scale: f32,
     policy: Policy,
     factors: &'a [f32],
@@ -92,7 +99,7 @@ impl<'a> Weights<'a> {
 
     #[inline(always)]
     pub(super) fn key(&self, id: usize, draw: f32) -> f32 {
-        if matches!(self.policy, Policy::Full | Policy::Traffic | Policy::Stalled
+        if matches!(self.policy, Policy::Full | Policy::Traffic | Policy::Routes(_) | Policy::Stalled
             | Policy::Moving | Policy::Taper | Policy::Fresh | Policy::Quiet)
         {
             draw * (self.scale + self.factors[id])
@@ -117,6 +124,9 @@ impl<'a> Weights<'a> {
         }
         let f = self.key(dest, forward);
         let r = self.key(source, reverse);
+        if let Some(m) = self.meetings {
+            return (m.adjust(source, dest, f), m.adjust(dest, source, r));
+        }
         if !matches!(self.policy, Policy::Near | Policy::Margin | Policy::Bridge) {
             return (f, r);
         }
@@ -170,6 +180,17 @@ impl Sampler {
             "old" => Policy::Old,
             "history" => Policy::History,
             "degree" => Policy::Degree,
+            "radius" => Policy::Weighted(Estimate::Radius),
+            "sketch" => Policy::Weighted(Estimate::Sketch),
+            "repeat" => Policy::Weighted(Estimate::Repeat),
+            "combined" => Policy::Weighted(Estimate::Both),
+            "mutual" => Policy::Routes(Evidence::Mutual),
+            "external" => Policy::Routes(Evidence::External),
+            "support" => Policy::Routes(Evidence::Support),
+            "redundant" => Policy::Routes(Evidence::Redundant),
+            "breadth" => Policy::Routes(Evidence::Breadth),
+            "avoid" => Policy::Avoid,
+            "prefer" => Policy::Prefer,
             "stalled" => Policy::Stalled,
             "moving" => Policy::Moving,
             "taper" => Policy::Taper,
@@ -194,6 +215,20 @@ impl Sampler {
             _ => panic!("unknown RINND_RANK"),
         };
         match self.policy {
+            Policy::Weighted(kind) => {
+                let level = option("RINND_ROUTE_LEVEL", 2);
+                assert!((1..=100).contains(&level));
+                self.scale = routes::weighted_counts(graph, round, kind, level as u8, &mut self.counts);
+            }
+            Policy::Routes(evidence) => {
+                self.count(&graph.indices, graph.k);
+                routes::estimate(graph, round, evidence, option("RINND_ROUTE_LEVEL", 50),
+                                 &self.counts, &mut self.factors);
+            }
+            Policy::Avoid | Policy::Prefer => {
+                self.count(&graph.indices, graph.k);
+                self.power = option("RINND_ROUTE_LEVEL", 1) as u32;
+            }
             Policy::Stalled | Policy::Moving | Policy::Taper | Policy::Fresh | Policy::Quiet => {
                 self.count(&graph.indices, graph.k);
                 self.adapt(graph);
@@ -270,6 +305,9 @@ impl Sampler {
     }
 
     pub(super) fn observe_new(&mut self, new: &[i32], width: usize, after_leaves: bool) {
+        if matches!(self.policy, Policy::Avoid | Policy::Prefer) && !after_leaves {
+            self.meetings.build(new, width, self.power as usize, self.policy == Policy::Prefer);
+        }
         if self.policy == Policy::History || (self.policy == Policy::Old && !after_leaves) {
             self.count(new, width);
         }
@@ -288,6 +326,8 @@ impl Sampler {
         } else {
             Weights {
                 counts: &self.counts, scale: self.scale, policy: self.policy,
+                meetings: (!new_pass && matches!(self.policy, Policy::Avoid | Policy::Prefer))
+                    .then_some(&self.meetings),
                 factors: &self.factors, power: self.power,
                 local: &self.local,
             }
@@ -352,6 +392,16 @@ pub(super) fn audit_first_join(graph: &NeighborHeap, lists: &CandidateSets) -> O
     assert_eq!(bytes.len() % (31 * 4), 0);
     let mut trace = Partners::new(graph.n_points);
     let offers = incidence(graph);
+    // Hold out the other seven eighths of hub rows. Count potential
+    // routes through them independently of this build's heap selection.
+    let mut sampled = vec![false; graph.n_points];
+    for (h, _) in super::degree::sample_rows(&graph.indices, graph.k, 1, 3) {
+        sampled[h] = true;
+    }
+    let mut radius = Vec::new();
+    let mut repeat = Vec::new();
+    routes::weighted_counts(graph, 1, Estimate::Radius, 2, &mut radius);
+    routes::weighted_counts(graph, 1, Estimate::Repeat, 1, &mut repeat);
     let mut chosen = vec![Vec::new(); graph.n_points];
     let mut degree = vec![0usize; graph.n_points];
     for &q in &graph.indices {
@@ -371,6 +421,9 @@ pub(super) fn audit_first_join(graph: &NeighborHeap, lists: &CandidateSets) -> O
             .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
         let q = ids.next().unwrap();
         trace.sample(q, ids.clone().map(|x| x as i32).collect());
+        let held_out: Vec<_> = offers[q].iter().copied().filter(|&h| !sampled[h as usize]).collect();
+        let (incoming, repeated) = routes::sampled_support(graph, q, &offers[q], &sampled);
+        let (mut reachable, mut alternatives) = (0usize, 0usize);
         let (mut present, mut possible, mut covered, mut visits) = (0u32, 0u32, 0u32, 0);
         for (slot, p) in ids.enumerate() {
             let bit = 1 << slot;
@@ -383,6 +436,9 @@ pub(super) fn audit_first_join(graph: &NeighborHeap, lists: &CandidateSets) -> O
             assert!(hits <= routes);
             if routes > 0 {
                 possible |= bit;
+                let held = common(&held_out, &offers[p]);
+                reachable += usize::from(held > 0);
+                alternatives += usize::from(held > 1);
             }
             if hits > 0 {
                 covered |= bit;
@@ -392,6 +448,7 @@ pub(super) fn audit_first_join(graph: &NeighborHeap, lists: &CandidateSets) -> O
         eprintln!("COVERAGE {q} {} {} {} {} {} {} {visits} {present} {possible} {covered}",
             degree[q], offers[q].len(), chosen[q].len(),
             present.count_ones(), possible.count_ones(), covered.count_ones());
+        eprintln!("ROUTES {q} {incoming} {} {} {repeated} {reachable} {alternatives}", radius[q], repeat[q]);
     }
     Some(trace)
 }

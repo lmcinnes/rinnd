@@ -83,7 +83,11 @@ def test_paired_delivery_and_invalid_inputs(tmp_path):
     assert summary["rss_mib"] == 1
     assert summary["graph_pp"] == pytest.approx(100/60)
     assert "query_pp" not in summary
+    control = "degree-2-99+fast-12-3"
+    [custom] = save([dict(a, control=control), dict(b, control=control)])
+    assert custom["control"] == control
     for mismatch in (dict(seed=6), dict(reference_sha256="x"), dict(audit=[1]), dict(coverage=[1]),
+                     dict(control=control),
                      dict(stats=dict(stats, join_pairs=[11, 5]))):
         with pytest.raises(ValueError):
             save([a, dict(b, **mismatch)])
@@ -140,3 +144,32 @@ def test_validate_sampled_partner_counts(tmp_path):
         coverage(line.replace("7 2 8", "7 0 8"), [3])
     with pytest.raises(ValueError):
         coverage(line.replace("12 8 7", "8 12 7"), [3])
+
+
+def test_route_controls_keep_the_degree_offset():
+    from candidate_exposure import ROUTES, WEIGHTED
+    for rule in ROUTES:
+        opts = settings(f"{rule}-50-99+fast-12-3")
+        assert opts["RINND_ROUTE_LEVEL"] == "50"
+        if rule in WEIGHTED:
+            with pytest.raises(ValueError):
+                settings(f"{rule}-0-99")
+        assert opts["RINND_RANK_SCALE"] == "2"
+        assert opts["RINND_EXPOSURE_ROUNDS"] == "3"
+        with pytest.raises(ValueError):
+            settings(f"{rule}-120-99")
+
+
+def test_held_out_routes_and_matched_scores():
+    from summarize_exposure import route_auc
+    lines = "COVERAGE 3 10 12 5 1 3 1 2 1 14 2\nROUTES 3 2 4 3 1 2 1"
+    [a] = coverage(lines, [3])
+    for bad in ["3 2 4 3 1 2 3", "3 2 4 3 1 4 1", "3 2 1 3 1 2 1", "4 2 4 3 1 2 1"]:
+        with pytest.raises(ValueError):
+            coverage(lines.split("ROUTES")[0]+"ROUTES "+bad, [3])
+    b = dict(a, repeat=4, alternatives=2)
+    c = dict(a, repeat=6, alternatives=0, sample_degree=3)
+    result = route_auc([a, b, c], "repeat", ["sample_degree"])
+    assert result == dict(pairs=3, wins=2, ties=1, auc=2.5/3)
+    assert route_auc([a, b, c], "repeat", [])["auc"] == 2.5/9
+    assert route_auc([b], "repeat", [])["auc"] is None

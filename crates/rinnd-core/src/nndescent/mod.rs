@@ -15,6 +15,8 @@ mod exposure;
 #[cfg(feature = "bench-internals")]
 mod priority;
 #[cfg(feature = "bench-internals")]
+mod routes;
+#[cfg(feature = "bench-internals")]
 mod emeans;
 pub mod progressive;
 mod update;

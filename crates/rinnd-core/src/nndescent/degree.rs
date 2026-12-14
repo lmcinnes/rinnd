@@ -40,19 +40,26 @@ pub(super) fn sample_counts(counts: &mut Vec<u8>, ids: &[i32], width: usize, rou
     }
     counts.clear();
     counts.resize(ids.len() / width, 0);
-    let salt = (round as u32).wrapping_mul(0x85eb_ca6b);
-    for (block, chunk) in ids.chunks(width << bits).enumerate() {
-        let h = (block as u32 ^ salt).wrapping_mul(0x9e37_79b1);
-        let start = (h >> (32 - bits)) as usize * width;
-        if let Some(row) = chunk.get(start..start + width) {
-            for &q in row {
-                if q >= 0 {
-                    let n = &mut counts[q as usize];
-                    *n = n.saturating_add(1);
-                }
+    for (_, row) in sample_rows(ids, width, round, bits) {
+        for &q in row {
+            if q >= 0 {
+                let n = &mut counts[q as usize];
+                *n = n.saturating_add(1);
             }
         }
     }
+}
+
+pub(super) fn sample_rows(
+    ids: &[i32], width: usize, round: usize, bits: u32,
+) -> impl Iterator<Item = (usize, &[i32])> {
+    let salt = (round as u32).wrapping_mul(0x85eb_ca6b);
+    ids.chunks(width << bits).enumerate().filter_map(move |(block, chunk)| {
+        let h = (block as u32 ^ salt).wrapping_mul(0x9e37_79b1);
+        let offset = (h >> (32 - bits)) as usize;
+        let start = offset * width;
+        Some(((block << bits) + offset, chunk.get(start..start + width)?))
+    })
 }
 
 #[inline]
@@ -70,7 +77,7 @@ pub(super) struct Packed {
     include_graph: bool,
 }
 
-const BINS: u32 = 56;
+pub(super) const BINS: u32 = 56;
 const LOW: u64 = (1 << BINS) - 1;
 
 #[inline(always)]
@@ -78,7 +85,7 @@ fn proxy_bit(id: i32) -> u64 {
     1 << ((mix(id as u32) as u64 * BINS as u64) >> 32)
 }
 
-fn proxy_mask(ids: &[i32]) -> u64 {
+pub(super) fn proxy_mask(ids: &[i32]) -> u64 {
     ids.iter().fold(0, |mask, &id| mask | if id >= 0 { proxy_bit(id) } else { 0 })
 }
 

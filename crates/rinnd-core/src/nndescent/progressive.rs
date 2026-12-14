@@ -195,7 +195,8 @@ impl CodePairs {
     /// Compact holes but keep original slots for packed updates. Replay the
     /// strip one row at a time so equal distances and heap flags are stable.
     fn score_strips<const M: usize>(
-        &self, new: &[i32], old: &[i32], mut emit: impl FnMut(usize, usize, i32, bool, f32),
+        &self, new: &[i32], old: &[i32], root: impl Fn(i32) -> f32,
+        mut emit: impl FnMut(usize, usize, i32, bool, f32, f32, f32),
     ) -> usize {
         const WIDTH: usize = 60;
         if new.len() > WIDTH || old.len() > WIDTH || new.len() < 8 {
@@ -227,6 +228,16 @@ impl CodePairs {
         let last = ids[count - 1];
         ids[count..count + 3].fill(last);
         let end = n_new / M * M;
+        // Roots stay fixed until all producers finish this block. Stage
+        // the random loads once, alongside the optional target norm.
+        let mut roots = [0.0; 2 * WIDTH];
+        let mut norms = [0.0; 2 * WIDTH];
+        for col in 0..count {
+            roots[col] = root(ids[col]);
+            if self.add_norm {
+                norms[col] = self.records[ids[col] as usize].norm;
+            }
+        }
         let mut dots = [[0i32; 2 * WIDTH + 3]; M];
         for base in (0..end).step_by(M) {
             let weights = std::array::from_fn(|i| self.weights(ids[base + i]));
@@ -248,8 +259,9 @@ impl CodePairs {
                     let old = col >= n_new;
                     let q = ids[col];
                     if !old || q != ids[j] {
-                        let value = self.finish(&records[i], dots[i][col], q);
-                        emit(slots[j] as usize, slots[col] as usize, q, old, value);
+                        let d = records[i].offset + records[i].scale * dots[i][col] as f32;
+                        let value = if self.add_norm { d + norms[col] } else { d };
+                        emit(slots[j] as usize, slots[col] as usize, q, old, value, roots[j], roots[col]);
                     }
                 }
             }
@@ -287,10 +299,13 @@ impl CodePairs {
 
 impl PairSource for CodePairs {
     #[inline]
-    fn tiled_prefix(&self, new: &[i32], old: &[i32], apply: impl FnMut(usize, usize, i32, bool, f32)) -> usize {
+    fn tiled_prefix(
+        &self, new: &[i32], old: &[i32], root: impl Fn(i32) -> f32,
+        apply: impl FnMut(usize, usize, i32, bool, f32, f32, f32),
+    ) -> usize {
         match self.tile_rows {
-            4 => self.score_strips::<4>(new, old, apply),
-            2 => self.score_strips::<2>(new, old, apply),
+            4 => self.score_strips::<4>(new, old, root, apply),
+            2 => self.score_strips::<2>(new, old, root, apply),
             _ => 0,
         }
     }
@@ -531,7 +546,10 @@ mod tests {
                     for old in [old.as_slice(), holes.as_slice(), &[]] {
                         let replay = |pairs: &CodePairs| {
                             let mut out = Vec::new();
-                            let start = pairs.tiled_prefix(new, old, |j, s, q, o, d| out.push((j, s, q, o, d.to_bits())));
+                            let start = pairs.tiled_prefix(new, old, |id| id as f32, |j, s, q, o, d, a, b| {
+                                assert_eq!((a, b), (new[j] as f32, q as f32));
+                                out.push((j, s, q, o, d.to_bits()));
+                            });
                             for j in start..new.len() {
                                 if new[j] < 0 { continue; }
                                 pairs.distances(new[j], &new[j+1..], false, |s,q,d| out.push((j,s+j+1,q,false,d.to_bits())));

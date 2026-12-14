@@ -1353,9 +1353,13 @@ pub(crate) trait PairSource: Sync {
     fn distances(&self, point: i32, candidates: &[i32], skip_self: bool, apply: impl FnMut(usize, i32, f32));
 
     /// Score a prefix of the new rows. Report original query and neighbor
-    /// slots in replay order, including whether the neighbor belongs to old.
+    /// slots in replay order, including whether the neighbor belongs to old
+    /// and both immutable roots. A scorer can gather roots once per hub.
     #[inline(always)]
-    fn tiled_prefix(&self, _new: &[i32], _old: &[i32], _apply: impl FnMut(usize, usize, i32, bool, f32)) -> usize {
+    fn tiled_prefix(
+        &self, _new: &[i32], _old: &[i32], _root: impl Fn(i32) -> f32,
+        _apply: impl FnMut(usize, usize, i32, bool, f32, f32, f32),
+    ) -> usize {
         0
     }
 
@@ -1377,7 +1381,8 @@ pub(crate) struct FloatPairs<'a, D> {
 
 impl<D: Distance<f32> + Sync> PairSource for FloatPairs<'_, D> {
     fn tiled_prefix(
-        &self, new: &[i32], old: &[i32], mut apply: impl FnMut(usize, usize, i32, bool, f32),
+        &self, new: &[i32], old: &[i32], root: impl Fn(i32) -> f32,
+        mut apply: impl FnMut(usize, usize, i32, bool, f32, f32, f32),
     ) -> usize {
         let Some(score) = D::JOIN_STRIP else { return 0 };
         const WIDTH: usize = 60;
@@ -1425,7 +1430,7 @@ impl<D: Distance<f32> + Sync> PairSource for FloatPairs<'_, D> {
                     let is_old = col >= n_new;
                     let id = if is_old { old[slot] } else { new[slot] };
                     if !is_old || id != new[query_slot] {
-                        apply(query_slot, slot, id, is_old, scores[col][lane]);
+                        apply(query_slot, slot, id, is_old, scores[col][lane], root(new[query_slot]), root(id));
                     }
                 }
             }
@@ -1726,8 +1731,7 @@ fn update_iteration_owned<S: PairSource, Record: UpdateRecord>(
                     source.prefetch_hub(candidates, i + 1, graph);
                 }
 
-                let mut emit = |j: usize, p: i32, thresh_p: f32, slot: usize, neighbor: i32, is_old: bool, value: f32| {
-                    let thresh_q = graph.max_distance(neighbor as usize);
+                let mut emit = |j: usize, p: i32, thresh_p: f32, slot: usize, neighbor: i32, is_old: bool, value: f32, thresh_q: f32| {
                     if one_sided {
                         // Roots only fall while this block is applied. An offer that
                         // fails the strict heap test now can never pass it later.
@@ -1742,10 +1746,12 @@ fn update_iteration_owned<S: PairSource, Record: UpdateRecord>(
                         bucket_update(local_buckets, update, i - block_start, j, slot, is_old, &ownership);
                     }
                 };
-                let start = source.tiled_prefix(new_cands, old_cands, |j, slot, neighbor, is_old, value| {
-                    let p = new_cands[j];
-                    emit(j, p, graph.max_distance(p as usize), slot, neighbor, is_old, value);
-                });
+                let root = |id: i32| graph.max_distance(id as usize);
+                let start = source.tiled_prefix(
+                    new_cands, old_cands, root, |j, slot, neighbor, is_old, value, p_root, q_root| {
+                        emit(j, new_cands[j], p_root, slot, neighbor, is_old, value, q_root);
+                    },
+                );
                 for j in start..max_candidates {
                     let p = new_cands[j];
                     if p < 0 {
@@ -1759,7 +1765,7 @@ fn update_iteration_owned<S: PairSource, Record: UpdateRecord>(
                             continue;
                         }
                         source.distances(p, neighbors, skip_self, |slot, neighbor, value| {
-                            emit(j, p, thresh_p, slot_base + slot, neighbor, skip_self, value);
+                            emit(j, p, thresh_p, slot_base + slot, neighbor, skip_self, value, root(neighbor));
                         });
                     }
                 }
@@ -1920,7 +1926,8 @@ mod tests {
                         .collect();
                     for old in [old.as_slice(), &[]] {
                         let mut got = Vec::new();
-                        let start = pairs.tiled_prefix(&new, old, |j, slot, id, is_old, score| {
+                        let start = pairs.tiled_prefix(&new, old, |id| id as f32, |j, slot, id, is_old, score, a, b| {
+                            assert_eq!((a, b), (new[j] as f32, id as f32));
                             got.push((j, slot, id, is_old, score.to_bits()));
                         });
                         if D::JOIN_STRIP.is_some() && (64..=512).contains(&dim)

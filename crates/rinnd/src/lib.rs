@@ -4,6 +4,7 @@
 
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyValueError};
+use pyo3::impl_::extract_argument::argument_extraction_error;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyType};
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,9 @@ use rinnd_core::ProgressiveBuild;
 use rinnd_core::query_sample::{QuerySample, QuerySampleOptions};
 use rinnd_core::search::SearchWorkspace;
 use rinnd_core::tree::{FlatTree, QuantizedFlatTree};
+use rinnd_core::sparse::CsrMatrix;
+
+mod sparse;
 
 fn thread_pool_for_n_jobs(n_jobs: Option<isize>) -> PyResult<Option<ThreadPool>> {
     let Some(n_jobs) = n_jobs else {
@@ -68,8 +72,10 @@ fn install_in_pool<R: Send>(
 ///
 /// Parameters
 /// ----------
-/// data : numpy.ndarray
-///     2D array of shape (n_samples, n_features) containing the data points.
+/// data : numpy.ndarray or scipy sparse matrix or array
+///     2D array of shape (n_samples, n_features) containing the data points:
+///     a float32 numpy array, or any scipy sparse matrix or array (see
+///     "Sparse input" below).
 /// metric : str, default='euclidean'
 ///     Distance metric to use. Options: 'euclidean', 'l2', 'cosine',
 ///     'inner_product', 'dot', 'mips'. 'mips' (maximum inner product search)
@@ -156,6 +162,37 @@ fn install_in_pool<R: Send>(
 ///     Supply query_neighbors as well to adapt the graph and search tree.
 /// search_tree_leaf_budget : int, default=1
 ///     Search tree leaves visited to start a search.
+///
+/// Sparse input
+/// ------------
+/// ``data`` may be any scipy sparse matrix or array (CSR, CSC, COO, ...;
+/// scipy itself is not required for dense input). It is converted to CSR
+/// with float32 values, sorted column indices, duplicate entries summed and
+/// zeros dropped; the caller's object is not modified. Distances are those
+/// of the dense index on the densified data, with the same conventions:
+/// binary metrics count any nonzero value as set, 'cosine' is 0 between two
+/// all-zero rows and 1 between an all-zero row and any other, and
+/// negatively correlated rows have cosine distance 1 (scipy reports up to
+/// 2). 'russellrao' is ``(n_features - n_shared) / n_features`` for all rows,
+/// as for dense data; pynndescent's sparse version instead returns 0 for
+/// two rows with the same nonzero columns.
+///
+/// Sparse input supports the metrics 'euclidean'/'l2', 'sqeuclidean',
+/// 'manhattan', 'chebyshev', 'canberra', 'braycurtis', 'cosine',
+/// 'correlation', 'inner_product', 'hellinger', 'jensen-shannon',
+/// 'symmetric-kl', 'hamming', 'jaccard', 'matching', 'dice', 'kulsinski',
+/// 'rogerstanimoto', 'russellrao', 'sokalmichener', 'sokalsneath' and
+/// 'yule' (other metrics raise ``ValueError``), and the options
+/// ``n_neighbors``, ``n_trees``, ``leaf_size``, ``max_candidates``,
+/// ``n_iters``, ``delta``, ``random_state``, ``verbose``, ``n_jobs``,
+/// ``graph_only``, ``diversify_prob``, ``diversify_alpha``,
+/// ``pruning_degree_multiplier``, ``vertex_order``, ``search_tree_leaf_size``
+/// and ``search_tree_leaf_budget``. Quantization, normalization, query
+/// samples, progressive builds and breadth-first tree builds raise
+/// ``ValueError``. The search tree is a sparse random projection tree, and
+/// ``export_search_tree`` returns None. A sparse index takes sparse or dense
+/// queries (dense ones are converted); a dense index raises ``TypeError``
+/// for sparse queries.
 ///
 /// Attributes
 /// ----------
@@ -324,6 +361,19 @@ trait AnyIndex: Send + Sync {
         Err(PyValueError::new_err(
             "query-time quantized widths require a quantized cosine_distance_mode or SQ4/SQ8 index",
         ))
+    }
+    /// Whether this index was built from sparse data and takes sparse queries.
+    fn is_sparse(&self) -> bool {
+        false
+    }
+    /// Query rows of sparse data; only indexes built from sparse data can.
+    fn query_sparse(
+        &self,
+        _queries: &CsrMatrix,
+        _k: usize,
+        _epsilon: f32,
+    ) -> PyResult<(Vec<i32>, Vec<f32>)> {
+        Err(sparse::dense_index_error())
     }
     fn query_one(&self, query: &[f32], k: usize, epsilon: f32) -> (Vec<i32>, Vec<f32>);
     fn query_one_indices(&self, query: &[f32], k: usize, epsilon: f32) -> Vec<i32>;
@@ -1730,7 +1780,7 @@ impl PyNNDescent {
     #[new]
     #[pyo3(signature = (data, metric="euclidean", n_neighbors=30, n_trees=None, search_tree_leaf_budget=1, leaf_size=None, max_candidates=None, n_iters=None, delta=0.001, random_state=None, diversify_prob=1.0, pruning_degree_multiplier=1.5, verbose=false, normalize=false, cosine_distance_mode="log", quantized_candidate_width=0, quantized_rerank_width=0, tree_quantization="none", retain_fp32_data=None, input_normalized=false, graph_only=false, tree_build_strategy="auto", tree_batch_width=6, n_jobs=None, quantization=None, quantization_dims=None, rerank_precision="float32", quantization_clip=None, query_sample=None, query_neighbors=None, query_sample_options=None, diversify_alpha=1.0, vertex_order="tree", progressive_build=None, search_tree_leaf_size=None, single_pass_candidates=false, candidate_cap_multiplier=0.0, initial_single_pass_rounds=None, adaptive_handoff=None, mips_entry_points=0, degree_weighting=false, query_aware_sq4=false))]
     fn new(
-        data: PyReadonlyArray2<f32>,
+        data: &Bound<'_, PyAny>,
         metric: &str,
         n_neighbors: usize,
         n_trees: Option<usize>,
@@ -1836,10 +1886,12 @@ impl PyNNDescent {
         if !candidate_cap_multiplier.is_finite() || candidate_cap_multiplier < 0.0 {
             return Err(PyValueError::new_err("candidate_cap_multiplier must be finite and nonnegative"));
         }
-        let shape = data.shape();
-        let n_points = shape[0];
-        let dim = shape[1];
-        args.resolve(n_points);
+        let sparse_input = sparse::is_sparse(data)?;
+        let dense_input: Option<PyReadonlyArray2<f32>> = if sparse_input {
+            None
+        } else {
+            Some(data.extract().map_err(|error| argument_extraction_error(data.py(), "data", error))?)
+        };
         let thread_pool = thread_pool_for_n_jobs(n_jobs)?;
 
         if quantized_candidate_width > 0 && quantized_rerank_width > quantized_candidate_width {
@@ -1906,6 +1958,95 @@ impl PyNNDescent {
                 }
             }
         };
+
+        if sparse_input {
+            let unsupported = [
+                (mips, "metric='mips'"),
+                (normalize, "normalize=True"),
+                (input_normalized, "input_normalized=True"),
+                (cosine_distance_mode != "log", "cosine_distance_mode other than 'log'"),
+                (tree_quantization != "none", "tree_quantization"),
+                (retain_fp32_data.is_some(), "retain_fp32_data"),
+                (
+                    quantized_candidate_width != 0 || quantized_rerank_width != 0,
+                    "quantized_candidate_width and quantized_rerank_width",
+                ),
+                (quantization.is_some(), "quantization"),
+                (quantization_dims.is_some(), "quantization_dims"),
+                (rerank_precision != "float32", "rerank_precision"),
+                (quantization_clip.is_some(), "quantization_clip"),
+                (
+                    query_sample.is_some() || query_neighbors.is_some() || query_sample_options.is_some(),
+                    "query_sample",
+                ),
+                (progressive == ProgressiveBuild::Always, "progressive_build=True"),
+                (progressive == ProgressiveBuild::Sq4, "progressive_build='sq4'"),
+                (tree_build_strategy == "breadth_first", "tree_build_strategy='breadth_first'"),
+                (single_pass_candidates, "single_pass_candidates=True"),
+                (initial_single_pass_rounds.unwrap_or(0) > 0, "initial_single_pass_rounds"),
+                (candidate_cap_multiplier != 0.0, "candidate_cap_multiplier"),
+                (degree_weighting, "degree_weighting=True"),
+                (adaptive_handoff == Some(true), "adaptive_handoff=True"),
+                (mips_entry_points != 0, "mips_entry_points"),
+                (query_aware_sq4, "query_aware_sq4=True"),
+            ];
+            if let Some((_, option)) = unsupported.iter().find(|(set, _)| *set) {
+                return Err(PyValueError::new_err(format!("{option} is not supported for sparse input")));
+            }
+            if !matches!(tree_build_strategy, "auto" | "depth_first") {
+                return Err(PyValueError::new_err(format!(
+                    "Unknown tree_build_strategy: {tree_build_strategy}; expected 'auto', 'depth_first', or 'breadth_first'"
+                )));
+            }
+            let kind = sparse::sparse_distance_kind(parsed_metric).ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "metric '{metric}' is not supported for sparse input; supported metrics: {}",
+                    sparse::supported_metric_names().join(", ")
+                ))
+            })?;
+            let matrix = sparse::to_csr(data, thread_pool.as_ref())?;
+            let (n_points, dim) = (matrix.n_rows(), matrix.n_cols);
+            if n_points == 0 {
+                return Err(PyValueError::new_err("sparse input has no rows"));
+            }
+            args.resolve(n_points);
+            let options = sparse::SparseBuild {
+                metric: parsed_metric,
+                n_neighbors,
+                n_trees,
+                search_tree_leaf_budget,
+                leaf_size,
+                max_candidates,
+                n_iters,
+                delta,
+                random_seed: random_state.unwrap_or(42),
+                diversify_prob,
+                diversify_relax,
+                pruning_degree_multiplier,
+                verbose,
+                vertex_order,
+                search_tree_leaf_size,
+                graph_only,
+            };
+            let index_data = data.py().detach(|| install_in_pool(thread_pool.as_ref(), || options.build(matrix, kind)));
+            return Ok(Self {
+                n_points,
+                dim,
+                normalize: false,
+                mips: false,
+                n_neighbors,
+                index_data,
+                query_scratch: Mutex::new(Vec::new()),
+                thread_pool,
+                n_jobs,
+                args,
+            });
+        }
+        let data = dense_input.expect("dense input when not sparse");
+        let shape = data.shape();
+        let n_points = shape[0];
+        let dim = shape[1];
+        args.resolve(n_points);
 
         // For cosine, optional pre-normalization lets query-time distance use a dot-only path.
         let normalize_cosine = normalize && matches!(parsed_metric, Metric::Cosine);
@@ -2317,8 +2458,9 @@ impl PyNNDescent {
     ///
     /// Parameters
     /// ----------
-    /// query_data : numpy.ndarray
-    ///     2D array of shape (n_queries, n_features) containing query points.
+    /// query_data : numpy.ndarray or scipy sparse matrix or array
+    ///     2D array of shape (n_queries, n_features) containing query points;
+    ///     sparse only for an index built from sparse data.
     /// k : int, default=10
     ///     Number of neighbors to return.
     /// epsilon : float, default=0.1
@@ -2335,11 +2477,23 @@ impl PyNNDescent {
     fn query<'py>(
         &self,
         py: Python<'py>,
-        query_data: PyReadonlyArray2<f32>,
+        query_data: &Bound<'py, PyAny>,
         k: usize,
         epsilon: f32,
     ) -> PyResult<(Bound<'py, PyArray2<i32>>, Bound<'py, PyArray2<f32>>)> {
         self.ensure_search_enabled()?;
+        if let Some(queries) = self.sparse_queries(query_data)? {
+            let n_queries = queries.n_rows();
+            let (indices, distances) = py.detach(|| {
+                self.install(|| self.index_data.query_sparse(&queries, k, epsilon))
+            })?;
+            let indices_2d = PyArray1::from_vec(py, indices).reshape([n_queries, k])?;
+            let distances_2d = PyArray1::from_vec(py, distances).reshape([n_queries, k])?;
+            return Ok((indices_2d, distances_2d));
+        }
+        let query_data: PyReadonlyArray2<f32> = query_data
+            .extract()
+            .map_err(|error| argument_extraction_error(py, "query_data", error))?;
         let shape = query_data.shape();
         let n_queries = shape[0];
         let query_dim = shape[1];
@@ -2443,15 +2597,23 @@ impl PyNNDescent {
     }
 
     /// Query for nearest neighbors of a single vector with lower Python overhead.
+    ///
+    /// ``query`` is a 1D float32 array or, for an index built from sparse
+    /// data, a sparse matrix or array of shape (1, n_features).
     #[pyo3(signature = (query, k=10, epsilon=0.1))]
     fn query_one<'py>(
         &self,
         py: Python<'py>,
-        query: numpy::PyReadonlyArray1<f32>,
+        query: &Bound<'py, PyAny>,
         k: usize,
         epsilon: f32,
     ) -> PyResult<(Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<f32>>)> {
         self.ensure_search_enabled()?;
+        if let Some((indices, distances)) = self.sparse_query_one(py, query, k, epsilon)? {
+            return Ok((PyArray1::from_vec(py, indices), PyArray1::from_vec(py, distances)));
+        }
+        let query: numpy::PyReadonlyArray1<f32> =
+            query.extract().map_err(|error| argument_extraction_error(py, "query", error))?;
         let (indices, distances) = self.run_single_query(py, query, |q| {
             self.index_data.query_one(q, k, epsilon)
         })?;
@@ -2469,11 +2631,16 @@ impl PyNNDescent {
     fn query_one_indices<'py>(
         &self,
         py: Python<'py>,
-        query: numpy::PyReadonlyArray1<f32>,
+        query: &Bound<'py, PyAny>,
         k: usize,
         epsilon: f32,
     ) -> PyResult<Bound<'py, PyArray1<i32>>> {
         self.ensure_search_enabled()?;
+        if let Some((indices, _)) = self.sparse_query_one(py, query, k, epsilon)? {
+            return Ok(PyArray1::from_vec(py, indices));
+        }
+        let query: numpy::PyReadonlyArray1<f32> =
+            query.extract().map_err(|error| argument_extraction_error(py, "query", error))?;
         let indices = self.run_single_query(py, query, |q| {
             self.index_data.query_one_indices(q, k, epsilon)
         })?;
@@ -3232,6 +3399,47 @@ impl PyNNDescent {
         }
     }
 
+    /// The canonical CSR form of sparse queries (`None` for anything else),
+    /// checked against the index: a `TypeError` for a dense index, a
+    /// `ValueError` for the wrong number of columns.
+    fn sparse_queries(&self, queries: &Bound<'_, PyAny>) -> PyResult<Option<CsrMatrix>> {
+        if !sparse::is_sparse(queries)? {
+            return Ok(None);
+        }
+        if !self.index_data.is_sparse() {
+            return Err(sparse::dense_index_error());
+        }
+        let queries = sparse::to_csr(queries, self.thread_pool.as_ref())?;
+        if queries.n_cols != self.dim {
+            return Err(PyValueError::new_err(format!(
+                "Query dimension {} does not match data dimension {}",
+                queries.n_cols, self.dim
+            )));
+        }
+        Ok(Some(queries))
+    }
+
+    /// `query_one` of a sparse query: a single row (shape `(1, n_features)`).
+    fn sparse_query_one(
+        &self,
+        py: Python<'_>,
+        query: &Bound<'_, PyAny>,
+        k: usize,
+        epsilon: f32,
+    ) -> PyResult<Option<(Vec<i32>, Vec<f32>)>> {
+        let Some(queries) = self.sparse_queries(query)? else {
+            return Ok(None);
+        };
+        if queries.n_rows() != 1 {
+            return Err(PyValueError::new_err(format!(
+                "a sparse query must have one row (shape (1, n_features)), got {} rows",
+                queries.n_rows()
+            )));
+        }
+        let result = py.detach(|| self.index_data.query_sparse(&queries, k, epsilon))?;
+        Ok(Some(result))
+    }
+
     fn ensure_search_enabled(&self) -> PyResult<()> {
         if self.index_data.search_enabled() {
             Ok(())
@@ -3519,8 +3727,9 @@ const PICKLE_MAGIC: &[u8; 8] = b"RINNDPKL";
 /// rather than migrated.
 const PICKLE_FORMAT_VERSION: u32 = 1;
 
-/// Which `AnyIndex` a pickle holds; `Fp32` and `QuantizedSq` name the
-/// distance type, and `Mips` is followed by the index it wraps.
+/// Which `AnyIndex` a pickle holds; `Fp32`, `QuantizedSq` and `Sparse` name
+/// the distance type, and `Mips` is followed by the index it wraps. Pickles
+/// store the variant by position: append new variants, never reorder them.
 #[derive(Serialize, Deserialize)]
 enum StoredIndex {
     GraphOnly,
@@ -3528,6 +3737,8 @@ enum StoredIndex {
     QuantizedI8,
     QuantizedSq(DistanceKind),
     Mips,
+    /// An index built from sparse data (see `sparse::SparseIndex`).
+    Sparse(DistanceKind),
 }
 
 /// Declares one pickled record from one field list: `$saved<'a>` borrows the
@@ -3750,6 +3961,7 @@ fn load_index(reader: &mut StateReader<'_>) -> PyResult<Box<dyn AnyIndex>> {
             let MipsLoaded { dim, norm2 } = reader.get()?;
             Box::new(MipsIndex { inner: load_index(reader)?, dim, norm2 })
         }
+        StoredIndex::Sparse(distance) => sparse::load_index(reader, distance)?,
     })
 }
 

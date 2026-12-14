@@ -79,7 +79,10 @@ def audit(stderr, rounds, weighted=False):
 
 def coverage(stderr, sample):
     records = []
+    paths = []
     for line in stderr.splitlines():
+        if line.startswith("PARTNERS "):
+            paths.append(tuple(map(int, line.split()[1:])))
         if line.startswith("COVERAGE "):
             values = list(map(int, line.split()[1:]))
             fields = COVERAGE if len(values) == len(COVERAGE) else COVERAGE + MASKS
@@ -94,6 +97,14 @@ def coverage(stderr, sample):
             records.append(r)
     if not records or [r["id"] for r in records] != sample:
         raise ValueError("unmatched coverage sample")
+    if paths:
+        for r, (q, visits, distinct, old, code, exact) in zip(records, paths, strict=True):
+            bits = code | exact
+            if (q != r["id"] or not 0 <= old <= visits or not 0 <= distinct <= visits or not 0 <= bits < 1 << 30
+                    or r["covered_bits"] & ~bits or bits.bit_count() > distinct):
+                raise ValueError("inconsistent partner trace")
+            r.update(partners=visits, distinct=distinct, met_bits=bits, as_old=old,
+                     code_bits=code, exact_bits=exact)
     return records
 
 
@@ -155,7 +166,7 @@ def run(args):
                            "--truth-cache", str(args.truth_cache)]
                     if args.graph_only:
                         cmd.append("--graph-only")
-                    if args.coverage:
+                    if args.coverage and arm != "calibration":
                         cmd.append("--coverage")
                     if args.wide:
                         cmd.extend(["--initial-single-pass-rounds", "2"])
@@ -199,7 +210,7 @@ def run(args):
                             raise RuntimeError("replay changed the baseline graph")
                     if args.coverage:
                         r["coverage"] = coverage(stderr, r.pop("sample_ids"))
-                        stderr = "\n".join(s for s in stderr.splitlines() if not s.startswith("COVERAGE "))
+                        stderr = "\n".join(s for s in stderr.splitlines() if not s.startswith(("COVERAGE ", "PARTNERS ")))
                     r["audit"] = audit(stderr, len(s["updates"]) if args.audit else 0,
                                        "RINND_RANK" in settings(arm))
                     print(json.dumps(r), flush=True)
@@ -222,7 +233,7 @@ if __name__ == "__main__":
     p.add_argument("--modes", nargs="+", choices=("sq4", "sq8"), default=["sq4", "sq8"])
     p.add_argument("--jobs", type=int, default=8)
     p.add_argument("--audit", action="store_true")
-    p.add_argument("--coverage", action="store_true", help="instrument first-join truth coverage, invalidates timings")
+    p.add_argument("--coverage", action="store_true", help="trace first-join coverage and all sampled partners, invalidates timings")
     p.add_argument("--graph-only", action="store_true")
     p.add_argument("--wide", action="store_true", help="use 40 slots and two single-pass rounds for all SQ8 arms")
     p.add_argument("--budget", type=int, choices=range(1, 101), metavar="PERCENT",

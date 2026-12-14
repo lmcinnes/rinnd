@@ -370,6 +370,8 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
     #[allow(unused_mut)]
     let mut distinct_join_pairs: Vec<usize> = Vec::new();
     #[cfg(feature = "bench-internals")]
+    let mut partners = None;
+    #[cfg(feature = "bench-internals")]
     let mut budget = allocation::Budget::from_env();
     #[cfg(feature = "bench-internals")]
     let replay = budget.rounds();
@@ -455,8 +457,13 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
                 lists
             };
             #[cfg(feature = "bench-internals")]
-            if actual_iters == 1 {
-                priority::audit_first_join($graph, &candidates);
+            {
+                if actual_iters == 1 {
+                    partners = priority::audit_first_join($graph, &candidates);
+                }
+                if let Some(trace) = &mut partners {
+                    trace.observe(&candidates);
+                }
             }
             candidate_seconds.push(t_cand_start.elapsed().as_secs_f64());
             candidate_phases.push(phases);
@@ -660,6 +667,10 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         );
     }
 
+    #[cfg(feature = "bench-internals")]
+    if let Some(trace) = &mut partners {
+        trace.start_exact();
+    }
     while actual_iters < replay.unwrap_or(params.n_iters) {
         if iterate!(&mut neighbor_graph, &exact, "") <= threshold && replay.is_none() {
             if params.verbose {
@@ -676,6 +687,10 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         }
     }
 
+    #[cfg(feature = "bench-internals")]
+    if let Some(trace) = partners {
+        trace.report();
+    }
     #[cfg(feature = "candidate-workspace")]
     {
         let started = Instant::now();

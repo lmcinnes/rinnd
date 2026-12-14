@@ -363,10 +363,11 @@ fn common(mut a: &[i32], mut b: &[i32]) -> usize {
 /// For each missing directed truth edge count both the possible common
 /// hubs and those that actually retained both endpoints. The truth file
 /// is read after selection and is never used to choose candidates.
-pub(super) fn audit_first_join(graph: &NeighborHeap, lists: &CandidateSets) {
-    let Some(path) = std::env::var_os("RINND_RANK_REFERENCE") else { return };
+pub(super) fn audit_first_join(graph: &NeighborHeap, lists: &CandidateSets) -> Option<Partners> {
+    let path = std::env::var_os("RINND_RANK_REFERENCE")?;
     let bytes = std::fs::read(path).expect("missing sample reference");
     assert_eq!(bytes.len() % (31 * 4), 0);
+    let mut trace = Partners::new(graph.n_points);
     let offers = incidence(graph);
     let mut chosen = vec![Vec::new(); graph.n_points];
     let mut degree = vec![0usize; graph.n_points];
@@ -386,6 +387,7 @@ pub(super) fn audit_first_join(graph: &NeighborHeap, lists: &CandidateSets) {
         let mut ids = record.chunks_exact(4)
             .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
         let q = ids.next().unwrap();
+        trace.sample(q, ids.clone().map(|x| x as i32).collect());
         let (mut present, mut possible, mut covered, mut visits) = (0u32, 0u32, 0u32, 0);
         for (slot, p) in ids.enumerate() {
             let bit = 1 << slot;
@@ -408,6 +410,89 @@ pub(super) fn audit_first_join(graph: &NeighborHeap, lists: &CandidateSets) {
             degree[q], offers[q].len(), chosen[q].len(),
             present.count_ones(), possible.count_ones(), covered.count_ones());
     }
+    Some(trace)
+}
+
+// Audit only. Retain both orientations for sampled endpoints, including
+// repeat visits within a hub and across precision changes. No old-old pairs.
+pub(super) struct Partners {
+    index: Vec<u32>,
+    rows: Vec<PartnerRow>,
+}
+
+struct PartnerRow {
+    id: usize,
+    truth: Vec<i32>,
+    visits: Vec<i32>,
+    as_old: usize,
+    code_end: usize,
+}
+
+impl Partners {
+    fn new(n: usize) -> Self {
+        Self { index: vec![u32::MAX; n], rows: Vec::new() }
+    }
+
+    fn sample(&mut self, id: usize, truth: Vec<i32>) {
+        assert_eq!(self.index[id], u32::MAX);
+        self.index[id] = self.rows.len() as u32;
+        self.rows.push(PartnerRow { id, truth, visits: Vec::new(), as_old: 0, code_end: 0 });
+    }
+
+    fn visit(&mut self, endpoints: &[i32], partners: &[i32], old: bool) {
+        for &q in endpoints {
+            if q >= 0 {
+                let index = self.index[q as usize];
+                if index != u32::MAX {
+                    let row = &mut self.rows[index as usize];
+                    let before = row.visits.len();
+                    row.visits.extend(partners.iter().copied().filter(|&p| p >= 0 && p != q));
+                    if old {
+                        row.as_old += row.visits.len() - before;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn observe(&mut self, lists: &CandidateSets) {
+        for h in 0..lists.n_vertices {
+            let new = lists.get_new(h);
+            let old = lists.get_old(h);
+            self.visit(new, new, false);
+            self.visit(new, old, false);
+            self.visit(old, new, true);
+        }
+    }
+
+    pub(super) fn start_exact(&mut self) {
+        for row in &mut self.rows {
+            row.code_end = row.visits.len();
+        }
+    }
+
+    pub(super) fn report(self) {
+        for PartnerRow { id, truth, mut visits, as_old, code_end } in self.rows {
+            let total = visits.len();
+            let (codes, exact) = visits.split_at_mut(code_end);
+            let code_mask = matched(&truth, codes);
+            let exact_mask = matched(&truth, exact);
+            visits.sort_unstable();
+            visits.dedup();
+            eprintln!("PARTNERS {id} {total} {} {as_old} {code_mask} {exact_mask}", visits.len());
+        }
+    }
+}
+
+fn matched(truth: &[i32], visits: &mut [i32]) -> u32 {
+    visits.sort_unstable();
+    let mut mask = 0;
+    for (slot, p) in truth.iter().enumerate() {
+        if visits.binary_search(p).is_ok() {
+            mask |= 1 << slot;
+        }
+    }
+    mask
 }
 
 // Exact coverage is measured in audit runs only. For the union count an
@@ -441,6 +526,27 @@ pub(super) fn audit(lists: &CandidateSets) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sampled_visits_match_the_join_across_rounds() {
+        let mut trace = Partners::new(4);
+        trace.sample(0, vec![1, 2]);
+        trace.sample(2, vec![0, 3]);
+        let lists = CandidateSets {
+            new_indices: vec![0, -1, 1], old_indices: vec![2, 0, 3],
+            n_vertices: 1, max_candidates: 3,
+        };
+        trace.observe(&lists);
+        trace.start_exact();
+        trace.observe(&lists);
+        assert_eq!(trace.rows[0].code_end, 4);
+        assert_eq!(trace.rows[1].code_end, 2);
+        assert_eq!(matched(&[0, 1, 2], &mut [2, 0, 2]), 5);
+        assert_eq!(trace.rows[0].as_old, 2);
+        assert_eq!(trace.rows[1].as_old, 4);
+        assert_eq!(trace.rows[0].visits, [1, 2, 3, 1].repeat(2));
+        assert_eq!(trace.rows[1].visits, [0, 1].repeat(2));
+    }
 
     #[test]
     fn radius_progress_changes_only_the_intended_odds() {

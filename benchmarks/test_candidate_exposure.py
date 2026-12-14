@@ -118,3 +118,25 @@ def test_budget_validates_every_prefix():
     early = [dict(row, before=n, used=n) for row, n in zip(counts, [11, 19])]
     with pytest.raises(ValueError, match="comparison budget"):
         budget_metrics(ref, dict(trial, pairs=early, stats=dict(stats, join_pairs=[12, 20])))
+
+
+def test_validate_sampled_partner_counts(tmp_path):
+    from summarize_exposure import partners
+    line = "COVERAGE 3 10 10 5 1 2 1 2 1 6 2\nPARTNERS 3 12 8 7 2 8"
+    base = dict(dataset="d", mode="sq4", seed=9, train_sha256="t", reference_sha256="r",
+                extension_sha256="e", graph_only=True, jobs=8, sample_size=1, stats=dict(approximate_width=30),
+                arm="base", coverage=coverage(line, [3]), final_bits=[11], graph_hits=[3])
+    path = tmp_path / "trace"
+    path.write_text(json.dumps(base)+"\n"+json.dumps(dict(base, arm="degree-2-99")))
+    row = next(partners(path))
+    assert row["repeats"] == 4 and row["discovered"] == 2 and row["final_later"] == 1
+    # Both compared edge 2 on codes. Only the trial tried it on floats.
+    trial = dict(base, arm="degree-2-99", coverage=coverage(line.replace("7 2 8", "7 2 10"), [3]))
+    path.write_text(json.dumps(dict(base, final_bits=[9], graph_hits=[2]))+"\n"+json.dumps(trial))
+    after = next(r for r in partners(path) if r["arm"] != "base")
+    assert after["fp_after_codes_net"] == after["shared_net"] == 1
+    assert after["exclusive_gain"] == after["exclusive_loss"] == 0
+    with pytest.raises(ValueError):
+        coverage(line.replace("7 2 8", "7 0 8"), [3])
+    with pytest.raises(ValueError):
+        coverage(line.replace("12 8 7", "8 12 7"), [3])

@@ -150,6 +150,58 @@ def first_join(path):
                            graph_pct=100*final.mean()/30, graph_pp=100*(final-prior).mean()/30)
 
 
+def partners(path):
+    """Count encounters from the perspective of each sampled endpoint."""
+    for d, mode, seed, group in coverage_groups(path):
+        for arm, r in group.items():
+            if arm != "base" and "calibration" in r:
+                budget_metrics(group["base"], r)
+            k = r["stats"]["approximate_width"]
+            counts = defaultdict(lambda: defaultdict(int))
+            base = group["base"]
+            trace = zip(r["coverage"], r["final_bits"], r["graph_hits"],
+                        base["coverage"], base["final_bits"], strict=True)
+            for a, bits, hits, prior, before in trace:
+                met = a["met_bits"]
+                initial = a["present_bits"]
+                if bits & ~(initial | met) or bits.bit_count() != hits:
+                    raise ValueError("final edge unaccounted for")
+                if initial != prior["present_bits"] or a["possible_bits"] != prior["possible_bits"]:
+                    raise ValueError("initial edges changed")
+                shared = initial | (met & prior["met_bits"])
+                unseen = ((1 << 30) - 1) & ~(initial | a["possible_bits"])
+                band = "low" if a["degree"] < k / 2 else "high" if a["degree"] >= 2*k else "middle"
+                for name in ("all", band):
+                    c = counts[name]
+                    c["rows"] += 1
+                    c["encounters"] += a["partners"]
+                    c["as_old"] += a["as_old"]
+                    c["distinct"] += a["distinct"]
+                    c["repeats"] += a["partners"] - a["distinct"]
+                    c["discovered"] += (met & ~initial).bit_count()
+                    c["possible_later"] += unseen.bit_count()
+                    c["met_later"] += (met & unseen).bit_count()
+                    c["final_later"] += (bits & unseen).bit_count()
+                    c["final"] += hits
+                    c["exclusive_gain"] += (bits & ~shared).bit_count()
+                    c["exclusive_loss"] += (before & ~shared).bit_count()
+                    c["shared_net"] += (bits & shared).bit_count() - (before & shared).bit_count()
+                    if "exact_bits" in a:
+                        gained = bits & ~before & shared
+                        lost = before & ~bits & shared
+                        fp_gain = gained & a["exact_bits"] & ~prior["exact_bits"]
+                        fp_loss = lost & prior["exact_bits"] & ~a["exact_bits"]
+                        both_codes = prior["code_bits"] & a["code_bits"]
+                        c["fp_gain"] += fp_gain.bit_count()
+                        c["fp_loss"] += fp_loss.bit_count()
+                        c["fp_after_codes_net"] += ((fp_gain & both_codes).bit_count()
+                                                    - (fp_loss & both_codes).bit_count())
+                        c["rechecked"] += (a["code_bits"] & a["exact_bits"]).bit_count()
+            for band, c in counts.items():
+                yield dict(dataset=d, mode=mode, seed=seed, arm=arm, band=band, **c,
+                           graph_pct=100*c["final"]/(30*c["rows"]))
+
+
 def measurement(r):
     s = r["stats"]
     return dict(wall=r.get("delivered_seconds", r["wall"]),
@@ -256,7 +308,7 @@ def builds(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     functions = {"builds": builds, "audit": diagnostics, "yi": replays,
-                 "coverage": first_join, "recovery": recovery}
+                 "coverage": first_join, "recovery": recovery, "partners": partners}
     parser.add_argument("kind", choices=functions)
     parser.add_argument("input", type=Path)
     parser.add_argument("output", type=Path)

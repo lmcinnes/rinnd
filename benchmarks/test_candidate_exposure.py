@@ -87,3 +87,34 @@ def test_paired_delivery_and_invalid_inputs(tmp_path):
                      dict(stats=dict(stats, join_pairs=[11, 5]))):
         with pytest.raises(ValueError):
             save([a, dict(b, **mismatch)])
+
+
+def test_replay_budget_counts_and_schedule():
+    from candidate_exposure import budget_records, budget_settings
+    rows, other = budget_records("note\nBUDGET 6 6 0 9\nBUDGET 11 9 1 8", {"join_pairs": [6, 10]})
+    assert other == "note"
+    assert budget_settings(dict(code=1, refresh=3, pairs=rows), 80) == dict(
+        RINND_PAIR_CAPS="6,7", RINND_CODE_ITERS="1", RINND_REFRESH="3")
+    assert settings("free+moving-2-99") == settings("moving-2-99")
+    with pytest.raises(ValueError):
+        budget_records("BUDGET 8 6 1 9", {"join_pairs": [8]})
+    with pytest.raises(ValueError):
+        budget_records("", {"join_pairs": [10]})
+
+
+def test_conditional_allocation_needs_degree_counts():
+    assert settings("rare+degree-2-99") == dict(settings("degree-2-99"), RINND_KEEP="rare")
+    with pytest.raises(ValueError):
+        settings("rare+degree-2-1")
+
+
+def test_budget_validates_every_prefix():
+    from summarize_exposure import budget_metrics
+    counts = [dict(before=n, used=n, overlap=1, nanoseconds=25) for n in (10, 20)]
+    stats = dict(join_pairs=[11, 21], approximate_iterations=1, rescore_refresh=0)
+    ref = dict(calibration=dict(pairs=counts, graph="g", code=1, refresh=0), graph_sha256="g", stats=stats)
+    trial = dict(ref, arm="uniform", pairs=counts, budget_pct=100)
+    assert budget_metrics(ref, trial)["utilization_pct"] == 100
+    early = [dict(row, before=n, used=n) for row, n in zip(counts, [11, 19])]
+    with pytest.raises(ValueError, match="comparison budget"):
+        budget_metrics(ref, dict(trial, pairs=early, stats=dict(stats, join_pairs=[12, 20])))

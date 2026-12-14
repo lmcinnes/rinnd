@@ -13,14 +13,22 @@ FIELDS = ("comparisons", "hub_pairs", "pairs", "offers", "distinct_offers", "alr
 LISTS = tuple(f"{kind}_{stat}" for kind in ("new", "union")
               for stat in ("covered", "incidences", "squares", "maximum"))
 PRIORS = ("degree", "newdegree", "front", "square", "sparse", "frozen", "online", "full", "traffic",
-          "direction", "near", "margin", "bridge")
+          "direction", "near", "margin", "bridge", "stalled", "moving", "taper", "fresh", "quiet")
 COVERAGE = ("id", "degree", "hubs", "lists", "present", "possible", "covered", "visits")
 MASKS = ("present_bits", "possible_bits", "covered_bits")
 
 
 def settings(arm):
-    if arm == "base":
+    if arm in ("base", "uniform"):
         return {}
+    if arm.partition("+")[0] in ("rare", "common", "busy", "sparsehub"):
+        keep, _, strategy = arm.partition("+")
+        rule = settings(strategy)
+        if rule.get("RINND_RANK") != "degree" or rule.get("RINND_RANK_ROUNDS") != "99":
+            raise ValueError("adaptive allocation requires degree priorities through completion")
+        return dict(rule, RINND_KEEP="sparse" if keep == "sparsehub" else keep)
+    if arm.startswith("free+"):
+        return settings(arm[5:])
     if "+" in arm:
         parts = arm.split("+")
         if len(parts) != 2:
@@ -89,6 +97,28 @@ def coverage(stderr, sample):
     return records
 
 
+def budget_records(stderr, stats):
+    rows, other = [], []
+    for line in stderr.splitlines():
+        if line.startswith("BUDGET "):
+            rows.append(dict(zip(("before", "used", "overlap", "nanoseconds"),
+                                 map(int, line.split()[1:]), strict=True)))
+        else:
+            other.append(line)
+    for row, logical in zip(rows, stats["join_pairs"], strict=True):
+        if not 0 <= logical - row["used"] <= row["overlap"] or row["used"] > row["before"]:
+            raise ValueError("inconsistent non-self comparisons")
+    return rows, "\n".join(other)
+
+
+def budget_settings(reference, percent):
+    limits = [row["used"] for row in reference["pairs"]]
+    # Protect all-new leaf work. Carry round slack forward, never borrow.
+    limits[1:] = [n * percent // 100 for n in limits[1:]]
+    return dict(RINND_PAIR_CAPS=",".join(map(str, limits)), RINND_CODE_ITERS=str(reference["code"]),
+                RINND_REFRESH=str(reference["refresh"]))
+
+
 def run(args):
     if args.wide and (args.graph_only or args.modes != ["sq8"]):
         raise ValueError("--wide needs --modes sq8 and a searchable index")
@@ -108,7 +138,18 @@ def run(args):
             for mode in order(args.modes, i, d):
                 # Use the stable mode index so reversing the mode order
                 # cannot also undo the reversal of the treatment order.
-                for pos, arm in enumerate(order(args.arms, i, d + args.modes.index(mode))):
+                arms = list(order(args.arms, i, d + args.modes.index(mode)))
+                if args.budget:
+                    arms.insert(0, "calibration")
+                for pos, arm in enumerate(arms):
+                    overrides = settings("base" if arm == "calibration" else arm)
+                    capped = args.budget and arm not in ("base", "calibration") and not arm.startswith("free+")
+                    if "RINND_KEEP" in overrides and not capped:
+                        raise ValueError("hub allocation needs a comparison budget")
+                    if arm == "calibration":
+                        overrides["RINND_PAIR_CAPS"] = "measure"
+                    elif capped:
+                        overrides.update(budget_settings(reference, args.budget))
                     cmd = [sys.executable, str(script), str(dataset), "--worker", "--seeds", str(seed),
                            "--arms", f"{arm}={args.extension}={mode}", "--jobs", str(args.jobs),
                            "--truth-cache", str(args.truth_cache)]
@@ -118,7 +159,7 @@ def run(args):
                         cmd.append("--coverage")
                     if args.wide:
                         cmd.extend(["--initial-single-pass-rounds", "2"])
-                    p = subprocess.run(cmd, env={**env, **settings(arm)}, text=True, capture_output=True)
+                    p = subprocess.run(cmd, env={**env, **overrides}, text=True, capture_output=True)
                     if p.returncode:
                         print(p.stderr, file=sys.stderr)
                         p.check_returncode()
@@ -132,8 +173,30 @@ def run(args):
                             or (not args.graph_only and (len(r["query_hits"]) != 1000
                                 or r["search"] != "sq4" or r["duplicate_query_ids"]))):
                         raise RuntimeError("invalid build or measurement")
-                    r["position"] = pos
+                    r["position"] = pos - int(bool(args.budget))
                     stderr = p.stderr
+                    if arm == "calibration":
+                        counts, stderr = budget_records(stderr, s)
+                        reference = dict(pairs=counts, code=s["approximate_iterations"],
+                                         refresh=s["rescore_refresh"], graph=r["graph_sha256"])
+                        continue
+                    if args.budget:
+                        r["calibration"] = reference
+                        if arm == "base" and r["graph_sha256"] != reference["graph"]:
+                            raise RuntimeError("calibration graph mismatch")
+                    if capped:
+                        r["budget_pct"] = args.budget
+                        r["pairs"], stderr = budget_records(stderr, s)
+                        if s["approximate_iterations"] != reference["code"] or s["rescore_refresh"] != reference["refresh"]:
+                            raise RuntimeError("unmatched precision schedule")
+                        credit = 0
+                        limits = map(int, overrides["RINND_PAIR_CAPS"].split(","))
+                        for cap, row in zip(limits, r["pairs"], strict=True):
+                            credit += cap - row["used"]
+                            if credit < 0:
+                                raise RuntimeError("exceeded comparison budget")
+                        if arm == "uniform" and args.budget == 100 and r["graph_sha256"] != reference["graph"]:
+                            raise RuntimeError("replay changed the baseline graph")
                     if args.coverage:
                         r["coverage"] = coverage(stderr, r.pop("sample_ids"))
                         stderr = "\n".join(s for s in stderr.splitlines() if not s.startswith("COVERAGE "))
@@ -162,4 +225,7 @@ if __name__ == "__main__":
     p.add_argument("--coverage", action="store_true", help="instrument first-join truth coverage, invalidates timings")
     p.add_argument("--graph-only", action="store_true")
     p.add_argument("--wide", action="store_true", help="use 40 slots and two single-pass rounds for all SQ8 arms")
+    p.add_argument("--budget", type=int, choices=range(1, 101), metavar="PERCENT",
+                   help="replay this fraction of baseline comparisons after round one. "
+                        "base and free+ arms remain unmodified. uniform replays ordinary priorities")
     run(p.parse_args())

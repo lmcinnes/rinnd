@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from precision_policy import recall_stats
-from candidate_exposure import PRIORS
+from candidate_exposure import PRIORS, budget_settings
 
 
 def write(path, rows):
@@ -163,6 +163,34 @@ def measurement(r):
                 emitted=sum(s["emitted_updates"]), changes=sum(s["updates"]))
 
 
+def budget_metrics(ref, trial):
+    calibration = ref["calibration"]
+    if calibration != trial.get("calibration") or ref["graph_sha256"] != calibration["graph"]:
+        raise ValueError("unmatched calibration")
+    base = calibration["pairs"]
+    for row, logical in zip(base, ref["stats"]["join_pairs"], strict=True):
+        if row["used"] != row["before"] or logical != row["used"] + row["overlap"]:
+            raise ValueError("baseline comparison accounting mismatch")
+    if trial["arm"].startswith("free+"):
+        return {}
+    percent = trial["budget_pct"]
+    limits = budget_settings(calibration, percent)["RINND_PAIR_CAPS"]
+    stats = trial["stats"]
+    if stats["approximate_iterations"] != calibration["code"] or stats["rescore_refresh"] != calibration["refresh"]:
+        raise ValueError("precision schedule changed")
+    spent = allowed = 0
+    for limit, row, logical in zip(limits.split(","), trial["pairs"], stats["join_pairs"], strict=True):
+        spent += row["used"]
+        allowed += int(limit)
+        if (spent > allowed or not 0 <= logical - row["used"] <= row["overlap"]
+                or not 0 <= row["used"] <= row["before"]):
+            raise ValueError("comparison budget mismatch")
+    total = sum(row["used"] for row in base)
+    return dict(budget_pct=percent, comparisons_base=total, comparisons=spent,
+                comparisons_pct=100*(spent/total-1), utilization_pct=100*spent/allowed,
+                allocator_ms=sum(row["nanoseconds"] for row in trial["pairs"])/1e6)
+
+
 def builds(path):
     groups = defaultdict(dict)
     for r in map(json.loads, path.open()):
@@ -194,6 +222,13 @@ def builds(path):
                         or (not prior and ref["stats"][field][0] != trial["stats"][field][0])):
                     raise ValueError(f"unmatched first round or missing second round in {field}")
         out = dict(dataset=dataset, mode=mode, arm=arm, graph_only=graph_only, seeds=len(a))
+        if any("calibration" in r for r in a+b):
+            metrics = [budget_metrics(x, y) for x, y in zip(a, b)]
+            for k in ("budget_pct", "comparisons_base", "comparisons", "comparisons_pct",
+                      "utilization_pct", "allocator_ms"):
+                out[k] = np.median([m[k] for m in metrics]) if metrics[0] else None
+            if len({m.get("budget_pct") for m in metrics}) != 1:
+                raise ValueError("mixed budgets")
         for k in measurement(a[0]):
             x, y = [np.array([measurement(r)[k] for r in block]) for block in (a, b)]
             out.update({k+"_base": np.median(x), k: np.median(y),

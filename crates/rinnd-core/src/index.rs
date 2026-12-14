@@ -841,6 +841,7 @@ pub struct NNDescentBuilder<'a> {
     progressive: ProgressiveBuild,
     code_trees: bool,
     candidate_cap_multiplier: f32,
+    degree_weighting: bool,
     single_pass_candidates: bool,
     initial_single_pass_rounds: usize,
     adaptive_handoff: bool,
@@ -881,6 +882,7 @@ impl<'a> NNDescentBuilder<'a> {
             progressive: ProgressiveBuild::Auto,
             code_trees: true,
             candidate_cap_multiplier: 0.0,
+            degree_weighting: false,
             single_pass_candidates: false,
             initial_single_pass_rounds: 0,
             adaptive_handoff: false,
@@ -915,6 +917,7 @@ impl<'a> NNDescentBuilder<'a> {
             progressive: ProgressiveBuild::Auto,
             code_trees: true,
             candidate_cap_multiplier: 0.0,
+            degree_weighting: false,
             single_pass_candidates: false,
             initial_single_pass_rounds: 0,
             adaptive_handoff: false,
@@ -1064,6 +1067,15 @@ impl<'a> NNDescentBuilder<'a> {
         self
     }
 
+    /// Favor candidates with fewer sampled incoming edges throughout graph
+    /// construction. In rounds two and three, use packed overlap estimates
+    /// to remove redundant old candidates. This changes the graph and can
+    /// increase build time. Off by default for both kinds of index.
+    pub fn degree_weighting(mut self, enabled: bool) -> Self {
+        self.degree_weighting = enabled;
+        self
+    }
+
     /// Give new edges one round of candidate sampling, with higher priority
     /// for reverse edges. For progressive builds below 512 dimensions,
     /// switch to float after at most two rounds. SQ8 halves the candidate
@@ -1187,6 +1199,7 @@ impl<'a> NNDescentBuilder<'a> {
             progressive: self.progressive,
             code_trees: self.code_trees,
             candidate_cap_multiplier: self.candidate_cap_multiplier,
+            degree_weighting: self.degree_weighting,
             single_pass_candidates: self.single_pass_candidates,
             initial_single_pass_rounds: if use_graph_defaults && self.progressive == ProgressiveBuild::Sq4 {
                 2
@@ -1298,6 +1311,7 @@ impl<'a> NNDescentBuilder<'a> {
             progressive: self.progressive,
             code_trees: self.code_trees,
             candidate_cap_multiplier: self.candidate_cap_multiplier,
+            degree_weighting: self.degree_weighting,
             single_pass_candidates: self.single_pass_candidates,
             initial_single_pass_rounds: self.initial_single_pass_rounds,
             adaptive_handoff: self.adaptive_handoff,

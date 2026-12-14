@@ -762,6 +762,30 @@ def test_single_pass_candidates(mode, graph_only):
     assert recall > 0.97
 
 
+@pytest.mark.parametrize("mode", ["sq4", "sq8", False])
+@pytest.mark.parametrize("graph_only,jobs", [(True, 2), (False, 1)])
+def test_degree_weighting(mode, graph_only, jobs):
+    data, _ = clustered_data(n_points=900, dimension=64)
+    opts = dict(n_neighbors=12, max_candidates=9, graph_only=graph_only, n_jobs=jobs,
+                progressive_build=mode, n_trees=2, n_iters=6, random_state=27, delta=0.0)
+    base = rinnd.RINND(data, **opts)
+    off = rinnd.RINND(data, degree_weighting=False, **opts)
+    weighted = rinnd.RINND(data, degree_weighting=True, **opts)
+    repeat = rinnd.RINND(data, degree_weighting=True, **opts)
+    assert not base.build_stats["degree_weighting"]
+    assert weighted.build_stats["degree_weighting"]
+    assert weighted.build_stats["updates"] != base.build_stats["updates"]
+    for key in ("initial_single_pass_rounds", "adaptive_handoff"):
+        assert weighted.build_stats[key] == base.build_stats[key]
+    for x, y in ((base, off), (weighted, repeat)):
+        for a, b in zip(x.neighbor_graph, y.neighbor_graph):
+            np.testing.assert_array_equal(a, b)
+    ids, distances = weighted.neighbor_graph
+    assert np.all(ids >= 0) and np.isfinite(distances).all()
+    assert np.all(ids != np.arange(len(data))[:, None])
+    assert np.all(np.diff(np.sort(ids, axis=1), axis=1) > 0)
+
+
 def test_candidate_cap_multiplier():
     data, _ = clustered_data(n_points=500, dimension=32)
     for invalid in (-1, np.inf, np.nan):

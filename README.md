@@ -416,6 +416,18 @@ of at least three iterations to take effect. Leave both single-pass
 settings at their defaults. The [adaptive handoff study](benchmarks/adaptive-handoff.md)
 reports graph and query recall separately.
 
+Use `degree_weighting=True` in Python or `.degree_weighting(true)` on
+the Rust builder to favor candidates with fewer sampled incoming
+edges. The builder estimates in-degree before each round. In rounds
+two and three it also filters old candidates using a packed signature
+of each new list. This option works for graph-only and searchable
+builds and needs no calibration. It leaves the precision schedule and
+stopping rules in place. It is off by default. Check
+`build_stats["degree_weighting"]` for the selected setting. In the
+[comparison allocation study](benchmarks/comparison-allocation.md),
+graph recall improved on all 20 graph-only builds. GloVe took about 6%
+longer and some searchable SQ8 builds lost recall.
+
 A separate option, `candidate_cap_multiplier=1.5`, samples frequent
 points less often using per-iteration occurrence counts. It is off by
 default. On GloVe, all-round single-pass SQ8 lost

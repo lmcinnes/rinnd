@@ -6,6 +6,7 @@
 #[cfg(feature = "bench-internals")]
 mod allocation;
 mod candidates;
+mod degree;
 mod handoff;
 #[cfg(feature = "bench-internals")]
 mod join_experiment;
@@ -83,6 +84,8 @@ pub struct NNDescentStats {
     pub intermediate_rescore_seconds: f64,
     /// Up to this many nearest edges per heap were marked new at rescore.
     pub rescore_refresh: usize,
+    /// Use sampled in-degree priorities and the early packed overlap filter.
+    pub degree_weighting: bool,
     /// Configured initial sampling window, including automatic policies.
     pub initial_single_pass_rounds: usize,
     /// Whether the adaptive schedule was active on this build.
@@ -140,6 +143,9 @@ pub struct NNDescentParams {
     /// new-candidate lists per iteration at most (see
     /// [`CandidateSets::build_from_graph_capped`]); 0 disables the cap.
     pub candidate_cap_multiplier: f32,
+    /// Use sampled in-degree priorities in all rounds and filter old
+    /// candidates by packed overlap in rounds two and three. Off by default.
+    pub degree_weighting: bool,
     /// Sample new edges once, favoring reverse candidates (experimental).
     pub single_pass_candidates: bool,
     /// Limit single-pass sampling to this many initial iterations, keeping
@@ -168,6 +174,7 @@ impl Default for NNDescentParams {
             progressive: ProgressiveBuild::Auto,
             code_trees: true,
             candidate_cap_multiplier: 0.0,
+            degree_weighting: false,
             single_pass_candidates: false,
             initial_single_pass_rounds: 0,
             adaptive_handoff: false,
@@ -422,9 +429,14 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
             #[cfg(feature = "bench-internals")]
             let settings = experiment.round(actual_iters, settings, rng);
             let (round_width, round_cap, round_single_pass) = settings;
+            #[cfg(not(feature = "candidate-workspace"))]
+            let mut candidate_workspace = candidates::CandidateWorkspace::default();
+            if params.degree_weighting {
+                candidate_workspace.sampling.begin($graph, actual_iters);
+            }
             #[cfg(all(feature = "bench-internals", feature = "candidate-workspace"))]
             {
-                candidate_workspace.incoming.prepare(n_points, actual_iters);
+                candidate_workspace.incoming.prepare(n_points, actual_iters, &mut candidate_workspace.sampling.packed);
                 candidate_workspace.sampler.begin($graph, actual_iters, round_width, round_single_pass);
             }
             #[cfg(feature = "candidate-workspace")]
@@ -436,7 +448,7 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
             #[cfg(not(feature = "candidate-workspace"))]
             let (candidates, phases) =
                 CandidateSets::build_from_graph_profiled(
-                    $graph, round_width, rng, round_cap, round_single_pass,
+                    &mut candidate_workspace, $graph, round_width, rng, round_cap, round_single_pass,
                 );
             #[cfg(feature = "bench-internals")]
             let candidates = exposure::filter(
@@ -765,6 +777,7 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         #[cfg(feature = "bench-internals")]
         intermediate_rescore_seconds,
         rescore_refresh,
+        degree_weighting: params.degree_weighting,
         initial_single_pass_rounds: initial_rounds,
         adaptive_handoff,
         handoff_probe_seconds,

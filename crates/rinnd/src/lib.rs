@@ -123,6 +123,10 @@ fn install_in_pool<R: Send>(
 ///     Defaults to two for graph-only SQ4 below 512 dimensions with at
 ///     least three iterations. Set zero to disable automatic sampling.
 ///     Searchable indexes use ordinary retries unless opted in.
+/// degree_weighting : bool, default=False
+///     Favor less frequent candidates throughout construction and filter
+///     overlapping old candidates in rounds two and three. This can improve
+///     graph recall at the cost of additional sampling work.
 /// candidate_cap_multiplier : float, default=0.0
 ///     Limit the expected number of new lists containing a point to this
 ///     multiple of max_candidates. Zero disables frequency capping.
@@ -1327,7 +1331,7 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for AnyIndexWithWorkspace<D> {
 #[pymethods]
 impl PyNNDescent {
     #[new]
-    #[pyo3(signature = (data, metric="euclidean", n_neighbors=30, n_trees=None, search_tree_leaf_budget=1, leaf_size=None, max_candidates=None, n_iters=None, delta=0.001, random_state=None, diversify_prob=1.0, pruning_degree_multiplier=1.5, verbose=false, normalize=false, cosine_distance_mode="log", quantized_candidate_width=0, quantized_rerank_width=0, tree_quantization="none", retain_fp32_data=None, input_normalized=false, graph_only=false, tree_build_strategy="auto", tree_batch_width=6, n_jobs=None, quantization=None, quantization_dims=None, rerank_precision="float32", quantization_clip=None, query_sample=None, query_neighbors=None, query_sample_options=None, diversify_alpha=1.0, vertex_order="tree", progressive_build=None, search_tree_leaf_size=None, single_pass_candidates=false, candidate_cap_multiplier=0.0, initial_single_pass_rounds=None, adaptive_handoff=None, mips_entry_points=0))]
+    #[pyo3(signature = (data, metric="euclidean", n_neighbors=30, n_trees=None, search_tree_leaf_budget=1, leaf_size=None, max_candidates=None, n_iters=None, delta=0.001, random_state=None, diversify_prob=1.0, pruning_degree_multiplier=1.5, verbose=false, normalize=false, cosine_distance_mode="log", quantized_candidate_width=0, quantized_rerank_width=0, tree_quantization="none", retain_fp32_data=None, input_normalized=false, graph_only=false, tree_build_strategy="auto", tree_batch_width=6, n_jobs=None, quantization=None, quantization_dims=None, rerank_precision="float32", quantization_clip=None, query_sample=None, query_neighbors=None, query_sample_options=None, diversify_alpha=1.0, vertex_order="tree", progressive_build=None, search_tree_leaf_size=None, single_pass_candidates=false, candidate_cap_multiplier=0.0, initial_single_pass_rounds=None, adaptive_handoff=None, mips_entry_points=0, degree_weighting=false))]
     fn new(
         data: PyReadonlyArray2<f32>,
         metric: &str,
@@ -1369,6 +1373,7 @@ impl PyNNDescent {
         initial_single_pass_rounds: Option<usize>,
         adaptive_handoff: Option<bool>,
         mips_entry_points: usize,
+        degree_weighting: bool,
     ) -> PyResult<Self> {
         if adaptive_handoff == Some(true) && (single_pass_candidates || initial_single_pass_rounds.unwrap_or(0) > 0) {
             return Err(PyValueError::new_err(
@@ -1706,6 +1711,7 @@ impl PyNNDescent {
                     max_candidates,
                     single_pass_candidates,
                     candidate_cap_multiplier,
+                    degree_weighting,
                     initial_single_pass_rounds,
                     adaptive_handoff,
                     n_iters,
@@ -1777,6 +1783,7 @@ impl PyNNDescent {
                 max_candidates,
                 single_pass_candidates,
                 candidate_cap_multiplier,
+                degree_weighting,
                 initial_single_pass_rounds.unwrap_or(0),
                 adaptive_handoff.unwrap_or(false),
                 n_iters,
@@ -2174,6 +2181,7 @@ impl PyNNDescent {
             result.set_item("intermediate_rescore_seconds", nn.intermediate_rescore_seconds)?;
         }
         result.set_item("rescore_refresh", stats.nn_descent.rescore_refresh)?;
+        result.set_item("degree_weighting", stats.nn_descent.degree_weighting)?;
         result.set_item("initial_single_pass_rounds", stats.nn_descent.initial_single_pass_rounds)?;
         result.set_item("adaptive_handoff", stats.nn_descent.adaptive_handoff)?;
         result.set_item("handoff_probe_seconds", stats.nn_descent.handoff_probe_seconds)?;
@@ -2451,6 +2459,7 @@ impl PyNNDescent {
         max_candidates: Option<usize>,
         single_pass_candidates: bool,
         candidate_cap_multiplier: f32,
+        degree_weighting: bool,
         initial_single_pass_rounds: Option<usize>,
         adaptive_handoff: Option<bool>,
         n_iters: Option<usize>,
@@ -2472,6 +2481,7 @@ impl PyNNDescent {
             .random_seed(random_seed)
             .single_pass_candidates(single_pass_candidates)
             .candidate_cap_multiplier(candidate_cap_multiplier)
+            .degree_weighting(degree_weighting)
             .progressive_build(progressive)
             .verbose(verbose);
         if let Some(rounds) = initial_single_pass_rounds {
@@ -2564,6 +2574,7 @@ impl PyNNDescent {
         max_candidates: Option<usize>,
         single_pass_candidates: bool,
         candidate_cap_multiplier: f32,
+        degree_weighting: bool,
         initial_single_pass_rounds: usize,
         adaptive_handoff: bool,
         n_iters: Option<usize>,
@@ -2601,6 +2612,7 @@ impl PyNNDescent {
             .initial_single_pass_rounds(initial_single_pass_rounds)
             .adaptive_handoff(adaptive_handoff)
             .candidate_cap_multiplier(candidate_cap_multiplier)
+            .degree_weighting(degree_weighting)
             .progressive_build(progressive)
             .pruning_degree_multiplier(pruning_degree_multiplier)
             .verbose(verbose);

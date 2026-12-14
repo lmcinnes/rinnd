@@ -11,10 +11,7 @@ use super::{CandidateSets, NeighborHeap, Ownership, UpdateRecord};
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[inline]
-fn mix(x: u32) -> u32 {
-    (x ^ (x >> 16)).wrapping_mul(0x9e37_79b1)
-}
+use super::degree::{mix, Packed};
 
 #[inline]
 fn bit(id: i32) -> u64 {
@@ -31,7 +28,6 @@ fn signature(row: &[i32]) -> u64 {
 #[derive(Default)]
 pub(super) struct Incoming {
     reverse: Vec<AtomicU64>,
-    proxy: Proxy,
 }
 
 fn level() -> u32 {
@@ -47,11 +43,18 @@ fn limit() -> usize {
 }
 
 impl Incoming {
-    pub(super) fn prepare(&mut self, n: usize, round: usize) {
+    pub(super) fn prepare(&mut self, n: usize, round: usize, packed: &mut Packed) {
         let mode = std::env::var("RINND_EXPOSURE").unwrap_or_default();
-        self.proxy.prepare(n, &mode, round);
+        let proxy = matches!(mode.as_str(), "fast" | "blend");
+        if proxy {
+            if round > 1 && round <= limit() {
+                packed.enable(n, level(), mode == "blend");
+            } else {
+                *packed = Packed::default();
+            }
+        }
         let requested = matches!(mode.as_str(), "reverse" | "common" | "both");
-        if (requested || !self.proxy.rows.is_empty()) && round > 1 && round <= limit() {
+        if (requested || proxy) && round > 1 && round <= limit() {
             assert!(
                 cfg!(feature = "active-candidates") && n >= 256 && rayon::current_num_threads() > 1
                     && (!cfg!(feature = "blocked-candidates")
@@ -65,18 +68,6 @@ impl Incoming {
         }
         self.reverse.clear();
         self.reverse.resize_with(n, || AtomicU64::new(0));
-    }
-
-    pub(super) fn finish_bucket(
-        &self, graph: &NeighborHeap, start: usize, ids: &mut [i32], width: usize,
-        new_rows: Option<&[i32]>,
-    ) {
-        if !self.proxy.rows.is_empty() {
-            match new_rows {
-                None => self.proxy.build(graph, start, ids, width),
-                Some(new) => self.proxy.prune(start, ids, width, new),
-            }
-        }
     }
 
     // Each destination has one writer in each phase. The local producer
@@ -94,88 +85,6 @@ impl Incoming {
     #[inline(always)]
     fn row(&self, i: usize) -> u64 {
         self.reverse[i].load(Ordering::Relaxed)
-    }
-}
-
-/// Use the already sampled union of incoming and outgoing candidates as
-/// a proxy for a second neighborhood. Store its occupancy in the top byte
-/// so a lookup needs one load and one intersection popcount.
-#[derive(Default)]
-struct Proxy {
-    rows: Vec<AtomicU64>,
-    level: u32,
-    include_graph: bool,
-}
-
-const BINS: u32 = 56;
-const LOW: u64 = (1 << BINS) - 1;
-
-#[inline(always)]
-fn proxy_bit(id: i32) -> u64 {
-    1 << ((mix(id as u32) as u64 * BINS as u64) >> 32)
-}
-
-fn proxy_mask(ids: &[i32]) -> u64 {
-    ids.iter().fold(0, |mask, &id| mask | if id >= 0 { proxy_bit(id) } else { 0 })
-}
-
-impl Proxy {
-    fn prepare(&mut self, n: usize, mode: &str, round: usize) {
-        if !matches!(mode, "fast" | "blend") || round == 1 || round > limit() {
-            self.rows = Vec::new();
-            return;
-        }
-        self.level = level();
-        self.include_graph = mode == "blend";
-        self.rows.clear();
-        self.rows.resize_with(n, || AtomicU64::new(0));
-    }
-
-    // The producer and remote phases are finished for this destination
-    // bucket. Its candidate IDs are still hot. One writer per word.
-    fn build(&self, graph: &NeighborHeap, start: usize, ids: &[i32], width: usize) {
-        for (offset, new) in ids.chunks_exact(width).enumerate() {
-            let h = start + offset;
-            let mut bits = proxy_mask(new);
-            if self.include_graph {
-                bits |= proxy_mask(&graph.indices[h * graph.k..(h + 1) * graph.k]);
-            }
-            let packed = bits | ((bits.count_ones() as u64) << BINS);
-            self.rows[h].store(packed, Ordering::Relaxed);
-        }
-    }
-
-    // Every new bucket has finished before any old bucket starts. A
-    // decision only affects old candidates and never changes a sketch.
-    fn prune(&self, start: usize, ids: &mut [i32], width: usize, new_ids: &[i32]) {
-        let threshold = self.level * (BINS / 4);
-        for (offset, old) in ids.chunks_exact_mut(width).enumerate() {
-            let h = start + offset;
-            let new = &new_ids[h * width..(h + 1) * width];
-            let context = if self.include_graph {
-                proxy_mask(new)
-            } else {
-                self.rows[h].load(Ordering::Relaxed) & LOW
-            };
-            let count = context.count_ones();
-            if count == 0 {
-                continue;
-            }
-            let mut kept = 0;
-            for i in 0..width {
-                let q = old[i];
-                if q < 0 {
-                    continue;
-                }
-                let packed = self.rows[q as usize].load(Ordering::Relaxed);
-                let correction = count * (packed >> BINS) as u32;
-                let covered = (context & packed).count_ones() * BINS >= threshold + correction;
-                let duplicate = context & proxy_bit(q) != 0 && contains_candidate::<true>(new, q);
-                old[kept] = q;
-                kept += (!(covered || duplicate)) as usize;
-            }
-            old[kept..].fill(-1);
-        }
     }
 }
 
@@ -204,7 +113,7 @@ pub(super) fn filter(
     let level = level();
     let method = match mode.as_str() {
         "fast" | "blend" => {
-            assert!(incoming.proxy.rows.len() == graph.n_points,
+            assert!(cfg!(all(feature = "active-candidates", feature = "candidate-workspace")),
                     "the proxy needs the parallel active candidate builder and workspace");
             return lists;
         }
@@ -512,60 +421,6 @@ mod tests {
                     assert_eq!(workspace.incoming.row(q), mask);
                 }
             });
-        }
-    }
-
-    #[test]
-    fn one_word_proxy_matches_explicit_sampled_sets() {
-        let n = 271;
-        let k = 19;
-        let mut graph = NeighborHeap::new(n, k);
-        let mut c = lists(n, k);
-        for h in 0..n {
-            for j in 0..k {
-                let i = h * k + j;
-                graph.indices[i] = ((h + 7 * j + 2) % n) as i32;
-                if h % 17 != 0 && j % 11 != 0 {
-                    c.new_indices[i] = ((h + 3 * j + 1) % n) as i32;
-                    c.old_indices[i] = ((h + 5 * j + 3) % n) as i32;
-                }
-            }
-        }
-        for blend in [false, true] {
-            let proxy = Proxy {
-                rows: (0..n).map(|_| AtomicU64::new(0)).collect(),
-                level: 14,
-                include_graph: blend,
-            };
-            let mut old = c.old_indices.clone();
-            // Include a partial final bucket and exercise nonzero row offsets.
-            for (b, ids) in c.new_indices.chunks(40 * k).enumerate() {
-                proxy.build(&graph, b * 40, ids, k);
-            }
-            for (b, ids) in old.chunks_mut(40 * k).enumerate() {
-                proxy.prune(b * 40, ids, k, &c.new_indices);
-            }
-            for (h, row) in old.chunks(k).enumerate() {
-                let context = proxy_mask(c.get_new(h));
-                let mut expected = vec![];
-                for &q in c.get_old(h) {
-                    if q < 0 || c.get_new(h).contains(&q) {
-                        continue;
-                    }
-                    let q = q as usize;
-                    let mut mask = proxy_mask(c.get_new(q));
-                    if blend {
-                        mask |= proxy_mask(&graph.indices[q * k..(q + 1) * k]);
-                    }
-                    let score = (context & mask).count_ones() as f64
-                        - (context.count_ones() * mask.count_ones()) as f64 / BINS as f64;
-                    if score < 3.5 {
-                        expected.push(q as i32);
-                    }
-                }
-                expected.resize(k, -1);
-                assert_eq!(row, expected);
-            }
         }
     }
 

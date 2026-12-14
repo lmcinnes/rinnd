@@ -265,25 +265,8 @@ impl Sampler {
     /// One row in each group of eight (16 for Sparse). The offset changes with
     /// round and block. Each ID appears at most once in a completed row.
     fn count(&mut self, ids: &[i32], width: usize) {
-        if width == 0 {
-            return;
-        }
-        self.counts.clear();
-        self.counts.resize(ids.len() / width, 0);
-        let salt = (self.round as u32).wrapping_mul(0x85eb_ca6b);
         let bits = if self.policy == Policy::Sparse { 4 } else { 3 };
-        for (block, chunk) in ids.chunks(width << bits).enumerate() {
-            let h = (block as u32 ^ salt).wrapping_mul(0x9e37_79b1);
-            let start = (h >> (32 - bits)) as usize * width;
-            if let Some(row) = chunk.get(start..start + width) {
-                for &q in row {
-                    if q >= 0 {
-                        let n = &mut self.counts[q as usize];
-                        *n = n.saturating_add(1);
-                    }
-                }
-            }
-        }
+        super::degree::sample_counts(&mut self.counts, ids, width, self.round, bits);
     }
 
     pub(super) fn observe_new(&mut self, new: &[i32], width: usize, after_leaves: bool) {

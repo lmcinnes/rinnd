@@ -46,6 +46,8 @@ def worker(args, seed, arm):
         raise ValueError(mode)
     options = dict(n_neighbors=30, random_state=seed, n_jobs=args.jobs,
                    progressive_build={"sq8": True, "exact": False}.get(mode, mode))
+    if args.degree_weighting:
+        options["degree_weighting"] = True
     if args.initial_single_pass_rounds is not None:
         options["initial_single_pass_rounds"] = args.initial_single_pass_rounds
     if args.graph_only and metric == "ip":
@@ -181,6 +183,8 @@ def run(args):
                 cmd.extend(["--initial-single-pass-rounds", str(args.initial_single_pass_rounds)])
             if args.graph_only:
                 cmd.append("--graph-only")
+            if args.degree_weighting:
+                cmd.append("--degree-weighting")
             print(time.ctime(), args.dataset.stem, seed, name, mode, file=sys.stderr, flush=True)
             raw = subprocess.check_output(cmd, env=env, text=True)
             r = json.loads(raw)
@@ -204,6 +208,7 @@ if __name__ == "__main__":
     parser.add_argument("--search", choices=("sq4", "sq8"), default="sq4")
     parser.add_argument("--initial-single-pass-rounds", type=int)
     parser.add_argument("--graph-only", action="store_true")
+    parser.add_argument("--degree-weighting", action="store_true")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--coverage", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()

@@ -164,6 +164,7 @@ pub struct CandidateSets {
 
 #[derive(Default)]
 pub(crate) struct CandidateWorkspace {
+    pub(super) sampling: super::degree::Sampling,
     #[cfg(feature = "bench-internals")]
     pub(super) incoming: super::exposure::Incoming,
     #[cfg(feature = "bench-internals")]
@@ -303,13 +304,14 @@ impl CandidateSets {
     }
 
     pub(crate) fn build_from_graph_profiled(
+        workspace: &mut CandidateWorkspace,
         graph: &mut NeighborHeap,
         max_candidates: usize,
         rng: &mut FastRng,
         cap_multiplier: f32,
         single_pass: bool,
     ) -> (Self, CandidateBuildStats) {
-        Self::build_from_graph_impl::<true, false>(graph, max_candidates, rng, &mut CandidateWorkspace::default(), cap_multiplier, single_pass, false)
+        Self::build_from_graph_impl::<true, false>(graph, max_candidates, rng, workspace, cap_multiplier, single_pass, false)
     }
 
     #[cfg(any(feature = "candidate-workspace", test))]
@@ -341,7 +343,11 @@ impl CandidateSets {
 
         #[cfg(feature = "blocked-candidates")]
         if blocked::enabled() {
-            return blocked::build::<PROFILE, REUSE>(graph, max_candidates, rng, workspace, single_pass);
+            let (mut lists, stats) = blocked::build::<PROFILE, REUSE>(
+                graph, max_candidates, rng, workspace, single_pass,
+            );
+            workspace.sampling.packed.finish_lists(graph, &mut lists);
+            return (lists, stats);
         }
 
         // The cap draws its seed only when enabled, so uncapped builds keep
@@ -354,7 +360,8 @@ impl CandidateSets {
         let cap = cap.as_ref();
 
         // Use the parallel version if we have enough vertices
-        let (candidates, mut stats) = if n_vertices >= 256 && n_threads > 1 {
+        let parallel = n_vertices >= 256 && n_threads > 1;
+        let (mut candidates, mut stats) = if parallel {
             #[cfg(feature = "active-candidates")]
             {
                 Self::build_from_graph_parallel_active::<PROFILE, REUSE>(graph, max_candidates, rng, n_threads, workspace, cap, single_pass, after_leaves)
@@ -366,6 +373,9 @@ impl CandidateSets {
         } else {
             Self::build_from_graph_sequential::<PROFILE, REUSE>(graph, max_candidates, rng, workspace, cap, single_pass)
         };
+        if !parallel || !cfg!(feature = "active-candidates") {
+            workspace.sampling.packed.finish_lists(graph, &mut candidates);
+        }
         stats.occurrence_seconds = occurrence_seconds;
         (candidates, stats)
     }
@@ -406,7 +416,8 @@ impl CandidateSets {
                 }
                 let neighbor_idx = neighbor as usize;
                 let is_new = graph.flags[row_start + j] != 0;
-                let priority = rng.next_float();
+                let draw = rng.next_float();
+                let priority = workspace.sampling.key(neighbor_idx, draw);
                 let keep_forward = !is_new || cap.map_or(true, |cap| cap.keep(i, neighbor_idx));
                 let keep_reverse = !is_new || cap.map_or(true, |cap| cap.keep(neighbor_idx, i));
 
@@ -432,11 +443,12 @@ impl CandidateSets {
 
                 // Add reverse edge (neighbor -> i) - i is candidate for neighbor
                 // The sequential sampler historically uses an independent draw.
-                let reverse_priority = if single_pass {
-                    reverse_priority(priority, true)
+                let reverse_draw = if single_pass {
+                    reverse_priority(draw, true)
                 } else {
                     rng.next_float()
                 };
+                let reverse_priority = workspace.sampling.key(i, reverse_draw);
                 let offset_n = neighbor_idx * max_candidates;
                 if is_new {
                     if keep_reverse {
@@ -558,7 +570,8 @@ impl CandidateSets {
                         }
                         let neighbor_idx = neighbor as usize;
                         let is_new = graph_flags[flat_idx] != 0;
-                        let priority = local_rng.next_float();
+                        let draw = local_rng.next_float();
+                        let priority = workspace.sampling.key(neighbor_idx, draw);
                         let keep_forward = !is_new || cap.map_or(true, |cap| cap.keep(i, neighbor_idx));
                         let keep_reverse = !is_new || cap.map_or(true, |cap| cap.keep(neighbor_idx, i));
 
@@ -596,7 +609,7 @@ impl CandidateSets {
                         // Bucket by which block the neighbor belongs to
                         let dest_block = neighbor_idx / block_size;
                         if dest_block < n_threads && keep_reverse {
-                            let priority = reverse_priority(priority, single_pass);
+                            let priority = workspace.sampling.key(i, reverse_priority(draw, single_pass));
                             if dest_block == thread_idx {
                                 // Neighbor is in our own block - handle directly
                                 let n_offset = neighbor_idx * max_candidates;
@@ -757,7 +770,7 @@ impl CandidateSets {
             graph, seeds: &thread_seeds, width: max_candidates, block_size, cap, single_pass,
             #[cfg(feature = "bench-internals")]
             incoming: &workspace.incoming,
-            #[cfg(feature = "bench-internals")]
+            sampling: &workspace.sampling,
             new_rows: None,
             #[cfg(feature = "bench-internals")]
             weights: workspace.sampler.weights(true),
@@ -783,12 +796,14 @@ impl CandidateSets {
         #[cfg(feature = "bench-internals")]
         workspace.sampler.observe_new(&new_indices, max_candidates, after_leaves);
         if !after_leaves && stats.active_vertices != 0 {
-            #[cfg(feature = "bench-internals")]
             let pass = CandidatePass {
                 new_rows: Some(&new_indices),
+                #[cfg(feature = "bench-internals")]
                 weights: workspace.sampler.weights(false),
-                graph, seeds: &thread_seeds, width: max_candidates, block_size, cap, single_pass,
+                #[cfg(feature = "bench-internals")]
                 incoming: &workspace.incoming,
+                sampling: &workspace.sampling,
+                graph, seeds: &thread_seeds, width: max_candidates, block_size, cap, single_pass,
             };
             pass.run::<PROFILE>(&mut old_indices, &mut priorities, Some(&active), &mut stats);
         }
@@ -958,7 +973,7 @@ impl ReverseOffsets for (u32, u32) {
 struct CandidatePass<'a> {
     #[cfg(feature = "bench-internals")]
     incoming: &'a super::exposure::Incoming,
-    #[cfg(feature = "bench-internals")]
+    sampling: &'a super::degree::Sampling,
     new_rows: Option<&'a [i32]>,
     #[cfg(feature = "bench-internals")]
     weights: super::priority::Weights<'a>,
@@ -1047,16 +1062,18 @@ impl CandidatePass<'_> {
                             i, dest, || graph.distances[i * graph.k + _slot],
                             priority, reverse_priority(priority, self.single_pass),
                         ));
+                        #[cfg(not(feature = "bench-internals"))]
+                        let reverse = reverse_priority(priority, self.single_pass);
+                        // Complement before scaling. Forward and reverse offers
+                        // compete as different candidates in different heaps.
+                        let priority = self.sampling.key(dest, priority);
                         if source_active && cap.is_none_or(|c| c.keep(i, dest)) {
                             push(ids, ranks, i - start, priority, neighbor);
                         }
                         if !enabled(dest) || cap.is_some_and(|c| !c.keep(dest, i)) {
                             continue;
                         }
-                        #[cfg(not(feature = "bench-internals"))]
-                        let priority = reverse_priority(priority, self.single_pass);
-                        #[cfg(feature = "bench-internals")]
-                        let priority = reverse;
+                        let priority = self.sampling.key(i, reverse);
                         if dest.wrapping_sub(start) < block {
                             #[cfg(feature = "bench-internals")]
                             self.incoming.record(dest, i);
@@ -1088,8 +1105,7 @@ impl CandidatePass<'_> {
                         push(ids, ranks, row, priority, (start + offset) as i32);
                     }
                 }
-                #[cfg(feature = "bench-internals")]
-                self.incoming.finish_bucket(graph, bucket * bucket_rows, ids, width, self.new_rows);
+                self.sampling.packed.finish_bucket(graph, bucket * bucket_rows, ids, width, self.new_rows);
             });
         drop(remote);
         stats.reverse_seconds += started.map_or(0.0, |time| time.elapsed().as_secs_f64());
@@ -1242,6 +1258,7 @@ pub(crate) mod blocked {
                     new_priority[..rows * mc].fill(f32::INFINITY);
                     old_priority[..rows * mc].fill(f32::INFINITY);
                     let mut push = |row: usize, candidate: i32, prio: f32, is_new: bool| {
+                        let prio = workspace.sampling.key(candidate as usize, prio);
                         let range = row * mc..(row + 1) * mc;
                         if is_new {
                             checked_heap_push_flat(&mut new_priority[range.clone()], &mut new_rows[range], prio, candidate);
@@ -1544,7 +1561,7 @@ mod tests {
                         let mut timed_rng = FastRng::new(42);
                         let plain = CandidateSets::build_from_graph(&mut plain_graph, width, &mut plain_rng);
                         let started = Instant::now();
-                        let (timed, stats) = CandidateSets::build_from_graph_profiled(&mut timed_graph, width, &mut timed_rng, 0.0, false);
+                        let (timed, stats) = CandidateSets::build_from_graph_profiled(&mut CandidateWorkspace::default(), &mut timed_graph, width, &mut timed_rng, 0.0, false);
                         let elapsed = started.elapsed().as_secs_f64();
                         assert_eq!(plain.new_indices, timed.new_indices);
                         assert_eq!(plain.old_indices, timed.old_indices);
@@ -1587,7 +1604,7 @@ mod tests {
             let pass = CandidatePass {
                 #[cfg(feature = "bench-internals")]
                 incoming: &super::super::exposure::Incoming::default(),
-                #[cfg(feature = "bench-internals")]
+                sampling: &super::super::degree::Sampling::default(),
                 new_rows: None,
                 #[cfg(feature = "bench-internals")]
                 weights: super::super::priority::Weights::default(),
@@ -1620,19 +1637,27 @@ mod tests {
                             }
                         }
                     }
-                    for (capped, single_pass) in [(false, false), (true, false), (false, true), (true, true)] {
+                    for (capped, single_pass, weighted) in [
+                        (false, false, false), (true, false, false), (false, true, false), (true, true, false),
+                        (false, false, true), (false, true, true), (true, true, true),
+                    ] {
                         let cap = capped.then(|| CandidateCap::new(&initial, 0.5 * width as f64, 99));
                         let mut default_graph = initial.clone();
                         let mut active_graph = initial.clone();
                         let mut default_rng = FastRng::new(42);
                         let mut active_rng = FastRng::new(42);
                         let mut workspace = CandidateWorkspace::default();
-                        let (expected, _) = CandidateSets::build_from_graph_parallel::<false, false>(
+                        if weighted {
+                            workspace.sampling.begin(&initial, 2);
+                        }
+                        let (mut expected, _) = CandidateSets::build_from_graph_parallel::<false, false>(
                             &mut default_graph, width, &mut default_rng, threads, &mut workspace, cap.as_ref(), single_pass,
                         );
                         let (actual, stats) = CandidateSets::build_from_graph_parallel_active::<true, false>(
                             &mut active_graph, width, &mut active_rng, threads, &mut workspace, cap.as_ref(), single_pass, false,
                         );
+                        // The reference materializes every old list before filtering.
+                        workspace.sampling.packed.finish_lists(&initial, &mut expected);
                         assert_eq!(expected.new_indices, actual.new_indices);
                         assert_eq!(default_graph.flags, active_graph.flags);
                         assert_eq!(default_rng.next_u64(), active_rng.next_u64());

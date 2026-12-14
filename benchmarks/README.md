@@ -6,6 +6,11 @@ Graph delivery and single-query throughput are separate workloads. The current
 priority is full-corpus graph delivery, especially for large datasets; query timing
 is not an adoption gate for lossless construction changes with identical graphs.
 
+The [path scarcity study](path-scarcity.md) compares one-way links and
+repeated partners with degree weighting and the packed filter. It tests
+how well these signals predict alternative routes through unseen hubs
+and measures which true edges survive a fixed comparison budget.
+
 The [comparison allocation study](comparison-allocation.md) holds the
 number of non-self comparisons to the baseline budget, measures how
 much recall comes from shifting work to less popular candidates and

@@ -843,6 +843,7 @@ pub struct NNDescentBuilder<'a> {
     candidate_cap_multiplier: f32,
     single_pass_candidates: bool,
     initial_single_pass_rounds: usize,
+    adaptive_handoff: bool,
     one_sided_updates: bool,
     breadth_first_batch_width: Option<usize>,
 }
@@ -880,6 +881,7 @@ impl<'a> NNDescentBuilder<'a> {
             candidate_cap_multiplier: 0.0,
             single_pass_candidates: false,
             initial_single_pass_rounds: 0,
+            adaptive_handoff: false,
             one_sided_updates: true,
             breadth_first_batch_width: Some(6),
         }
@@ -912,6 +914,7 @@ impl<'a> NNDescentBuilder<'a> {
             candidate_cap_multiplier: 0.0,
             single_pass_candidates: false,
             initial_single_pass_rounds: 0,
+            adaptive_handoff: false,
             one_sided_updates: true,
             breadth_first_batch_width: Some(6),
         }
@@ -1066,6 +1069,7 @@ impl<'a> NNDescentBuilder<'a> {
         self.single_pass_candidates = enabled;
         if enabled {
             self.initial_single_pass_rounds = 0;
+            self.adaptive_handoff = false;
         }
         self
     }
@@ -1077,7 +1081,21 @@ impl<'a> NNDescentBuilder<'a> {
     pub fn initial_single_pass_rounds(mut self, rounds: usize) -> Self {
         self.initial_single_pass_rounds = rounds;
         if rounds > 0 {
+            self.adaptive_handoff = false;
             self.single_pass_candidates = false;
+        }
+        self
+    }
+
+    /// Experimental. On progressive builds below 512 dimensions, sample
+    /// once for two rounds and adapt the precision switch and refinement.
+    /// Replaces explicit single-pass sampling options when enabled. Does
+    /// not enable progressive construction by itself.
+    pub fn adaptive_handoff(mut self, enabled: bool) -> Self {
+        self.adaptive_handoff = enabled;
+        if enabled {
+            self.single_pass_candidates = false;
+            self.initial_single_pass_rounds = 0;
         }
         self
     }
@@ -1156,6 +1174,7 @@ impl<'a> NNDescentBuilder<'a> {
             candidate_cap_multiplier: self.candidate_cap_multiplier,
             single_pass_candidates: self.single_pass_candidates,
             initial_single_pass_rounds: self.initial_single_pass_rounds,
+            adaptive_handoff: self.adaptive_handoff,
             one_sided_updates: self.one_sided_updates,
         };
         let mut rng = FastRng::new(self.random_seed);
@@ -1261,6 +1280,7 @@ impl<'a> NNDescentBuilder<'a> {
             candidate_cap_multiplier: self.candidate_cap_multiplier,
             single_pass_candidates: self.single_pass_candidates,
             initial_single_pass_rounds: self.initial_single_pass_rounds,
+            adaptive_handoff: self.adaptive_handoff,
             one_sided_updates: self.one_sided_updates,
         };
 

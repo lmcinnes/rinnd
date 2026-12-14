@@ -111,6 +111,9 @@ fn install_in_pool<R: Send>(
 ///     most two iterations. SQ8 halves the candidate limit for refinement.
 ///     SQ4 seeds it with the three closest rescored edges. Experimental,
 ///     may change recall.
+/// adaptive_handoff : bool, default=False
+///     Experimental. With explicit SQ4 or SQ8 on short vectors, sample
+///     once for two rounds, then adapt the handoff and exact refinement.
 /// initial_single_pass_rounds : int, default=0
 ///     Experimental. Give each new edge one sampling round for this many
 ///     initial iterations, then resume retries. Preserves the standard SQ8
@@ -1279,7 +1282,7 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for AnyIndexWithWorkspace<D> {
 #[pymethods]
 impl PyNNDescent {
     #[new]
-    #[pyo3(signature = (data, metric="euclidean", n_neighbors=30, n_trees=None, search_tree_leaf_budget=1, leaf_size=None, max_candidates=None, n_iters=None, delta=0.001, random_state=None, diversify_prob=1.0, pruning_degree_multiplier=1.5, verbose=false, normalize=false, cosine_distance_mode="log", quantized_candidate_width=0, quantized_rerank_width=0, tree_quantization="none", retain_fp32_data=None, input_normalized=false, graph_only=false, tree_build_strategy="auto", tree_batch_width=6, n_jobs=None, quantization=None, quantization_dims=None, rerank_precision="float32", quantization_clip=None, query_sample=None, query_neighbors=None, query_sample_options=None, diversify_alpha=1.0, vertex_order="tree", progressive_build=None, search_tree_leaf_size=None, single_pass_candidates=false, candidate_cap_multiplier=0.0, initial_single_pass_rounds=0))]
+    #[pyo3(signature = (data, metric="euclidean", n_neighbors=30, n_trees=None, search_tree_leaf_budget=1, leaf_size=None, max_candidates=None, n_iters=None, delta=0.001, random_state=None, diversify_prob=1.0, pruning_degree_multiplier=1.5, verbose=false, normalize=false, cosine_distance_mode="log", quantized_candidate_width=0, quantized_rerank_width=0, tree_quantization="none", retain_fp32_data=None, input_normalized=false, graph_only=false, tree_build_strategy="auto", tree_batch_width=6, n_jobs=None, quantization=None, quantization_dims=None, rerank_precision="float32", quantization_clip=None, query_sample=None, query_neighbors=None, query_sample_options=None, diversify_alpha=1.0, vertex_order="tree", progressive_build=None, search_tree_leaf_size=None, single_pass_candidates=false, candidate_cap_multiplier=0.0, initial_single_pass_rounds=0, adaptive_handoff=false))]
     fn new(
         data: PyReadonlyArray2<f32>,
         metric: &str,
@@ -1319,7 +1322,13 @@ impl PyNNDescent {
         single_pass_candidates: bool,
         candidate_cap_multiplier: f32,
         initial_single_pass_rounds: usize,
+        adaptive_handoff: bool,
     ) -> PyResult<Self> {
+        if adaptive_handoff && (single_pass_candidates || initial_single_pass_rounds > 0) {
+            return Err(PyValueError::new_err(
+                "adaptive_handoff controls initial sampling and cannot be combined with single_pass_candidates or initial_single_pass_rounds",
+            ));
+        }
         if single_pass_candidates && initial_single_pass_rounds > 0 {
             return Err(PyValueError::new_err(
                 "choose either single_pass_candidates or initial_single_pass_rounds",
@@ -1646,6 +1655,7 @@ impl PyNNDescent {
                     single_pass_candidates,
                     candidate_cap_multiplier,
                     initial_single_pass_rounds,
+                    adaptive_handoff,
                     n_iters,
                     delta,
                     random_state.unwrap_or(42),
@@ -1716,6 +1726,7 @@ impl PyNNDescent {
                 single_pass_candidates,
                 candidate_cap_multiplier,
                 initial_single_pass_rounds,
+                adaptive_handoff,
                 n_iters,
                 delta,
                 random_state.unwrap_or(42),
@@ -2091,6 +2102,11 @@ impl PyNNDescent {
         result.set_item("code_seconds", stats.nn_descent.code_seconds)?;
         result.set_item("approximate_iterations", stats.nn_descent.approximate_iterations)?;
         result.set_item("rescore_seconds", stats.nn_descent.rescore_seconds)?;
+        result.set_item("adaptive_handoff", stats.nn_descent.adaptive_handoff)?;
+        result.set_item("handoff_probe_seconds", stats.nn_descent.handoff_probe_seconds)?;
+        result.set_item("handoff_promoted_fraction", stats.nn_descent.handoff_promoted_fraction)?;
+        result.set_item("handoff_early_sq8", stats.nn_descent.handoff_early_sq8)?;
+        result.set_item("handoff_stopped", stats.nn_descent.handoff_stopped)?;
         result.set_item(
             "leaf_initialization_seconds",
             stats.nn_descent.leaf_initialization_seconds,
@@ -2363,6 +2379,7 @@ impl PyNNDescent {
         single_pass_candidates: bool,
         candidate_cap_multiplier: f32,
         initial_single_pass_rounds: usize,
+        adaptive_handoff: bool,
         n_iters: Option<usize>,
         delta: f32,
         random_seed: u64,
@@ -2382,6 +2399,7 @@ impl PyNNDescent {
             .random_seed(random_seed)
             .single_pass_candidates(single_pass_candidates)
             .initial_single_pass_rounds(initial_single_pass_rounds)
+            .adaptive_handoff(adaptive_handoff)
             .candidate_cap_multiplier(candidate_cap_multiplier)
             .progressive_build(progressive)
             .verbose(verbose);
@@ -2470,6 +2488,7 @@ impl PyNNDescent {
         single_pass_candidates: bool,
         candidate_cap_multiplier: f32,
         initial_single_pass_rounds: usize,
+        adaptive_handoff: bool,
         n_iters: Option<usize>,
         delta: f32,
         random_seed: u64,
@@ -2503,6 +2522,7 @@ impl PyNNDescent {
             .vertex_order(vertex_order)
             .single_pass_candidates(single_pass_candidates)
             .initial_single_pass_rounds(initial_single_pass_rounds)
+            .adaptive_handoff(adaptive_handoff)
             .candidate_cap_multiplier(candidate_cap_multiplier)
             .progressive_build(progressive)
             .pruning_degree_multiplier(pruning_degree_multiplier)

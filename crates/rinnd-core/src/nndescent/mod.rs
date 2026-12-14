@@ -4,6 +4,7 @@
 //! k-nearest neighbor graph construction.
 
 mod candidates;
+mod handoff;
 #[cfg(feature = "bench-internals")]
 mod join_experiment;
 #[cfg(feature = "bench-internals")]
@@ -60,6 +61,17 @@ pub struct NNDescentStats {
     pub approximate_iterations: usize,
     /// Re-scoring the approximate graph with exact distances.
     pub rescore_seconds: f64,
+    /// Whether the adaptive schedule was active on this build.
+    pub adaptive_handoff: bool,
+    /// Wall time of the SQ8 membership probe, zero if skipped.
+    pub handoff_probe_seconds: f64,
+    /// Fraction of eligible extra slots promoted into the top k by FP32.
+    /// None when no full heap was sampled or the probe did not run.
+    pub handoff_promoted_fraction: Option<f64>,
+    /// Switched to FP32 after two SQ8 rounds on advice of the probe.
+    pub handoff_early_sq8: bool,
+    /// The adaptive rule ended refinement before convergence or the limit.
+    pub handoff_stopped: bool,
 }
 
 impl NNDescentStats {
@@ -69,6 +81,7 @@ impl NNDescentStats {
             + self.leaf_initialization_seconds
             + self.candidate_seconds.iter().sum::<f64>()
             + self.update_seconds.iter().sum::<f64>()
+            + self.handoff_probe_seconds
             + self.rescore_seconds
     }
 }
@@ -108,6 +121,9 @@ pub struct NNDescentParams {
     /// Limit single-pass sampling to this many initial iterations, keeping
     /// the default precision schedule. Zero disables it.
     pub initial_single_pass_rounds: usize,
+    /// Adapt the handoff and float stopping criterion on short progressive builds.
+    /// Explicit single-pass sampling settings take precedence in this struct.
+    pub adaptive_handoff: bool,
     /// Check each endpoint's threshold before queuing its update (default true).
     /// Packed local joins still use two-sided records.
     pub one_sided_updates: bool,
@@ -130,6 +146,7 @@ impl Default for NNDescentParams {
             candidate_cap_multiplier: 0.0,
             single_pass_candidates: false,
             initial_single_pass_rounds: 0,
+            adaptive_handoff: false,
             one_sided_updates: true,
         }
     }
@@ -329,6 +346,18 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
     #[allow(unused_mut)]
     let mut distinct_join_pairs: Vec<usize> = Vec::new();
     let mut actual_iters = 0;
+    let adaptive_handoff = params.adaptive_handoff
+        && !params.single_pass_candidates
+        && params.initial_single_pass_rounds == 0
+        && codes.is_some()
+        && dim < progressive::MIN_DIMENSION
+        && params.n_iters > 2;
+    let initial_rounds = if adaptive_handoff { 2 } else { params.initial_single_pass_rounds };
+    let mut handoff_early_sq8 = false;
+    let mut handoff_probe_seconds = 0.0;
+    let mut handoff_promoted_fraction = None;
+    let mut handoff_stopped = false;
+    let slots = n_points * params.n_neighbors;
     #[cfg(feature = "candidate-workspace")]
     let mut candidate_workspace = candidates::CandidateWorkspace::default();
     let threshold = (params.delta * params.n_neighbors as f32 * n_points as f32) as usize;
@@ -350,7 +379,7 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
             let settings = (
                 effective_max_candidates,
                 params.candidate_cap_multiplier,
-                params.single_pass_candidates || actual_iters <= params.initial_single_pass_rounds,
+                params.single_pass_candidates || actual_iters <= initial_rounds,
             );
             #[cfg(feature = "bench-internals")]
             let settings = experiment.round(actual_iters, settings, rng);
@@ -442,6 +471,16 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
             if iterate!(&mut approximate, &codes, label) <= threshold {
                 break;
             }
+            if adaptive_handoff && !sq4 && approximate_iterations == 2 {
+                let started = Instant::now();
+                handoff_promoted_fraction =
+                    handoff::promotions(&approximate, &exact, params.n_neighbors);
+                handoff_early_sq8 = handoff::switch_sq8(&updates, slots, handoff_promoted_fraction);
+                handoff_probe_seconds = started.elapsed().as_secs_f64();
+                if handoff_early_sq8 {
+                    break;
+                }
+            }
         }
         drop(codes);
         if switch_early && !sq4 {
@@ -457,7 +496,7 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         let started = Instant::now();
         // Short SQ4 builds switch after at most two rounds. With no pending
         // retries, seed the float pass from the three closest exact edges.
-        let refresh = (params.single_pass_candidates || params.initial_single_pass_rounds > 0)
+        let refresh = (params.single_pass_candidates || initial_rounds > 0)
             && sq4 && switch_early && actual_iters < params.n_iters;
         let refresh_count = if refresh { 3 } else { 0 };
         #[cfg(feature = "bench-internals")]
@@ -504,6 +543,13 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
             if params.verbose {
                 println!("Converged after {} iterations", actual_iters);
             }
+            break;
+        }
+        if adaptive_handoff
+            && actual_iters < params.n_iters
+            && handoff::finish(&updates, approximate_iterations, slots, sq4, handoff_early_sq8)
+        {
+            handoff_stopped = true;
             break;
         }
     }
@@ -565,6 +611,11 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         code_seconds,
         approximate_iterations,
         rescore_seconds,
+        adaptive_handoff,
+        handoff_probe_seconds,
+        handoff_promoted_fraction,
+        handoff_early_sq8,
+        handoff_stopped,
     };
 
     (neighbor_graph, stats)

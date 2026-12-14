@@ -318,17 +318,93 @@ from a tree built from that graph (see [Search trees](#search-trees)).
 
 ### Progressive builds
 
-On wide data most of a build goes into distances in the RP-tree leaf join and
-the first NN-descent iterations, which only need to find roughly the right
-neighbours. From 512 features up (euclidean metrics, and `metric="cosine"` with
-`normalize=True`), those phases run on 8-bit codes scored with integer dot
-products (AVX-512 VNNI where available), with heaps 1.25 times wider; then
-every candidate is re-scored exactly and NN-descent finishes with float32
-distances, so the graph holds exact distances. `progressive_build=False`
-keeps every distance exact, and `True` applies it at any width. From 128
-features up, the breadth-first forest also splits 8-bit codes (only its
-leaves are needed), in every build with such a metric. `build_stats` reports
-`code_seconds`, `approximate_iterations` and `rescore_seconds`.
+The RP-tree leaf join and early NN-descent iterations can use integer
+dot products on affine codes. Construction keeps extra neighbours, rescores
+all survivors with the original float32 rows, trims to `n_neighbors` and uses
+any remaining iterations for float32 refinement. Reported graph distances
+use the original metric. The choice of neighbours remains approximate.
+
+| `progressive_build` | Construction on supported metrics |
+| --- | --- |
+| `None` or `"auto"` | SQ8 from 512 features, otherwise float32 |
+| `True` or `"sq8"` | SQ8 with `round(1.25 * k)` heap slots |
+| `"sq4"` | Packed SQ4 with `k + ceil(k / 3)` slots |
+| `False` | Float32 distances throughout |
+
+These modes support Euclidean distances, normalized cosine and the augmented
+Euclidean space of MIPS indexes. The breadth-first forest reuses the build
+codes for splits. With float32 construction it can still use SQ8 for splits
+from 128 features up. For datasets with at most `k + 1` points, construction
+skips the progressive stage.
+
+SQ4 is experimental. It packs two features per byte, with signed 8-bit
+query weights prepared once per row. Below 512 features it switches to
+float32 after at most two approximate iterations. Wider builds stay on
+codes until convergence or the iteration limit. Each candidate list stays
+bounded by the requested `k`. See [the VIBE measurements](benchmarks/README.md#packed-sq4-progressive-construction)
+for the speed and recall tradeoffs.
+
+The `n_iters` budget covers both code and float rounds. Rescoring
+survivors alone cannot find missing neighbors. In the
+[short-vector handoff benchmarks](benchmarks/vibe-handoff.md), limiting
+refinement to one float round after two code rounds cost over 17 points
+of sampled graph recall on GloVe for both precisions.
+
+```python
+index = rinnd.RINND(data, n_neighbors=30, progressive_build="sq4")
+ids, distances = index.neighbor_graph
+```
+
+The default parallel builder skips empty old-candidate lists in the first
+round. On Arm with dot-product support, progressive SQ8 and SQ4 builds
+score dense local joins in 4×4 tiles. These optimizations preserve update order.
+
+By default, new neighbors missed by the candidate sampler can be tried
+again in the next iteration. To reduce work on wide heaps, try
+`single_pass_candidates=True`. Each edge gets one round
+as a new candidate. The sampler favors reverse edges to give less
+frequently nominated points more chances to participate. With this option,
+both SQ4 and SQ8 switch to float after at most two iterations below 512
+features. On these short builds, SQ8 halves the candidate limit during
+float refinement. SQ4 keeps the full limit and marks the three closest
+rescored neighbors new for the first float pass.
+
+For a shorter experiment, `initial_single_pass_rounds=2` applies that
+sampling rule only during the first two iterations. Later iterations
+resume retries. SQ8 keeps its usual precision schedule and full float
+candidate width. Short SQ4 builds refresh the three nearest edges at
+rescore. This setting and `single_pass_candidates=True` are mutually
+exclusive. See the [join and single-query benchmarks](benchmarks/sq4-joins.md).
+
+For short vectors, try `progressive_build="sq8", adaptive_handoff=True`
+or the same option with `"sq4"`. This experimental policy controls its
+own first two sampling rounds. SQ8 checks how often FP32 rescoring
+changes the top neighbors in a small sample of heaps. Both precisions
+use successful insertions to decide how long to refine. The option
+requires a progressive build below 512 internal dimensions and a budget
+of at least three iterations to take effect. Leave both single-pass
+settings at their defaults. The [adaptive handoff study](benchmarks/adaptive-handoff.md)
+reports graph and query recall separately.
+
+A separate option, `candidate_cap_multiplier=1.5`, samples frequent
+points less often using per-iteration occurrence counts. All sampling
+options can change recall and are off by default. On GloVe, single-pass SQ8 lost
+11.45 percentage points of graph recall@30. Check graph and query recall
+on representative data before enabling it. See the
+[VIBE results](benchmarks/vibe-joins.md).
+
+`build_stats["join_pairs"]` counts potential candidate pairs per iteration,
+including self matches skipped during scoring. `build_stats["emitted_updates"]`
+counts records queued for heap updates. A record can cover two endpoints
+owned by one worker. `build_stats["updates"]` counts successful heap
+insertions, including entries that are subsequently evicted.
+
+`progressive_build` and search `quantization` are independent. Both graph-only
+and searchable builds report `progressive_bits`, `approximate_width`,
+`progressive_bytes`, `code_seconds`, `approximate_iterations` and
+`rescore_seconds` in `build_stats`. The byte count covers the padded code
+and weight arrays, row records and stored code norms. It excludes heaps,
+the input matrix, other scratch space and search structures.
 
 ### Quantized search
 
@@ -338,11 +414,24 @@ codes, scored with integer dot products (AVX-512 VNNI where available), and
 the best candidates are reranked with exact distances. `rerank_precision="float16"`
 reranks from a float16 copy of the data. Each 4-bit feature's codes span its
 0.3%-99.7% quantiles by default (`quantization_clip`), and `quantization_dims`
-codes a PCA projection instead. Set the candidate and rerank widths per query:
+codes a PCA projection instead.
+
+Use `candidate_width` to control the number of approximate finalists.
+`rerank_width` sets how many get rescored. For explicit positive widths,
+choose `k <= rerank_width <= candidate_width`. Use `rerank_width=0` to
+return approximate results from the explicit-width query methods. When
+`candidate_width=0`, those methods keep `max(k, rerank_width)` and rerank
+only if `rerank_width > k`. The ordinary `query_one` and `query_one_indices`
+methods use the index's constructor settings. By default they keep and
+rerank `2*k` finalists for affine search. Single-vector methods run on the calling
+thread. The IDs-only method skips distance output and conversion for
+affine SQ4 and SQ8.
 
 ```python
 index = rinnd.RINND(data, n_neighbors=30, quantization="sq4", rerank_precision="float16")
-ids = index.query_one_indices_quantized(q, k=10, epsilon=0.01, candidate_width=150, rerank_width=150)
+settings = dict(k=10, epsilon=0.01, candidate_width=150, rerank_width=100)
+ids = index.query_one_indices_quantized(q, **settings)
+ids, distances = index.query_one_quantized(q, **settings)
 ```
 
 ### Adapting to a sample of the queries

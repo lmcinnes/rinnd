@@ -87,16 +87,18 @@ def test_graph_truth_compares_sample_against_entire_training_set(metric):
     np.testing.assert_array_equal(np.sort(truth, axis=1), np.sort(expected, axis=1))
 
 
-def test_paired_uncertainty_uses_rows_shared_across_seeds():
+@pytest.mark.parametrize("control,policy", [("default", "single-pass"), ("early", "adaptive")])
+def test_paired_uncertainty_uses_rows_shared_across_seeds(control, policy):
     common = dict(
         dataset="fixture", mode="sq4", k=10, graph_metric="cosine", sample_sha256="same", n=20,
     )
     records = [
         dict(common, seed=seed, sampling=name, graph_hits=hits)
         for seed in (42, 73)
-        for name, hits in (("default", [9, 9, 8]), ("single-pass", [9, 10, 7]))
+        for name, hits in ((control, [9, 9, 8]), (policy, [9, 10, 7]))
     ]
     [result] = paired_graph_deltas(records)
+    assert result["control"] == control and result["sampling"] == policy
     assert result["graph_recall_delta"] == pytest.approx(0)
     half = 1.96 * 0.1 * np.sqrt((1 - 3 / 20) / 3)
     assert result["row_sampling_ci95"] == pytest.approx([-half, half])

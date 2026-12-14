@@ -6,6 +6,11 @@ Graph delivery and single-query throughput are separate workloads. The current
 priority is full-corpus graph delivery, especially for large datasets; query timing
 is not an adoption gate for lossless construction changes with identical graphs.
 
+The [adaptive handoff study](adaptive-handoff.md) tests an opt-in
+SQ8 switch and precision-specific FP32 stopping rules on the same
+five full datasets. It includes paired graph and query recall, timing,
+and a comparison with early sampling held fixed on Yi and Llama.
+
 The [short-vector handoff study](vibe-handoff.md) compares two code
 rounds and one exact round against the current SQ4 and SQ8 schedules
 on five full datasets. The SQ8 graph gains on Yi and Llama did not

@@ -2,7 +2,7 @@
 
 Build a fresh graph or searchable index per mode and seed. Search precision
 and test queries stay fixed across builds. See benchmarks/README.md and
-benchmarks/vibe-handoff.md for examples.
+benchmarks/adaptive-handoff.md for examples.
 """
 
 import argparse
@@ -136,8 +136,18 @@ def training_reference(data, metric, k, count, seed, cache=None):
     return sample, neighbors
 
 
+def resolve_handoff(sampling, mode):
+    """Pair the proposed short-vector schedule with the default for each precision."""
+    if sampling == "proposed":
+        return {"sq4": "early", "sq8": "adaptive"}[mode]
+    return sampling
+
+
 def measure(module, args, data, options, mode, seed, truth, queries, kth, metric, sampling):
-    if sampling == "single-pass":
+    sampling = resolve_handoff(sampling, mode)
+    if sampling == "adaptive":
+        options = dict(options, adaptive_handoff=True)
+    elif sampling == "single-pass":
         options = dict(options, single_pass_candidates=True)
     elif sampling == "early":
         options = dict(options, initial_single_pass_rounds=args.early_rounds)
@@ -155,7 +165,9 @@ def measure(module, args, data, options, mode, seed, truth, queries, kth, metric
     result = dict(
         dataset=args.dataset, n=len(data), dim=data.shape[1], seed=seed, mode=mode,
         jobs=args.jobs, k=args.neighbors, learn=args.learn, wall=wall,
-        sampling=sampling, initial_single_pass_rounds=options.get("initial_single_pass_rounds", 0),
+        sampling=sampling, initial_single_pass_rounds=(
+            2 if stats.get("adaptive_handoff") else options.get("initial_single_pass_rounds", 0)
+        ),
         cap_multiplier=options.get("candidate_cap_multiplier", 0),
         graph_metric="augmented_l2" if metric in ("ip", "augmented_l2") else metric,
         candidates=sum(stats["candidate_seconds"]),
@@ -170,6 +182,13 @@ def measure(module, args, data, options, mode, seed, truth, queries, kth, metric
         changes=stats["updates"], emitted=stats.get("emitted_updates"),
         join_pairs=stats.get("join_pairs"),
     )
+    if sampling == "adaptive":
+        if not stats["adaptive_handoff"]:
+            raise RuntimeError("adaptive policy requires a short progressive build")
+        result.update({key: stats[key] for key in (
+            "handoff_probe_seconds", "handoff_promoted_fraction",
+            "handoff_early_sq8", "handoff_stopped",
+        )})
     if sampling in HANDOFFS:
         plan = HANDOFFS[sampling]
         result.update(refresh=plan.refresh, exact_limit=plan.exact_rounds)
@@ -245,11 +264,13 @@ def paired_graph_deltas(records):
             # Several search epsilons can share a single graph.
             by_mode.setdefault(r["mode"], {}).setdefault(r["sampling"], {})[r["seed"]] = r
     for mode, arms in by_mode.items():
-        reference = arms.get("default")
+        # With early sampling held fixed, isolate the precision schedule.
+        control = "early" if set(arms) == {"early", "adaptive"} else "default"
+        reference = arms.get(control)
         if not reference:
             continue
         for name, runs in arms.items():
-            if name == "default":
+            if name == control:
                 continue
             if runs.keys() != reference.keys():
                 raise ValueError("expected matched graph build seeds")
@@ -272,7 +293,7 @@ def paired_graph_deltas(records):
                 se = rows.std(ddof=1) * np.sqrt((1 - len(rows) / current["n"]) / len(rows))
                 interval = [delta - 1.96 * se, delta + 1.96 * se]
             yield dict(
-                dataset=current["dataset"], mode=mode, sampling=name, sample=len(rows),
+                dataset=current["dataset"], mode=mode, control=control, sampling=name, sample=len(rows),
                 graph_recall_delta=delta, row_sampling_ci95=interval,
                 seed_deltas={seed: values.mean() for seed, values in zip(runs, diffs)},
             )
@@ -383,8 +404,9 @@ if __name__ == "__main__":
                         help="rotate the first paired run to start on the new extension")
     parser.add_argument("--modes", nargs="+", choices=["auto", "exact", "sq8", "sq4"], default=["sq8", "sq4"])
     strategies = parser.add_mutually_exclusive_group()
-    strategies.add_argument("--handoff", nargs="+", choices=["default", "early", *HANDOFFS],
-                            help="short-vector schedules for SQ4 and SQ8 (bench-internals)")
+    strategies.add_argument("--handoff", nargs="+", choices=["default", "early", "adaptive", "proposed", *HANDOFFS],
+                            help="short-vector schedules (bench-internals). Proposed uses early sampling "
+                                 "for SQ4 and adaptive handoff for SQ8.")
     strategies.add_argument(
         "--sampling", nargs="+", choices=["default", "single-pass", "early", "capped"], default=["default"],
         help="candidate strategies to compare on each seed",
@@ -408,6 +430,9 @@ if __name__ == "__main__":
     config = parser.parse_args()
     if config.handoff and (config.baseline_extension or set(config.modes) - {"sq4", "sq8"}):
         parser.error("--handoff supports --modes sq4 sq8 on the current extension only")
+    if config.handoff and "proposed" in config.handoff:
+        if config.early_rounds != 2 or set(config.handoff) - {"default", "proposed"}:
+            parser.error("proposed requires two early rounds and can only be paired with default")
     if config.early_rounds < 1:
         parser.error("--early-rounds must be positive")
     if config.baseline_modes and (

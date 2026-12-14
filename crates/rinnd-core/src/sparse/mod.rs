@@ -7,5 +7,7 @@
 //! construction, and greedy search through distance callbacks.
 
 pub mod csr;
+pub mod distance;
 
 pub use csr::{CsrError, CsrIndex, CsrMatrix, SparseRow};
+pub use distance::{RowAux, SparseDistance};

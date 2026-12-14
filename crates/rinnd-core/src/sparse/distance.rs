@@ -125,6 +125,7 @@ macro_rules! unit_distance {
     ($(#[$doc:meta])* $name:ident, $label:expr, |$s:ident, $a:ident, $aa:ident, $b:ident, $ba:ident| $body:expr) => {
         $(#[$doc])*
         #[derive(Clone, Copy, Debug, Default)]
+        #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
         pub struct $name {
             /// Number of columns, as `f32`.
             pub n: f32,

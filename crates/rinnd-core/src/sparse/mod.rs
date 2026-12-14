@@ -8,8 +8,10 @@
 
 pub mod csr;
 pub mod distance;
+pub mod index;
 pub mod tree;
 
 pub use csr::{CsrError, CsrIndex, CsrMatrix, SparseRow};
 pub use distance::{RowAux, SparseDistance};
+pub use index::{SparseNNDescentBuilder, SparseNNDescentIndex};
 pub use tree::{build_sparse_forest, build_sparse_tree, SparseFlatTree};

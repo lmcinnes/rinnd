@@ -419,7 +419,6 @@ impl AffineCodes {
 
         let code_bytes = if bits == 8 { dim } else { dim.div_ceil(2) };
         let stride = code_bytes.div_ceil(LINE) * LINE;
-        let halves = if bits == 8 { 1 } else { 2 };
         let mut codes = AlignedBytes::zeroed(n_rows * stride);
         let squares: Vec<f32> = scales.iter().map(|&s| s * s).collect();
         let row_norms: Vec<f32> = codes
@@ -443,7 +442,18 @@ impl AffineCodes {
             })
             .collect();
         let norms = if kind == AffineKind::SquaredEuclidean { row_norms } else { Vec::new() };
+        Self::finish_codes(codes, stride, offsets, scales, bits, norms, kind)
+    }
+
+    fn finish_codes(
+        codes: AlignedBytes, stride: usize, offsets: Vec<f32>, scales: Vec<f32>,
+        bits: u32, norms: Vec<f32>, kind: AffineKind,
+    ) -> Self {
+        use rayon::prelude::*;
+        let dim = offsets.len();
+        let n_rows = codes.as_slice().len() / stride;
         // Mean code at each (nibble, byte) position, from exact integer sums.
+        let halves = if bits == 8 { 1 } else { 2 };
         let width = halves * stride;
         let sums = codes
             .as_slice()

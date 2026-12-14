@@ -8,6 +8,10 @@ pub struct Fit {
     pub ranges: Option<Pair>,
     pub moments: Option<Pair>,
     pub passes: usize,
+    /// Additional square-root covariance factors. The first direction
+    /// (the mean) and the remaining diagonal are supplied in moments.
+    pub factors: Vec<Vec<f32>>,
+    pub batched: bool,
 }
 
 struct Feature {
@@ -19,6 +23,70 @@ struct Feature {
 }
 
 impl Fit {
+    /// The short-vector pilot uses the mean and seven leading covariance
+    /// directions. Bound the size of the dense eigensystem and omit the
+    /// last (lifted) coordinate. No held-out queries or labels are used.
+    pub fn rank_eight(queries: &[f32], stride: usize, clip: f32) -> Result<Self, &'static str> {
+        if queries.is_empty() || !(9..=513).contains(&stride) || queries.len() % stride != 0 {
+            return Err("rank-eight SQ4 needs sample queries with 8..=512 features");
+        }
+        let d = stride - 1;
+        let step = (queries.len() / stride).div_ceil(4096);
+        let rows = queries.chunks_exact(stride).step_by(step);
+        let n = rows.len() as f64;
+        let mut mu = vec![0.0; d];
+        for q in rows.clone() {
+            for (m, x) in mu.iter_mut().zip(q) {
+                *m += f64::from(*x);
+            }
+        }
+        for m in &mut mu {
+            *m /= n;
+            if !m.is_finite() {
+                return Err("expected finite MIPS sample queries");
+            }
+        }
+        let mut cov = vec![0.0; d * d];
+        let mut row = vec![0.0; d];
+        for q in rows {
+            for i in 0..d {
+                row[i] = f64::from(q[i]) - mu[i];
+            }
+            for (i, out) in cov.chunks_exact_mut(d).enumerate() {
+                for (sum, &x) in out[i..].iter_mut().zip(&row[i..]) {
+                    *sum += row[i] * x;
+                }
+            }
+        }
+        for i in 0..d {
+            for j in i..d {
+                cov[i * d + j] /= n;
+                cov[j * d + i] = cov[i * d + j];
+            }
+        }
+        let (values, vectors) = crate::linalg::symmetric_eigen(&cov, d);
+        let mut remaining: Vec<f64> = (0..d).map(|i| cov[i * d + i]).collect();
+        let mut factors = Vec::with_capacity(7);
+        // Match the reference encoder's order of floating point additions.
+        for k in (0..7).rev() {
+            let scale = values[k].max(0.0).sqrt();
+            factors.push(
+                (0..d)
+                    .map(|i| {
+                        let u = scale * vectors[k * d + i];
+                        remaining[i] -= u * u;
+                        u as f32
+                    })
+                    .collect(),
+            );
+        }
+        let moments = (
+            mu.into_iter().map(|v| (v * 0.5) as f32).collect(),
+            remaining.into_iter().map(|v| (v.max(0.0) * 4.0) as f32).collect(),
+        );
+        Ok(Self { clip, ranges: None, moments: Some(moments), passes: 1, factors, batched: true })
+    }
+
     /// Estimate diagonal covariance and mean from at most 4096 sample
     /// queries. The last coordinate is padding for the lifted L2 graph.
     pub fn from_queries(queries: &[f32], stride: usize, clip: f32) -> Option<Self> {
@@ -45,7 +113,7 @@ impl Fit {
             mu.into_iter().map(|v| v as f32).collect(),
             var.into_iter().map(|v| (4.0 * v / n) as f32).collect(),
         );
-        Some(Self { clip, ranges: None, moments: Some(moments), passes: 1 })
+        Some(Self { clip, ranges: None, moments: Some(moments), passes: 1, factors: vec![], batched: false })
     }
 
     pub fn encode(
@@ -63,6 +131,11 @@ impl Fit {
             || !(0.0..0.5).contains(&self.clip)
             || self.passes > 8
             || (self.passes > 0) != self.moments.is_some()
+            || (self.batched && self.moments.is_none())
+            || (!self.factors.is_empty()
+                && (self.moments.is_none()
+                    || !matches!(self.factors.len(), 1 | 3 | 7)
+                    || self.factors.iter().any(|v| v.len() != dim || v.iter().any(|x| !x.is_finite()))))
             || original_ids.is_some_and(|ids| ids.len() != data.len() / stride || self.ranges.is_some())
         {
             return Err("invalid SQ4 refit or query moment settings");
@@ -91,7 +164,10 @@ impl Fit {
             let features: Vec<_> = (0..dim)
                 .map(|j| {
                     let scale = (hi[j] - lo[j]) / 15.0;
-                    let second = mu[j] * mu[j] + var[j];
+                    let mut second = mu[j] * mu[j] + var[j];
+                    for u in &self.factors {
+                        second += u[j] * u[j];
+                    }
                     Feature {
                         lo: lo[j],
                         scale,
@@ -101,13 +177,166 @@ impl Fit {
                     }
                 })
                 .collect();
-            AffineCodes::encode_adjusted(data, stride, dim, kind, 4, &lo, &hi, |x, packed| {
-                adjust(x, packed, &features, self.passes)
-            })
+            macro_rules! ranked {
+                ($rank:literal) => {{
+                    let directions: Vec<[f32; $rank]> = (0..dim)
+                        .map(|j| std::array::from_fn(|k| if k == 0 { mu[j] } else { self.factors[k - 1][j] }))
+                        .collect();
+                    if self.batched {
+                        encode_batch(data, stride, kind, &features, &directions, self.passes)
+                    } else {
+                        AffineCodes::encode_adjusted(data, stride, dim, kind, 4, &lo, &hi, |x, packed| {
+                            adjust_ranked(x, packed, &features, &directions, self.passes)
+                        })
+                    }
+                }};
+            }
+            match self.factors.len() {
+                0 if self.batched => ranked!(1),
+                1 => ranked!(2),
+                3 => ranked!(4),
+                7 => ranked!(8),
+                _ => AffineCodes::encode_adjusted(data, stride, dim, kind, 4, &lo, &hi, |x, packed| {
+                    adjust(x, packed, &features, self.passes)
+                }),
+            }
         } else {
             AffineCodes::encode_ranges(data, stride, dim, kind, 4, &lo, &hi)
         };
         Ok((codes, (lo, hi)))
+    }
+}
+
+// Process independent vectors in lanes, keeping the serial recurrence
+// within each vector. Pack just once, after the last coordinate pass.
+fn encode_batch<const R: usize>(
+    data: &[f32],
+    stride: usize,
+    kind: AffineKind,
+    features: &[Feature],
+    directions: &[[f32; R]],
+    passes: usize,
+) -> AffineCodes {
+    use super::{AlignedBytes, LINE};
+    use rayon::prelude::*;
+    const B: usize = 8;
+    let dim = features.len();
+    let width = dim.div_ceil(2).div_ceil(LINE) * LINE;
+    let mut output = AlignedBytes::zeroed(data.len() / stride * width);
+    let offsets: Vec<_> = features.iter().map(|f| f.lo).collect();
+    let scales: Vec<_> = features.iter().map(|f| if f.scale > 0.0 { f.scale } else { 1.0 }).collect();
+    output
+        .as_mut_slice()
+        .par_chunks_mut(width * B)
+        .zip(data.par_chunks(stride * B))
+        .with_min_len(32)
+        .for_each_init(
+            || (vec![[0.0; B]; dim], vec![[0.0; B]; dim]),
+            |(values, codes), (out, rows)| {
+                let mut residual = [[0.0f32; B]; R];
+                for (lane, row) in rows.chunks_exact(stride).enumerate() {
+                    for (dst, x) in values.iter_mut().zip(row) {
+                        dst[lane] = *x;
+                    }
+                }
+                // Any unused lanes of the last group are discarded.
+                for j in 0..dim {
+                    let f = &features[j];
+                    let inv = scales[j].recip();
+                    let mut error = [0.0; B];
+                    for b in 0..B {
+                        let c = (values[j][b] - f.lo) * inv;
+                        let old = (c.clamp(0.0, 15.0) + 0.5).trunc();
+                        codes[j][b] = old;
+                        error[b] = f.lo + f.scale * old - values[j][b];
+                    }
+                    for k in 0..R {
+                        for b in 0..B {
+                            residual[k][b] += directions[j][k] * error[b];
+                        }
+                    }
+                }
+                for pass in 0..passes {
+                    for i in 0..dim {
+                        let j = if pass % 2 == 0 { i } else { dim - 1 - i };
+                        let f = &features[j];
+                        let mut dot = [0.0f32; B];
+                        for k in 0..R {
+                            for b in 0..B {
+                                dot[b] += directions[j][k] * residual[k][b];
+                            }
+                        }
+                        let mut diff = [0.0; B];
+                        for b in 0..B {
+                            let old = codes[j][b];
+                            let e = f.lo + f.scale * old - values[j][b];
+                            let delta = (dot[b] + f.variance * e) * f.inverse;
+                            let new = (old - delta).round().clamp(0.0, 15.0);
+                            codes[j][b] = new;
+                            diff[b] = new - old;
+                        }
+                        for k in 0..R {
+                            for b in 0..B {
+                                // Preserve the scalar encoders' multiplication order.
+                                residual[k][b] += if R == 1 {
+                                    directions[j][k] * f.scale * diff[b]
+                                } else {
+                                    directions[j][k] * (f.scale * diff[b])
+                                };
+                            }
+                        }
+                    }
+                }
+                for (b, row) in out.chunks_exact_mut(width).enumerate() {
+                    for (byte, pair) in row.iter_mut().zip(codes.chunks_exact(2)) {
+                        *byte = (pair[0][b] as u8) | ((pair[1][b] as u8) << 4);
+                    }
+                    if dim % 2 != 0 {
+                        row[dim / 2] = codes[dim - 1][b] as u8;
+                    }
+                }
+            },
+        );
+    AffineCodes::finish_codes(output, width, offsets, scales, 4, Vec::new(), kind)
+}
+
+// Maintain U^T e for a second moment U U^T + diag(v). The minimizer
+// needs one projection and one residual update per coordinate.
+fn adjust_ranked<const R: usize>(
+    x: &[f32],
+    packed: &mut [u8],
+    features: &[Feature],
+    directions: &[[f32; R]],
+    passes: usize,
+) {
+    let mut residual = [0.0f32; R];
+    for (j, f) in features.iter().enumerate() {
+        let code = (packed[j / 2] >> (4 * (j % 2))) & 15;
+        let e = f.lo + f.scale * f32::from(code) - x[j];
+        for k in 0..R {
+            residual[k] += directions[j][k] * e;
+        }
+    }
+    for pass in 0..passes {
+        for i in 0..features.len() {
+            let j = if pass % 2 == 0 { i } else { x.len() - 1 - i };
+            let f = &features[j];
+            let shift = 4 * (j % 2);
+            let byte = &mut packed[j / 2];
+            let old = (*byte >> shift) & 15;
+            let e = f.lo + f.scale * f32::from(old) - x[j];
+            let mut projected = 0.0;
+            for k in 0..R {
+                projected += directions[j][k] * residual[k];
+            }
+            let delta = (projected + f.variance * e) * f.inverse;
+            let new = (f32::from(old) - delta).round().clamp(0.0, 15.0) as u8;
+            let change = f.scale * (f32::from(new) - f32::from(old));
+            for k in 0..R {
+                residual[k] += directions[j][k] * change;
+            }
+            *byte = (*byte & !(15 << shift)) | (new << shift);
+        }
     }
 }
 
@@ -142,6 +371,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn batched_rounding_matches_scalar_bytes_and_reduces_ranked_error() {
+        for d in [1, 17, 128, 129, 511] {
+            let stride = d + 1;
+            let n = 73;
+            let data: Vec<_> = (0..n * stride)
+                .map(|i| if i % stride == 0 { 0.0 } else { (0.07 * i as f32).sin() })
+                .collect();
+            let kind = AffineKind::Mips { norm2: d as f32 };
+            let mut fit = Fit::from_queries(&data, stride, 0.01).unwrap();
+            fit.moments = Some(((0..d).map(|j| (j as f32).cos()).collect(), vec![0.3; d]));
+            let base = AffineCodes::encode_columns(&data, stride, d, kind, 4, Some(fit.clip));
+            for rank in [1, 2, 4, 8] {
+                fit.factors = (1..rank)
+                    .map(|k| (0..d).map(|j| (k as f32 * (j + 1) as f32 * 0.1).sin()).collect())
+                    .collect();
+                for passes in [1, 2] {
+                    fit.passes = passes;
+                    fit.batched = false;
+                    let (scalar, _) = fit.encode(&data, stride, d, kind, None).unwrap();
+                    fit.batched = true;
+                    let (batched, _) = fit.encode(&data, stride, d, kind, None).unwrap();
+                    assert_eq!(scalar.codes.as_slice(), batched.codes.as_slice());
+                    assert_eq!(scalar.means, batched.means);
+                    for (i, row) in data.chunks_exact(stride).enumerate() {
+                        let loss = |c: &AffineCodes| {
+                            let bytes = c.row(i as i32);
+                            let e: Vec<_> = (0..d)
+                                .map(|j| {
+                                    let code = (bytes[j / 2] >> (4 * (j % 2))) & 15;
+                                    f64::from(c.offsets[j] + c.scales[j] * f32::from(code) - row[j])
+                                })
+                                .collect();
+                            let (mu, v) = fit.moments.as_ref().unwrap();
+                            let squared = std::iter::once(mu)
+                                .chain(&fit.factors)
+                                .map(|u| {
+                                    u.iter().zip(&e).map(|(a, b)| f64::from(*a) * b).sum::<f64>().powi(2)
+                                })
+                                .sum::<f64>();
+                            squared + v.iter().zip(&e).map(|(a, b)| f64::from(*a) * b * b).sum::<f64>()
+                        };
+                        assert!(loss(&batched) <= loss(&base) + 1e-5);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn sample_by_original_id_survives_a_change_of_layout() {
         let n = super::super::CLIP_SAMPLE_ROWS + 2;
         let kind = AffineKind::Mips { norm2: 9.0 };
@@ -172,7 +450,7 @@ mod tests {
         let mu: Vec<f32> = (0..d).map(|i| (i as f32).cos()).collect();
         let var = vec![0.125; d];
         let kind = AffineKind::Mips { norm2: d as f32 };
-        let fit = Fit { clip: 0.03, ranges: None, moments: None, passes: 0 };
+        let fit = Fit { clip: 0.03, ranges: None, moments: None, passes: 0, factors: vec![], batched: false };
         let (base, limits) = fit.encode(&data, d + 1, d, kind, None).unwrap();
         let trial = Fit { ranges: Some(limits), moments: Some((mu.clone(), var.clone())), passes: 2, ..fit };
         let (adjusted, _) = trial.encode(&data, d + 1, d, kind, None).unwrap();

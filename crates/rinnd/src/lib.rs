@@ -243,6 +243,10 @@ trait AnyIndex: Send + Sync {
     fn mips_bound(&self, _config: Option<(&str, f32)>) -> PyResult<(usize, usize, bool)> {
         Err(PyValueError::new_err("requires a quantized MIPS index"))
     }
+    #[cfg(feature = "bench-internals")]
+    fn mips_visits(&self, _limit: usize, _batch: usize) -> PyResult<()> {
+        Err(PyValueError::new_err("requires a quantized MIPS index"))
+    }
     fn quantized_tree_storage_info(&self) -> (usize, usize, usize, usize, usize, usize) {
         (0, 0, 0, 0, 0, 0)
     }
@@ -705,6 +709,8 @@ impl AnyIndex for QuantizedI8Index {
 
 /// Sample queries and their nearest data points (`query_sample=...`), owned.
 struct OwnedQuerySample {
+    #[cfg(feature = "bench-internals")]
+    rank_eight: bool,
     queries: Vec<f32>,
     neighbors: Vec<i32>,
     n_queries: usize,
@@ -771,7 +777,7 @@ impl<D: Distance<f32> + Send + Sync> QuantizedSqIndex<D> {
         rerank_width: usize,
         seed: u64,
         #[cfg(feature = "bench-internals")] sample: Option<&OwnedQuerySample>,
-    ) -> Self {
+    ) -> PyResult<Self> {
         let encode_start = Instant::now();
         let mips = matches!(kind, AffineKind::Mips { .. });
         let features = if mips { index.dim - 1 } else { index.dim };
@@ -796,7 +802,13 @@ impl<D: Distance<f32> + Send + Sync> QuantizedSqIndex<D> {
                     &index.data, index.dim, features, kind, options.bits, options.clip_quantile,
                 );
                 #[cfg(feature = "bench-internals")]
-                if mips && options.bits == 4 && std::env::var("RINND_MIPS_SQ4_FIT").as_deref() == Ok("1") {
+                if let Some(s) = sample.filter(|s| s.rank_eight) {
+                    let fit = MipsFit::rank_eight(
+                        &s.queries, index.dim, options.clip_quantile.unwrap_or(0.0),
+                    ).map_err(PyValueError::new_err)?;
+                    fit.encode(&index.data, index.dim, features, kind, Some(&index.vertex_order))
+                        .map_err(PyValueError::new_err)?.0
+                } else if mips && options.bits == 4 && std::env::var("RINND_MIPS_SQ4_FIT").as_deref() == Ok("1") {
                     sample.and_then(|s| MipsFit::from_queries(
                         &s.queries, index.dim, options.clip_quantile.unwrap_or(0.0),
                     )).and_then(|fit| fit.encode(
@@ -817,7 +829,7 @@ impl<D: Distance<f32> + Send + Sync> QuantizedSqIndex<D> {
             .then(|| HalfRows::encode_columns(&index.data, index.dim, features, kind));
         let n_points = index.n_points;
         let initial_k = index.n_neighbors.max(1);
-        Self {
+        Ok(Self {
             index,
             codes,
             projection,
@@ -830,7 +842,7 @@ impl<D: Distance<f32> + Send + Sync> QuantizedSqIndex<D> {
             candidate_width,
             rerank_width,
             encode_seconds: encode_start.elapsed().as_secs_f64(),
-        }
+        })
     }
 
     fn default_widths(&self, k: usize) -> (usize, usize) {
@@ -973,6 +985,17 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for QuantizedSqIndex<D> {
     }
     fn export_search_tree(&self) -> Option<FlatTree> {
         self.index.export_search_tree()
+    }
+    #[cfg(feature = "bench-internals")]
+    fn mips_visits(&self, limit: usize, batch: usize) -> PyResult<()> {
+        if !matches!(self.codes.kind(), AffineKind::Mips { .. }) {
+            return Err(PyValueError::new_err("requires a quantized MIPS index"));
+        }
+        let mut scratch = self.scratch.lock().expect("quantized query mutex poisoned");
+        if !scratch.0.mips_visits(limit, batch) {
+            return Err(PyValueError::new_err("expected positive limit and batch in 1..=32"));
+        }
+        Ok(())
     }
     #[cfg(feature = "bench-internals")]
     fn mips_bound(&self, config: Option<(&str, f32)>) -> PyResult<(usize, usize, bool)> {
@@ -1182,6 +1205,10 @@ impl AnyIndex for MipsIndex {
     #[cfg(feature = "bench-internals")]
     fn refit_mips_sq4(&mut self, fit: &MipsFit, stable: bool) -> PyResult<(f64, MipsPair)> {
         self.inner.refit_mips_sq4(fit, stable)
+    }
+    #[cfg(feature = "bench-internals")]
+    fn mips_visits(&self, limit: usize, batch: usize) -> PyResult<()> {
+        self.inner.mips_visits(limit, batch)
     }
     #[cfg(feature = "bench-internals")]
     fn mips_bound(&self, config: Option<(&str, f32)>) -> PyResult<(usize, usize, bool)> {
@@ -1710,11 +1737,22 @@ impl PyNNDescent {
                         .collect();
                 }
                 let mut options = QuerySampleOptions::default();
+                #[cfg(feature = "bench-internals")]
+                let mut rank_eight = false;
                 if let Some(dict) = query_sample_options {
                     for (key, value) in dict.iter() {
                         let key: String = key.extract()?;
                         let value: usize = value.extract()?;
                         match key.as_str() {
+                            #[cfg(feature = "bench-internals")]
+                            "sq4_rank" => {
+                                if value != 8 || !mips || bits != Some(4) || !(8..=512).contains(&dim) || n_queries == 0 {
+                                    return Err(PyValueError::new_err(
+                                        "sq4_rank=8 requires MIPS SQ4 and sample queries with 8..=512 features",
+                                    ));
+                                }
+                                rank_eight = true;
+                            }
                             "edges" => options.edges = value,
                             "pivots" => options.pivots = value,
                             "candidates" => options.candidates = value,
@@ -1729,7 +1767,11 @@ impl PyNNDescent {
                         }
                     }
                 }
-                Some(OwnedQuerySample { queries, neighbors, n_queries, width, options })
+                Some(OwnedQuerySample {
+                    queries, neighbors, n_queries, width, options,
+                    #[cfg(feature = "bench-internals")]
+                    rank_eight,
+                })
             }
         };
 
@@ -2221,14 +2263,22 @@ impl PyNNDescent {
 
     /// Re-encode on a fixed graph, optionally crossing fitted ranges between indexes.
     #[cfg(feature = "bench-internals")]
-    #[pyo3(signature = (clip=0.003, ranges=None, moments=None, passes=0, stable=false))]
+    #[pyo3(signature = (clip=0.003, ranges=None, moments=None, passes=0, stable=false, factors=None, batched=false))]
     fn _refit_mips_sq4(
         &mut self, clip: f32, ranges: Option<MipsPair>, moments: Option<MipsPair>, passes: usize,
-        stable: bool,
+        stable: bool, factors: Option<Vec<Vec<f32>>>, batched: bool,
     ) -> PyResult<(f64, MipsPair)> {
-        let fit = MipsFit { clip, ranges, moments, passes };
+        let fit = MipsFit { clip, ranges, moments, passes, factors: factors.unwrap_or_default(), batched };
         let index = &mut self.index_data;
         install_in_pool(self.thread_pool.as_ref(), || index.refit_mips_sq4(&fit, stable))
+    }
+
+    /// Replace epsilon stopping with an expansion limit until the next
+    /// _mips_bound(rule) call. Only affects the quantized MIPS workspace.
+    #[cfg(feature = "bench-internals")]
+    #[pyo3(signature = (limit, batch=1))]
+    fn _mips_visits(&self, limit: usize, batch: usize) -> PyResult<()> {
+        self.index_data.mips_visits(limit, batch)
     }
 
     /// Configure MIPS stopping, or read the previous call's expansion count,
@@ -2744,7 +2794,7 @@ impl PyNNDescent {
                     random_seed,
                     #[cfg(feature = "bench-internals")]
                     query_sample.as_ref(),
-                )) as Box<dyn AnyIndex>
+                )?) as Box<dyn AnyIndex>
             }};
         }
 

@@ -49,6 +49,8 @@ mod binary;
 #[cfg(feature = "bench-internals")]
 mod mips_bound;
 #[cfg(feature = "bench-internals")]
+mod visits;
+#[cfg(feature = "bench-internals")]
 pub use binary::{BinaryCodes, BinaryStage};
 
 /// Reusable state for greedy graph search.
@@ -56,6 +58,8 @@ pub use binary::{BinaryCodes, BinaryStage};
 pub struct SearchWorkspace {
     #[cfg(feature = "bench-internals")]
     mips_bound: mips_bound::Monitor,
+    #[cfg(feature = "bench-internals")]
+    visits: visits::Buffers,
     #[cfg(feature = "bench-internals")]
     pub code_prefetch_lines: usize,
     visited: VisitedSet,
@@ -72,6 +76,13 @@ pub struct SearchWorkspace {
 }
 
 impl SearchWorkspace {
+    /// Set a rank-based MIPS search budget for this workspace. Calling
+    /// mips_bound with a rule restores ordinary radius-based search.
+    #[cfg(feature = "bench-internals")]
+    pub fn mips_visits(&mut self, limit: usize, batch: usize) -> bool {
+        self.mips_bound.configure_visits(limit, batch)
+    }
+
     /// Configure or read the experimental MIPS traversal for this workspace.
     /// Counters report expanded vertices and scored neighbors, excluding seeds.
     #[cfg(feature = "bench-internals")]
@@ -88,6 +99,8 @@ impl SearchWorkspace {
         Self {
             #[cfg(feature = "bench-internals")]
             mips_bound: mips_bound::Monitor::default(),
+            #[cfg(feature = "bench-internals")]
+            visits: visits::Buffers::default(),
             #[cfg(feature = "bench-internals")]
             code_prefetch_lines: CODE_PREFETCH_LINES,
             visited: VisitedSet::new(n_points),
@@ -846,6 +859,11 @@ pub fn greedy_search_affine_into(
     let min_distance = workspace.mips_bound.start(
         k, &workspace.result_heap, codes.kind(), tree_query, min_distance,
     );
+    #[cfg(feature = "bench-internals")]
+    if let Some((limit, batch)) = workspace.mips_bound.visits() {
+        visits::traverse(query, codes, graph, workspace, limit, batch);
+        return;
+    }
     traverse_affine(query, codes, graph, epsilon, min_distance, workspace, usize::MAX);
 }
 

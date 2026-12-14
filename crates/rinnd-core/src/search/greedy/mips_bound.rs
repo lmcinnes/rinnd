@@ -9,6 +9,7 @@ enum Rule {
     Graph,
     Norm,
     Spread,
+    Visits(usize, usize),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -25,6 +26,27 @@ pub(super) struct Monitor {
 }
 
 impl Monitor {
+    pub(super) fn configure_visits(&mut self, limit: usize, batch: usize) -> bool {
+        if limit == 0 || !(1..=32).contains(&batch) {
+            return false;
+        }
+        *self = Self { rule: Rule::Visits(limit, batch), ..Self::default() };
+        true
+    }
+
+    pub(super) fn visits(&self) -> Option<(usize, usize)> {
+        match self.rule {
+            Rule::Visits(n, b) => Some((n, b)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn finish_visits(&mut self, expanded: usize, scored: usize, stopped: bool) {
+        self.expanded = expanded;
+        self.scored = scored;
+        self.stopped = stopped;
+    }
+
     pub(super) fn configure(&mut self, name: &str, min_rate: f32) -> bool {
         if !min_rate.is_finite() || min_rate < 0.0 {
             return false;

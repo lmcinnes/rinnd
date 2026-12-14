@@ -275,7 +275,10 @@ unsafe impl Sync for RowWriter {}
 /// keep each row's `k` nearest (with their new/old flags). Rows are processed
 /// in `order` (see [`leaf_order`]): re-scoring is memory bound, and neighbours'
 /// rows are shared between points that are close in that order.
-pub(crate) fn rescore<S: PairSource>(approximate: &NeighborHeap, exact: &S, k: usize, order: &[u32]) -> NeighborHeap {
+/// Mark up to `refresh` nearest edges new for the first exact join.
+pub(crate) fn rescore<S: PairSource>(
+    approximate: &NeighborHeap, exact: &S, k: usize, order: &[u32], refresh: usize,
+) -> NeighborHeap {
     let mut graph = NeighborHeap::new(approximate.n_points, k);
     let writer = RowWriter {
         indices: graph.indices.as_mut_ptr(),
@@ -302,12 +305,13 @@ pub(crate) fn rescore<S: PairSource>(approximate: &NeighborHeap, exact: &S, k: u
                 // (infinite distance) come first.
                 scored.sort_unstable_by(|a, b| order(b, a));
                 let start = point * k + (k - scored.len());
+                let keep_flags = scored.len().saturating_sub(refresh);
                 for (position, &(distance, neighbor, flag)) in scored.iter().enumerate() {
                     // SAFETY: in bounds, and row `point` belongs to this thread (see RowWriter).
                     unsafe {
                         *writer.indices.add(start + position) = neighbor;
                         *writer.distances.add(start + position) = distance;
-                        *writer.flags.add(start + position) = flag;
+                        *writer.flags.add(start + position) = flag | u8::from(position >= keep_flags);
                     }
                 }
             }
@@ -407,7 +411,10 @@ mod tests {
             }
         }
         let order: Vec<u32> = (0..n as u32).rev().collect();
-        let graph = rescore(&approximate, &exact, k, &order);
+        let graph = rescore(&approximate, &exact, k, &order, 0);
+        let refreshed = rescore(&approximate, &exact, k, &order, 3);
+        assert_eq!(graph.indices, refreshed.indices);
+        assert_eq!(graph.distances, refreshed.distances);
         for point in 0..n {
             let (indices, distances, flags) = graph.get_row(point);
             let mut expected: Vec<(f32, i32)> = approximate
@@ -428,10 +435,12 @@ mod tests {
             }
             // A valid max-heap: the root is the largest.
             assert!(distances.iter().all(|&d| d <= distances[0]));
-            for (&q, &flag) in indices.iter().zip(flags) {
+            for (slot, (&q, &flag)) in indices.iter().zip(flags).enumerate() {
                 if q >= 0 {
                     assert_eq!(flag, u8::from(q % 2 == 0));
                 }
+                let expected_flag = flag | u8::from(q >= 0 && slot >= k - 3);
+                assert_eq!(refreshed.flags[point * k + slot], expected_flag);
             }
         }
     }

@@ -105,6 +105,15 @@ fn install_in_pool<R: Send>(
 ///     from 512 features up, for euclidean metrics and normalized cosine.
 ///     True or 'sq8' forces SQ8 on supported metrics. 'sq4' is opt-in
 ///     and independent of the search-time quantization setting.
+/// single_pass_candidates : bool, default=False
+///     Sample each new edge for one iteration, favoring reverse candidates.
+///     Below 512 features both progressive modes switch to float after at
+///     most two iterations. SQ8 halves the candidate limit for refinement.
+///     SQ4 seeds it with the three closest rescored edges. Experimental,
+///     may change recall.
+/// candidate_cap_multiplier : float, default=0.0
+///     Limit the expected number of new lists containing a point to this
+///     multiple of max_candidates. Zero disables frequency capping.
 /// vertex_order : {'tree', 'rcm'}, default='tree'
 ///     How the search index numbers (and lays out) the points: in the leaf
 ///     order of the first search tree, or by reverse Cuthill-McKee on the
@@ -1245,7 +1254,7 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for AnyIndexWithWorkspace<D> {
 #[pymethods]
 impl PyNNDescent {
     #[new]
-    #[pyo3(signature = (data, metric="euclidean", n_neighbors=30, n_trees=None, search_tree_leaf_budget=1, leaf_size=None, max_candidates=None, n_iters=None, delta=0.001, random_state=None, diversify_prob=1.0, pruning_degree_multiplier=1.5, verbose=false, normalize=false, cosine_distance_mode="log", quantized_candidate_width=0, quantized_rerank_width=0, tree_quantization="none", retain_fp32_data=None, input_normalized=false, graph_only=false, tree_build_strategy="auto", tree_batch_width=6, n_jobs=None, quantization=None, quantization_dims=None, rerank_precision="float32", quantization_clip=None, query_sample=None, query_neighbors=None, query_sample_options=None, diversify_alpha=1.0, vertex_order="tree", progressive_build=None, search_tree_leaf_size=None))]
+    #[pyo3(signature = (data, metric="euclidean", n_neighbors=30, n_trees=None, search_tree_leaf_budget=1, leaf_size=None, max_candidates=None, n_iters=None, delta=0.001, random_state=None, diversify_prob=1.0, pruning_degree_multiplier=1.5, verbose=false, normalize=false, cosine_distance_mode="log", quantized_candidate_width=0, quantized_rerank_width=0, tree_quantization="none", retain_fp32_data=None, input_normalized=false, graph_only=false, tree_build_strategy="auto", tree_batch_width=6, n_jobs=None, quantization=None, quantization_dims=None, rerank_precision="float32", quantization_clip=None, query_sample=None, query_neighbors=None, query_sample_options=None, diversify_alpha=1.0, vertex_order="tree", progressive_build=None, search_tree_leaf_size=None, single_pass_candidates=false, candidate_cap_multiplier=0.0))]
     fn new(
         data: PyReadonlyArray2<f32>,
         metric: &str,
@@ -1282,7 +1291,12 @@ impl PyNNDescent {
         vertex_order: &str,
         progressive_build: Option<&Bound<'_, PyAny>>,
         search_tree_leaf_size: Option<usize>,
+        single_pass_candidates: bool,
+        candidate_cap_multiplier: f32,
     ) -> PyResult<Self> {
+        if !candidate_cap_multiplier.is_finite() || candidate_cap_multiplier < 0.0 {
+            return Err(PyValueError::new_err("candidate_cap_multiplier must be finite and nonnegative"));
+        }
         let shape = data.shape();
         let n_points = shape[0];
         let dim = shape[1];
@@ -1598,6 +1612,8 @@ impl PyNNDescent {
                     n_trees,
                     leaf_size,
                     max_candidates,
+                    single_pass_candidates,
+                    candidate_cap_multiplier,
                     n_iters,
                     delta,
                     random_state.unwrap_or(42),
@@ -1665,6 +1681,8 @@ impl PyNNDescent {
                 search_tree_leaf_budget,
                 leaf_size,
                 max_candidates,
+                single_pass_candidates,
+                candidate_cap_multiplier,
                 n_iters,
                 delta,
                 random_state.unwrap_or(42),
@@ -2337,6 +2355,8 @@ impl PyNNDescent {
         n_trees: Option<usize>,
         leaf_size: Option<usize>,
         max_candidates: Option<usize>,
+        single_pass_candidates: bool,
+        candidate_cap_multiplier: f32,
         n_iters: Option<usize>,
         delta: f32,
         random_seed: u64,
@@ -2354,6 +2374,8 @@ impl PyNNDescent {
             .n_trees(effective_n_trees)
             .delta(delta)
             .random_seed(random_seed)
+            .single_pass_candidates(single_pass_candidates)
+            .candidate_cap_multiplier(candidate_cap_multiplier)
             .progressive_build(progressive)
             .verbose(verbose);
         if let Some(leaf_size) = leaf_size {
@@ -2438,6 +2460,8 @@ impl PyNNDescent {
         search_tree_leaf_budget: usize,
         leaf_size: Option<usize>,
         max_candidates: Option<usize>,
+        single_pass_candidates: bool,
+        candidate_cap_multiplier: f32,
         n_iters: Option<usize>,
         delta: f32,
         random_seed: u64,
@@ -2469,6 +2493,8 @@ impl PyNNDescent {
             .diversify_prob(diversify_prob)
             .diversify_relax(diversify_relax)
             .vertex_order(vertex_order)
+            .single_pass_candidates(single_pass_candidates)
+            .candidate_cap_multiplier(candidate_cap_multiplier)
             .progressive_build(progressive)
             .pruning_degree_multiplier(pruning_degree_multiplier)
             .verbose(verbose);

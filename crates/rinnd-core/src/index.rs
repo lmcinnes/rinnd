@@ -763,6 +763,7 @@ pub struct NNDescentBuilder<'a> {
     progressive: ProgressiveBuild,
     code_trees: bool,
     candidate_cap_multiplier: f32,
+    single_pass_candidates: bool,
     one_sided_updates: bool,
     breadth_first_batch_width: Option<usize>,
 }
@@ -798,7 +799,8 @@ impl<'a> NNDescentBuilder<'a> {
             progressive: ProgressiveBuild::Auto,
             code_trees: true,
             candidate_cap_multiplier: 0.0,
-            one_sided_updates: false,
+            single_pass_candidates: false,
+            one_sided_updates: true,
             breadth_first_batch_width: Some(6),
         }
     }
@@ -828,7 +830,8 @@ impl<'a> NNDescentBuilder<'a> {
             progressive: ProgressiveBuild::Auto,
             code_trees: true,
             candidate_cap_multiplier: 0.0,
-            one_sided_updates: false,
+            single_pass_candidates: false,
+            one_sided_updates: true,
             breadth_first_batch_width: Some(6),
         }
     }
@@ -973,9 +976,18 @@ impl<'a> NNDescentBuilder<'a> {
         self
     }
 
-    /// Send each local-join update only to the endpoints whose heaps can take
-    /// it (default false: to both endpoints). The opt-in `packed-updates`
-    /// record format always sends updates to both.
+    /// Give new edges one round of candidate sampling, with higher priority
+    /// for reverse edges. For progressive builds below 512 dimensions,
+    /// switch to float after at most two rounds. SQ8 halves the candidate
+    /// limit for refinement. SQ4 refreshes the three nearest edges.
+    /// Experimental, off by default. May reduce recall.
+    pub fn single_pass_candidates(mut self, enabled: bool) -> Self {
+        self.single_pass_candidates = enabled;
+        self
+    }
+
+    /// Check each endpoint's threshold before queuing updates (default true).
+    /// The opt-in `packed-updates` format keeps local joins two-sided.
     pub fn one_sided_updates(mut self, enabled: bool) -> Self {
         self.one_sided_updates = enabled;
         self
@@ -1046,6 +1058,7 @@ impl<'a> NNDescentBuilder<'a> {
             progressive: self.progressive,
             code_trees: self.code_trees,
             candidate_cap_multiplier: self.candidate_cap_multiplier,
+            single_pass_candidates: self.single_pass_candidates,
             one_sided_updates: self.one_sided_updates,
         };
         let mut rng = FastRng::new(self.random_seed);
@@ -1149,6 +1162,7 @@ impl<'a> NNDescentBuilder<'a> {
             progressive: self.progressive,
             code_trees: self.code_trees,
             candidate_cap_multiplier: self.candidate_cap_multiplier,
+            single_pass_candidates: self.single_pass_candidates,
             one_sided_updates: self.one_sided_updates,
         };
 

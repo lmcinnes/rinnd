@@ -170,7 +170,14 @@ impl NeighborHeap {
             return false;
         }
 
-        if indices.contains(&neighbor) {
+        // A full reduction vectorizes on wider rows. Small rows benefit
+        // from stopping at the first match.
+        let duplicate = if indices.len() >= 16 {
+            indices.iter().fold(0u32, |mask, &id| mask | u32::from(id == neighbor)) != 0
+        } else {
+            indices.contains(&neighbor)
+        };
+        if duplicate {
             return false;
         }
 
@@ -402,6 +409,23 @@ mod tests {
 
         // Same neighbor with larger distance should also be rejected
         assert!(!heap.checked_push(0, 3, 0.3));
+    }
+
+    #[test]
+    fn flagged_push_rejects_duplicates_including_wide_row_tails() {
+        for k in [1, 15, 16, 17, 30, 38, 40, 65] {
+            let mut heap = NeighborHeap::new(1, k);
+            for id in 0..k as i32 {
+                assert!(heap.checked_flagged_push(0, id, 1.0 + id as f32, false));
+            }
+            let before = heap.clone();
+            for id in 0..k as i32 {
+                assert!(!heap.checked_flagged_push(0, id, 0.0, true));
+            }
+            assert!(!heap.checked_flagged_push(0, k as i32, before.max_distance(0), true));
+            assert_eq!(heap.get_row(0), before.get_row(0));
+            assert!(heap.checked_flagged_push(0, k as i32, 0.0, true));
+        }
     }
 
     #[test]

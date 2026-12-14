@@ -99,8 +99,10 @@ pub struct NNDescentParams {
     /// new-candidate lists per iteration at most (see
     /// [`CandidateSets::build_from_graph_capped`]); 0 disables the cap.
     pub candidate_cap_multiplier: f32,
-    /// Send each local-join update only to the endpoints whose heaps can take
-    /// it, instead of to both.
+    /// Sample new edges once, favoring reverse candidates (experimental).
+    pub single_pass_candidates: bool,
+    /// Check each endpoint's threshold before queuing its update (default true).
+    /// Packed local joins still use two-sided records.
     pub one_sided_updates: bool,
 }
 
@@ -119,7 +121,8 @@ impl Default for NNDescentParams {
             progressive: ProgressiveBuild::Auto,
             code_trees: true,
             candidate_cap_multiplier: 0.0,
-            one_sided_updates: false,
+            single_pass_candidates: false,
+            one_sided_updates: true,
         }
     }
 }
@@ -189,7 +192,7 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
 ) -> (NeighborHeap, NNDescentStats) {
     use std::time::Instant;
 
-    let effective_max_candidates = params.max_candidates.min(60).min(params.n_neighbors);
+    let mut effective_max_candidates = params.max_candidates.min(60).min(params.n_neighbors);
 
     // A progressive build encodes first: its forest can split the codes.
     let code_started = Instant::now();
@@ -306,17 +309,17 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         ($graph:expr, $source:expr, $label:expr) => {{
             actual_iters += 1;
             // Build candidate sets (separating new from old); this also marks
-            // neighbors that appear in new_candidates as old.
+            // sampled neighbors (all existing edges in single-pass mode) as old.
             let t_cand_start = Instant::now();
             #[cfg(feature = "candidate-workspace")]
             let (candidates, phases) = CandidateSets::build_from_graph_reusing(
                 $graph, effective_max_candidates, rng, &mut candidate_workspace,
-                params.candidate_cap_multiplier,
+                params.candidate_cap_multiplier, params.single_pass_candidates,
             );
             #[cfg(not(feature = "candidate-workspace"))]
             let (candidates, phases) =
                 CandidateSets::build_from_graph_profiled(
-                    $graph, effective_max_candidates, rng, params.candidate_cap_multiplier,
+                    $graph, effective_max_candidates, rng, params.candidate_cap_multiplier, params.single_pass_candidates,
                 );
             candidate_seconds.push(t_cand_start.elapsed().as_secs_f64());
             candidate_phases.push(phases);
@@ -375,9 +378,11 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         // Updates on the codes do not measure exact convergence: converging
         // on them only switches to exact distances.
         // On short rows exact joins are cheap enough to switch while there
-        // are still many new edges. A converged SQ4 graph leaves few such
-        // edges to recover neighbours lost at the approximate cutoff.
-        let limit = if sq4 && dim < progressive::MIN_DIMENSION {
+        // are still many new edges. Both SQ4 and single-pass sampling can
+        // otherwise leave too few opportunities for exact refinement.
+        let switch_early = dim < progressive::MIN_DIMENSION
+            && (sq4 || params.single_pass_candidates);
+        let limit = if switch_early {
             params.n_iters.min(2)
         } else {
             params.n_iters
@@ -390,12 +395,22 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
             }
         }
         drop(codes);
+        if switch_early && !sq4 {
+            // With single-pass sampling the early SQ8 handoff leaves many
+            // new edges. Refine them against a half-width sample on floats.
+            // SQ4 needs the full sample to recover from coarser scores.
+            effective_max_candidates = effective_max_candidates.div_ceil(2);
+        }
         let started = Instant::now();
+        // Short SQ4 builds switch after at most two rounds. With no pending
+        // retries, seed the float pass from the three closest exact edges.
+        let refresh = params.single_pass_candidates && sq4 && switch_early && actual_iters < params.n_iters;
         let graph = progressive::rescore(
             &approximate,
             &exact,
             params.n_neighbors,
             &progressive::leaf_order(&leaf_array, n_points),
+            if refresh { 3 } else { 0 },
         );
         rescore_seconds = started.elapsed().as_secs_f64();
         if params.verbose {
@@ -649,12 +664,8 @@ fn leaf_chunks(leaves: &[Vec<i32>], leaf_size: usize) -> Vec<&[i32]> {
 /// One producer thread's leaf-join updates, bucketed by the owner of their
 /// destination vertices, so each owner reads only its own updates.
 ///
-/// A two-sided update `(p, q, d)` goes to both heaps and is written to both
-/// owners' buckets (once if they share an owner). With `one_sided`, an update
-/// only goes to the heaps whose threshold it beats, and one that can enter a
-/// single heap is written `(target, !other, d)` to the target's owner only.
-/// Thresholds only fall before the updates are applied and heaps reject
-/// `d >= threshold`, so this does not change the graph.
+/// The first endpoint is always local. A negative second endpoint encodes
+/// a single push, as in [`Ownership::route`].
 struct LeafBuckets {
     buckets: Vec<Vec<(i32, i32, f32)>>,
 }
@@ -678,19 +689,9 @@ impl LeafBuckets {
             let any = d < threshold_p.max(threshold_q);
             (any, any)
         };
-        match (to_p, to_q) {
-            (true, true) => {
-                let owner_p = ownership.owner(p as usize);
-                self.buckets[owner_p].push((p, q, d));
-                let owner_q = ownership.owner(q as usize);
-                if owner_q != owner_p {
-                    self.buckets[owner_q].push((p, q, d));
-                }
-            }
-            (true, false) => self.buckets[ownership.owner(p as usize)].push((p, !q, d)),
-            (false, true) => self.buckets[ownership.owner(q as usize)].push((q, !p, d)),
-            (false, false) => {}
-        }
+        ownership.route(p, q, to_p, to_q, |owner, target, other| {
+            self.buckets[owner].push((target, other, d));
+        });
     }
 }
 
@@ -701,17 +702,8 @@ fn apply_leaf_updates(graph: &mut NeighborHeap, updates: &[LeafBuckets], ownersh
     (0..ownership.n_owners).into_par_iter().for_each(|owner| {
         for producer in updates {
             for &(p, q, d) in &producer.buckets[owner] {
-                // SAFETY: only this thread writes rows it owns.
-                if q < 0 {
-                    unsafe { rows.push(p as usize, !q, d) };
-                    continue;
-                }
-                if ownership.owns(owner, p as usize) {
-                    unsafe { rows.push(p as usize, q, d) };
-                }
-                if ownership.owns(owner, q as usize) {
-                    unsafe { rows.push(q as usize, p, d) };
-                }
+                // SAFETY: route only sends local destinations to this owner.
+                unsafe { rows.push_owned(p, q, d) };
             }
         }
     });
@@ -812,6 +804,28 @@ impl Ownership {
         }
     }
 
+    /// Write only to the owners of eligible endpoints. Each owner receives
+    /// its own target first, so application needs no ownership test. If both
+    /// heaps are local, share a record. Otherwise !other marks a single push.
+    #[inline(always)]
+    fn route(self, p: i32, q: i32, to_p: bool, to_q: bool, mut emit: impl FnMut(usize, i32, i32)) {
+        match (to_p, to_q) {
+            (true, true) => {
+                let first = self.owner(p as usize);
+                let second = self.owner(q as usize);
+                if first == second {
+                    emit(first, p, q);
+                } else {
+                    emit(first, p, !q);
+                    emit(second, q, !p);
+                }
+            }
+            (true, false) => emit(self.owner(p as usize), p, !q),
+            (false, true) => emit(self.owner(q as usize), q, !p),
+            (false, false) => {}
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn owns(&self, owner: usize, v: usize) -> bool {
         if self.striped {
@@ -842,6 +856,18 @@ impl RawRows {
             flags: graph.flags.as_mut_ptr(),
             degree: graph.k,
         }
+    }
+
+    /// SAFETY: the record must come from [`Ownership::route`] for the
+    /// current owner, and each owner must have exclusive access to its rows.
+    #[inline(always)]
+    unsafe fn push_owned(self, target: i32, other: i32, distance: f32) -> usize {
+        let neighbor = if other < 0 { !other } else { other };
+        let mut changes = self.push(target as usize, neighbor, distance) as usize;
+        if other >= 0 {
+            changes += self.push(other as usize, target, distance) as usize;
+        }
+        changes
     }
 
     /// SAFETY: `row` must be in bounds and written by no other thread meanwhile.
@@ -939,12 +965,9 @@ fn bucket_update<Record: UpdateRecord>(
         update, row_offset, point_slot, neighbor_slot, neighbor_is_old,
     );
     buckets[point_block].push(record);
-    // A one-sided update (negative `neighbor`) only goes to `point`'s heap.
-    if update.neighbor >= 0 {
-        let neighbor_block = ownership.owner(update.neighbor as usize);
-        if point_block != neighbor_block {
-            buckets[neighbor_block].push(record);
-        }
+    let neighbor_block = ownership.owner(update.neighbor as usize);
+    if point_block != neighbor_block {
+        buckets[neighbor_block].push(record);
     }
 }
 
@@ -1208,9 +1231,8 @@ fn update_iteration_observed_source<S: PairSource, Record: UpdateRecord>(
     candidates: &CandidateSets,
     source: &S,
     one_sided: bool,
-    mut observe: impl FnMut(&[Vec<Vec<Record>>], usize),
+    observe: impl FnMut(&[Vec<Vec<Record>>], usize),
 ) -> (usize, f64, f64) {
-    let one_sided = one_sided && Record::ONE_SIDED;
     let ownership = Ownership::from_env(graph.n_points, rayon::current_num_threads());
     update_iteration_owned::<S, Record>(graph, candidates, source, one_sided, ownership, observe)
 }
@@ -1225,6 +1247,9 @@ fn update_iteration_owned<S: PairSource, Record: UpdateRecord>(
 ) -> (usize, f64, f64) {
     use std::time::Instant;
 
+    // CandidateRefUpdate reconstructs the original order from slot IDs.
+    // Only the explicit format can encode a directed, owner-local record.
+    let one_sided = one_sided && Record::ONE_SIDED;
     let mut generation_seconds = 0.0;
     let mut application_seconds = 0.0;
     let n_points = graph.n_points;
@@ -1305,24 +1330,19 @@ fn update_iteration_owned<S: PairSource, Record: UpdateRecord>(
                     {
                         source.distances(p, neighbors, skip_self, |slot, neighbor, value| {
                             let thresh_q = graph.max_distance(neighbor as usize);
-                            let update = if one_sided {
-                                // Heap thresholds only fall until the update is
-                                // applied, and heaps reject d >= threshold, so a
-                                // side failing `<` now is certain to be rejected.
-                                let to_p = value < thresh_p;
-                                let to_q = value < thresh_q;
-                                match (to_p, to_q) {
-                                    (true, true) => PotentialUpdate { point: p, neighbor, distance: value },
-                                    (true, false) => PotentialUpdate { point: p, neighbor: !neighbor, distance: value },
-                                    (false, true) => PotentialUpdate { point: neighbor, neighbor: !p, distance: value },
-                                    (false, false) => return,
-                                }
+                            if one_sided {
+                                // Roots only fall while this block is applied. An offer that
+                                // fails the strict heap test now can never pass it later.
+                                ownership.route(p, neighbor, value < thresh_p, value < thresh_q, |owner, point, neighbor| {
+                                    let update = PotentialUpdate { point, neighbor, distance: value };
+                                    local_buckets[owner].push(Record::encode(
+                                        update, i - block_start, j, slot_base + slot, skip_self,
+                                    ));
+                                });
                             } else if value <= thresh_p.max(thresh_q) {
-                                PotentialUpdate { point: p, neighbor, distance: value }
-                            } else {
-                                return;
-                            };
-                            bucket_update(local_buckets, update, i - block_start, j, slot_base + slot, skip_self, &ownership);
+                                let update = PotentialUpdate { point: p, neighbor, distance: value };
+                                bucket_update(local_buckets, update, i - block_start, j, slot_base + slot, skip_self, &ownership);
+                            }
                         });
                     }
                 }
@@ -1342,15 +1362,21 @@ fn update_iteration_owned<S: PairSource, Record: UpdateRecord>(
             .map(|owner| {
                 let mut local_changes = 0usize;
                 for producer in thread_buckets_apply {
-                    for update in &producer[owner] {
-                        let update = update.decode(candidates, block_start);
-                        let two_sided = update.neighbor >= 0;
-                        let other = if two_sided { update.neighbor } else { !update.neighbor };
-                        let sides = [(update.point as usize, other), (other as usize, update.point)];
-                        for &(point, neighbor) in &sides[..1 + two_sided as usize] {
-                            // SAFETY: only this thread writes rows it owns.
-                            if ownership.owns(owner, point) && unsafe { rows.push(point, neighbor, update.distance) } {
-                                local_changes += 1;
+                    for record in &producer[owner] {
+                        let update = record.decode(candidates, block_start);
+                        let (p, q, d) = (update.point, update.neighbor, update.distance);
+                        if one_sided {
+                            // SAFETY: only explicit records from route reach this path.
+                            // Each owner writes its own rows in original producer order.
+                            local_changes += unsafe { rows.push_owned(p, q, d) };
+                        } else {
+                            // A two-sided record may also name a different owner's row.
+                            // SAFETY: only this thread writes the rows it owns.
+                            if ownership.owns(owner, p as usize) {
+                                local_changes += unsafe { rows.push(p as usize, q, d) } as usize;
+                            }
+                            if ownership.owns(owner, q as usize) {
+                                local_changes += unsafe { rows.push(q as usize, p, d) } as usize;
                             }
                         }
                     }
@@ -1606,6 +1632,14 @@ mod tests {
                     ).0;
                     assert_eq!(changes, expected_changes);
                     assert_same_heap(&wide, &expected);
+                    let mut directed = initial.clone();
+                    let changes = update_iteration_observed_source::<_, PotentialUpdate>(
+                        &mut directed, &candidates,
+                        &FloatPairs { data: &data, dim: dimension, distance: &SquaredEuclidean },
+                        true, |_, _| {},
+                    ).0;
+                    assert_eq!(changes, expected_changes);
+                    assert_same_heap(&directed, &expected);
                     if CandidateRefUpdate::supports(UPDATE_BLOCK_SIZE, width) {
                         let mut packed = initial.clone();
                         let changes = update_iteration_with::<_, CandidateRefUpdate>(
@@ -1753,8 +1787,37 @@ mod tests {
             .collect()
     }
 
-    // Packed update records are always two-sided.
-    #[cfg(not(feature = "packed-updates"))]
+    #[test]
+    fn directed_records_reach_each_eligible_row_once() {
+        for striped in [false, true] {
+            for threads in [1, 3, 8] {
+                let owners = Ownership::new(257, threads, striped);
+                for (p, q) in [(0, 1), (1, 0), (0, 256), (256, 0), (63, 64)] {
+                    for (to_p, to_q) in [(false, false), (true, false), (false, true), (true, true)] {
+                        let mut graph = NeighborHeap::new(257, 1);
+                        let rows = RawRows::new(&mut graph);
+                        let mut records = 0;
+                        let mut changes = 0;
+                        owners.route(p, q, to_p, to_q, |owner, target, other| {
+                            records += 1;
+                            assert!(owners.owns(owner, target as usize));
+                            if other >= 0 {
+                                assert!(owners.owns(owner, other as usize));
+                            }
+                            // SAFETY: this is the only writer and route uses valid point IDs.
+                            changes += unsafe { rows.push_owned(target, other, 1.0) };
+                        });
+                        let shared = owners.owner(p as usize) == owners.owner(q as usize);
+                        assert_eq!(changes, to_p as usize + to_q as usize);
+                        assert_eq!(records, changes - (shared && to_p && to_q) as usize);
+                        assert_eq!(graph.indices[p as usize], if to_p { q } else { -1 });
+                        assert_eq!(graph.indices[q as usize], if to_q { p } else { -1 });
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn one_sided_updates_preserve_graph() {
         let (n, dim, k) = (1500, 8, 12);
@@ -1786,7 +1849,10 @@ mod tests {
                     assert_eq!(two_sided.flags, one_sided.flags);
                     assert_eq!(changes, one_changes);
                     assert!(one_emitted <= emitted);
-                    if changes > 0 {
+                    // Packed records reconstruct both endpoints from candidate slots.
+                    if cfg!(feature = "packed-updates") {
+                        assert_eq!(one_emitted, emitted);
+                    } else if changes > 0 {
                         assert!(one_emitted < emitted);
                     }
                 }

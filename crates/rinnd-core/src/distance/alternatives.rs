@@ -106,6 +106,15 @@ unsafe fn horizontal_sum_avx(value: std::arch::x86_64::__m256) -> f32 {
 impl Distance<f32> for AlternativeDot {
     const USE_DISTANCE_FOUR: bool = cfg!(feature = "batched-angular");
 
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", feature = "batched-angular"))]
+    const JOIN_STRIP: Option<fn([&[f32]; 4], &[&[f32]], &mut [[f32; 4]])> =
+        Some(|queries, targets, out| {
+            super::strip::score::<false>(queries, targets, out);
+            for scores in out {
+                *scores = scores.map(alternative_dot_from_similarity);
+            }
+        });
+
     /// Ordered by the dot product, as `1 - <x, y>` codes are.
     fn build_code_kind(&self) -> Option<super::affine::AffineKind> {
         Some(super::affine::AffineKind::Dot)
@@ -150,6 +159,15 @@ pub struct DirectNormalizedCosine;
 
 impl Distance<f32> for DirectNormalizedCosine {
     const USE_DISTANCE_FOUR: bool = cfg!(feature = "batched-angular");
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", feature = "batched-angular"))]
+    const JOIN_STRIP: Option<fn([&[f32]; 4], &[&[f32]], &mut [[f32; 4]])> =
+        Some(|queries, targets, out| {
+            super::strip::score::<false>(queries, targets, out);
+            for scores in out {
+                *scores = scores.map(|x| 1.0 - x.clamp(-1.0, 1.0));
+            }
+        });
 
     fn build_code_kind(&self) -> Option<super::affine::AffineKind> {
         Some(super::affine::AffineKind::Dot)

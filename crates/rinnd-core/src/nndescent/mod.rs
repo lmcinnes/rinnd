@@ -1034,10 +1034,10 @@ struct PotentialUpdate {
 
 const UPDATE_BLOCK_SIZE: usize = 16384;
 
-// Above this, whole-vector prefetch (49 lines at d = 784) slowed generation; the hardware prefetcher suffices.
+// On x86, whole-vector prefetch above this dimension slowed generation.
 const GENERATION_PREFETCH_MAX_DIM: usize = 256;
 
-/// Prefetch every cache line of a hub's candidate vectors and their heap roots.
+/// Prefetch a hub's candidate vectors and their heap roots.
 #[inline(always)]
 fn prefetch_hub(candidates: &CandidateSets, hub: usize, data: &[f32], dim: usize, graph: &NeighborHeap) {
     #[cfg(target_arch = "x86_64")]
@@ -1055,7 +1055,28 @@ fn prefetch_hub(candidates: &CandidateSets, hub: usize, data: &[f32], dim: usize
             _mm_prefetch(graph.distances.as_ptr().add(candidate as usize * graph.k) as *const i8, _MM_HINT_T0);
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    for &candidate in candidates.get_new(hub).iter().chain(candidates.get_old(hub)) {
+        if candidate < 0 {
+            continue;
+        }
+        let start = candidate as usize * dim;
+        let row = &data[start..start + dim];
+        let root = &graph.distances[candidate as usize * graph.k];
+        // Stage the next hub in L2. A hint per 128 bytes bounds the
+        // prefetch work even when a row spans many cache lines.
+        // SAFETY: PRFM is a read hint. Every address is inside the row
+        // or points to the actual heap root.
+        unsafe {
+            for offset in (0..dim).step_by(32) {
+                core::arch::asm!("prfm pldl2keep, [{addr}]",
+                    addr = in(reg) row.as_ptr().add(offset), options(nostack, preserves_flags, readonly));
+            }
+            core::arch::asm!("prfm pldl2keep, [{addr}]",
+                addr = in(reg) root, options(nostack, preserves_flags, readonly));
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = (candidates, hub, data, dim, graph);
 }
 
@@ -1215,6 +1236,64 @@ pub(crate) struct FloatPairs<'a, D> {
 }
 
 impl<D: Distance<f32> + Sync> PairSource for FloatPairs<'_, D> {
+    fn tiled_prefix(
+        &self, new: &[i32], old: &[i32], mut apply: impl FnMut(usize, usize, i32, bool, f32),
+    ) -> usize {
+        let Some(score) = D::JOIN_STRIP else { return 0 };
+        const WIDTH: usize = 60;
+        if !(64..=512).contains(&self.dim) || new.len() < 4 || new.len() > WIDTH || old.len() > WIDTH {
+            return 0;
+        }
+        // Compact holes once per hub, retaining the original slot numbers
+        // required by packed updates. The new-new triangle always precedes
+        // the new-old rectangle for a given query.
+        let mut slots = [0u8; 2 * WIDTH];
+        let mut rows: [&[f32]; 2 * WIDTH] = [&[]; 2 * WIDTH];
+        let mut count = 0;
+        let mut n_new = 0;
+        for (is_old, ids) in [(false, new), (true, old)] {
+            if is_old {
+                n_new = count;
+                if n_new < 2 {
+                    return 0;
+                }
+            }
+            for (slot, &id) in ids.iter().enumerate() {
+                if id >= 0 {
+                    let offset = id as usize * self.dim;
+                    slots[count] = slot as u8;
+                    rows[count] = &self.data[offset..offset + self.dim];
+                    count += 1;
+                }
+            }
+        }
+
+        let mut scores = [[0.0; 4]; 2 * WIDTH];
+        // Two or three residual rows still benefit from sharing the target
+        // loads. Leave singletons for the ordinary one-query path.
+        let end = n_new - usize::from(n_new % 4 == 1);
+        for base in (0..end).step_by(4) {
+            let queries = std::array::from_fn(|i| rows[(base + i).min(end - 1)]);
+            score(queries, &rows[base + 1..count], &mut scores[base + 1..count]);
+            // Replay in the same order as candidate_distances. Ignore
+            // scores below the diagonal and self-pairs across new and old.
+            for lane in 0..(end - base).min(4) {
+                let j = base + lane;
+                let query_slot = slots[j] as usize;
+                for col in j + 1..count {
+                    let slot = slots[col] as usize;
+                    let is_old = col >= n_new;
+                    let id = if is_old { old[slot] } else { new[slot] };
+                    if !is_old || id != new[query_slot] {
+                        apply(query_slot, slot, id, is_old, scores[col][lane]);
+                    }
+                }
+            }
+        }
+        // The caller scores any remaining new rows using the ordinary path.
+        slots[end - 1] as usize + 1
+    }
+
     #[inline(always)]
     fn distances(&self, point: i32, candidates: &[i32], skip_self: bool, apply: impl FnMut(usize, i32, f32)) {
         candidate_distances(point, candidates, skip_self, self.data, self.dim, self.distance, apply);
@@ -1222,7 +1301,12 @@ impl<D: Distance<f32> + Sync> PairSource for FloatPairs<'_, D> {
 
     #[inline(always)]
     fn prefetch_hub(&self, candidates: &CandidateSets, hub: usize, graph: &NeighborHeap) {
-        if cfg!(feature = "generation-prefetch") && self.dim <= GENERATION_PREFETCH_MAX_DIM {
+        let supported = if cfg!(target_arch = "aarch64") {
+            D::JOIN_STRIP.is_some() && (64..=512).contains(&self.dim)
+        } else {
+            self.dim <= GENERATION_PREFETCH_MAX_DIM
+        };
+        if cfg!(feature = "generation-prefetch") && supported {
             prefetch_hub(candidates, hub, self.data, self.dim, graph);
         }
     }
@@ -1658,6 +1742,63 @@ pub mod benchmark {
 mod tests {
     use super::*;
     use crate::distance::SquaredEuclidean;
+
+    #[test]
+    fn exact_join_preserves_distances_and_slot_order() {
+        use crate::distance::{AlternativeDot, DirectNormalizedCosine};
+
+        fn check<D: Distance<f32>>(metric: D) {
+            for dim in [63, 64, 65, 127, 129, 200, 384, 511, 512, 513] {
+                let data: Vec<f32> = (0..67 * dim)
+                    .map(|i| ((i * 37 % 997) as f32 - 498.0) * 0.0007)
+                    .collect();
+                let pairs = FloatPairs { data: &data, dim, distance: &metric };
+                for (width, filled) in [
+                    (3, 3), (4, 4), (12, 0), (15, 1), (16, 2), (16, 3), (23, 4),
+                    (30, 5), (30, 6), (30, 7), (30, 30), (60, 55), (60, 60), (61, 61),
+                ] {
+                    let mut new = vec![-1; width];
+                    for i in 0..filled {
+                        new[(i * 7 + 3) % width] = i as i32;
+                    }
+                    // Include holes as well as entries already in the new list.
+                    let old: Vec<i32> = (0..width)
+                        .map(|i| if i % 5 == 3 { -1 } else { (i * 13 % 67) as i32 })
+                        .collect();
+                    for old in [old.as_slice(), &[]] {
+                        let mut got = Vec::new();
+                        let start = pairs.tiled_prefix(&new, old, |j, slot, id, is_old, score| {
+                            got.push((j, slot, id, is_old, score.to_bits()));
+                        });
+                        if D::JOIN_STRIP.is_some() && (64..=512).contains(&dim)
+                            && (4..=60).contains(&width) && filled >= 4
+                        {
+                            assert!(start > 0);
+                        }
+                        let mut expected = Vec::new();
+                        for (j, &p) in new.iter().enumerate().take(start) {
+                            if p < 0 {
+                                continue;
+                            }
+                            let row = |id: i32| &data[id as usize * dim..(id as usize + 1) * dim];
+                            for (is_old, ids, first) in [(false, new.as_slice(), j + 1), (true, old, 0)] {
+                                for (slot, &q) in ids.iter().enumerate().skip(first) {
+                                    if q >= 0 && !(is_old && p == q) {
+                                        let score = metric.distance(row(p), row(q));
+                                        expected.push((j, slot, q, is_old, score.to_bits()));
+                                    }
+                                }
+                            }
+                        }
+                        assert_eq!(got, expected, "{} d={dim} n={filled}", metric.name());
+                    }
+                }
+            }
+        }
+        check(SquaredEuclidean);
+        check(DirectNormalizedCosine);
+        check(AlternativeDot);
+    }
 
     #[test]
     fn packed_update_layout_and_limits() {

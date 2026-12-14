@@ -7,6 +7,13 @@
 pub trait Distance<T>: Send + Sync + Clone {
     const USE_DISTANCE_FOUR: bool = false;
 
+    /// Optional exact local join. Score four queries against each target,
+    /// writing out[target][query] with the same bits as individual calls.
+    /// All rows have equal length, at most 512. Metrics opt in explicitly
+    /// because a code approximation need not identify the exact distance.
+    #[doc(hidden)]
+    const JOIN_STRIP: Option<fn([&[T]; 4], &[&[T]], &mut [[f32; 4]])> = None;
+
     /// Compute the distance between two vectors.
     ///
     /// # Arguments

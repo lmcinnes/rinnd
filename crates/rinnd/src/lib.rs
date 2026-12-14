@@ -101,8 +101,9 @@ fn install_in_pool<R: Send>(
 ///     Whether the RP-tree leaf join and the first NN-descent iterations run
 ///     on affine codes (8-bit by default, packed 4-bit for 'sq4'),
 ///     with wider heaps, before every candidate is re-scored exactly and
-///     NN-descent finishes with float32 distances. ``None`` or 'auto' does so
-///     from 512 features up, for euclidean metrics and normalized cosine.
+///     NN-descent finishes with float32 distances. ``None`` or 'auto' uses
+///     SQ8 for Euclidean metrics and normalized cosine at all dimensions.
+///     MIPS uses SQ8 from 512 dimensions including the extra coordinate.
 ///     True or 'sq8' forces SQ8 on supported metrics. 'sq4' is opt-in
 ///     and independent of the search-time quantization setting.
 /// single_pass_candidates : bool, default=False
@@ -112,7 +113,7 @@ fn install_in_pool<R: Send>(
 ///     SQ4 seeds it with the three closest rescored edges. Experimental,
 ///     may change recall.
 /// adaptive_handoff : bool, optional
-///     With explicit SQ4 or SQ8 on short vectors, sample
+///     With SQ4 or SQ8 on short vectors, sample
 ///     once for two rounds, then adapt the handoff and exact refinement.
 ///     Default for graph-only SQ8 below 512 dimensions with at least
 ///     three iterations. Set False to disable automatic sampling.
@@ -1745,6 +1746,15 @@ impl PyNNDescent {
         }
 
         let (index_dim, mips_norm2) = if mips { (dim + 1, Some(0.0)) } else { (dim, None) };
+        // The builder sees only squared L2 after the MIPS transform.
+        // Preserve the old auto threshold on the augmented dimension.
+        let progressive = if mips && progressive == ProgressiveBuild::Auto
+            && index_dim < rinnd_core::nndescent::progressive::MIN_DIMENSION
+        {
+            ProgressiveBuild::Never
+        } else {
+            progressive
+        };
         // Search-capable indexes own their input after construction.
         let (data_vec, mips_norm2): (Vec<f32>, Option<f32>) = if mips_norm2.is_some() {
             let view = data.as_array();

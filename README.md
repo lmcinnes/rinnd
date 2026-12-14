@@ -312,9 +312,9 @@ retain the input data or query structures, so `query()`, `prepare()`,
 Graph-only indexes use breadth-first RP forest construction with a tree batch
 width of 6 by default. Set `tree_build_strategy="depth_first"` to use the
 legacy builder, or set `tree_batch_width` to tune breadth-first batching.
-Search-capable indexes use the same breadth-first forest by default, so their
-k-NN graph matches the graph-only build for the same parameters; searches start
-from a tree built from that graph (see [Search trees](#search-trees)).
+Search-capable indexes use the same breadth-first forest by default. Their
+sampling schedule can differ from graph-only builds as described below.
+Searches start from a tree built from the graph (see [Search trees](#search-trees)).
 
 ### Progressive builds
 
@@ -326,7 +326,7 @@ use the original metric. The choice of neighbours remains approximate.
 
 | `progressive_build` | Construction on supported metrics |
 | --- | --- |
-| `None` or `"auto"` | SQ8 from 512 features, otherwise float32 |
+| `None` or `"auto"` | SQ8 for Euclidean and normalized cosine at any dimension. MIPS uses SQ8 from 512 augmented features up. |
 | `True` or `"sq8"` | SQ8 with `round(1.25 * k)` heap slots |
 | `"sq4"` | Packed SQ4 with `k + ceil(k / 3)` slots |
 | `False` | Float32 distances throughout |
@@ -347,9 +347,11 @@ round, it also refreshes up to three edges per row to start float
 refinement. The [five-dataset
 comparison](benchmarks/precision-policy.md) measured both schedules.
 
-Select the construction precision with `progressive_build` as before.
-The automatic precision threshold and searchable index defaults are
-unchanged. Pass `initial_single_pass_rounds=0` or `adaptive_handoff=False`
+Both graph-only and searchable builds use automatic precision. For cosine,
+use `normalize=True` to enable it. Unnormalized cosine stays on float32.
+Pass `progressive_build=False` to restore float32 construction and avoid
+the extra memory for codes and wider heaps. Search quantization is independent.
+Pass `initial_single_pass_rounds=0` or `adaptive_handoff=False`
 to restore ordinary retries in graph-only builds. Explicit single-pass
 or adaptive settings take precedence. Check `build_stats["initial_single_pass_rounds"]`
 and `build_stats["adaptive_handoff"]` for the selected schedule.

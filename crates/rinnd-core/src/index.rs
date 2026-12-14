@@ -1035,8 +1035,8 @@ impl<'a> NNDescentBuilder<'a> {
     }
 
     /// Select the precision of the leaf join and early iterations
-    /// (default: SQ8 from 512 features up, for euclidean and dot-ordered
-    /// distances; see [`crate::nndescent::progressive`]).
+    /// (default SQ8 for Euclidean and normalized cosine distances with a
+    /// code form, see [`crate::nndescent::progressive`]).
     pub fn progressive_build(mut self, mode: ProgressiveBuild) -> Self {
         self.progressive = mode;
         self
@@ -1154,6 +1154,18 @@ impl<'a> NNDescentBuilder<'a> {
         self.build_with_distance(InnerProduct, None)
     }
 
+    // Raw dot and normalized cosine can use the same code scorer. Only
+    // normalized cosine should opt in automatically on short vectors.
+    fn build_precision(&self) -> ProgressiveBuild {
+        if self.progressive == ProgressiveBuild::Auto && matches!(self.metric, Metric::Dot)
+            && self.dim < crate::nndescent::progressive::MIN_DIMENSION
+        {
+            ProgressiveBuild::Never
+        } else {
+            self.progressive
+        }
+    }
+
     /// Build only the sorted k-NN graph and discard data and RP trees.
     pub fn build_graph_with_distance<D: Distance<f32>>(
         self,
@@ -1181,10 +1193,11 @@ impl<'a> NNDescentBuilder<'a> {
             .unwrap_or_else(|| ((self.n_points as f64).log2().ceil() as usize).max(5));
         // Only promote the measured short-vector schedules. A build that
         // falls back to floats or cannot refine must keep ordinary retries.
+        let progressive = self.build_precision();
         let use_graph_defaults = !self.sampling_explicit && !self.single_pass_candidates
             && n_iters > 2 && self.dim < crate::nndescent::progressive::MIN_DIMENSION
             && crate::nndescent::progressive::code_kind(
-                self.progressive, &distance, self.n_points, self.dim, self.n_neighbors,
+                progressive, &distance, self.n_points, self.dim, self.n_neighbors,
             ).is_some();
         let params = NNDescentParams {
             n_neighbors: self.n_neighbors,
@@ -1196,18 +1209,18 @@ impl<'a> NNDescentBuilder<'a> {
             angular,
             max_depth: 200,
             verbose: self.verbose,
-            progressive: self.progressive,
+            progressive,
             code_trees: self.code_trees,
             candidate_cap_multiplier: self.candidate_cap_multiplier,
             degree_weighting: self.degree_weighting,
             single_pass_candidates: self.single_pass_candidates,
-            initial_single_pass_rounds: if use_graph_defaults && self.progressive == ProgressiveBuild::Sq4 {
+            initial_single_pass_rounds: if use_graph_defaults && progressive == ProgressiveBuild::Sq4 {
                 2
             } else {
                 self.initial_single_pass_rounds
             },
             adaptive_handoff: self.adaptive_handoff
-                || (use_graph_defaults && self.progressive == ProgressiveBuild::Always),
+                || (use_graph_defaults && progressive != ProgressiveBuild::Sq4),
             one_sided_updates: self.one_sided_updates,
         };
         let mut rng = FastRng::new(self.random_seed);
@@ -1308,7 +1321,7 @@ impl<'a> NNDescentBuilder<'a> {
             angular,
             max_depth: 200,
             verbose: self.verbose,
-            progressive: self.progressive,
+            progressive: self.build_precision(),
             code_trees: self.code_trees,
             candidate_cap_multiplier: self.candidate_cap_multiplier,
             degree_weighting: self.degree_weighting,
@@ -1599,8 +1612,10 @@ mod tests {
                 }
             }
         }
-        // Auto leaves narrow data exact.
-        assert_eq!(build(ProgressiveBuild::Auto).stats.nn_descent.approximate_iterations, 0);
+        let auto = build(ProgressiveBuild::Auto);
+        assert_eq!(auto.stats.nn_descent.progressive_bits, 8);
+        assert_eq!(auto.graph.indices, progressive.graph.indices);
+        assert_eq!(auto.graph.distances, progressive.graph.distances);
     }
 
     #[test]
@@ -1620,6 +1635,7 @@ mod tests {
                 .n_neighbors(k)
                 .random_seed(3)
                 .code_trees(code_trees)
+                .progressive_build(ProgressiveBuild::Never)
                 .build_graph_with_distance(SquaredEuclidean, None)
         };
         let row = |i: usize| &data[i * dim..(i + 1) * dim];
@@ -1801,13 +1817,12 @@ mod tests {
                 .n_neighbors(10).n_trees(2).n_iters(5).progressive_build(mode);
             let graph = build().build_graph_with_distance(SquaredEuclidean, None);
             let stats = graph.stats.nn_descent;
-            let rounds = if mode == ProgressiveBuild::Auto { 0 } else { 2 };
-            assert_eq!(stats.initial_single_pass_rounds, rounds);
-            assert_eq!(stats.adaptive_handoff, mode == ProgressiveBuild::Always);
-            let explicit = if mode == ProgressiveBuild::Always {
+            assert_eq!(stats.initial_single_pass_rounds, 2);
+            assert_eq!(stats.adaptive_handoff, mode != ProgressiveBuild::Sq4);
+            let explicit = if mode != ProgressiveBuild::Sq4 {
                 build().adaptive_handoff(true)
             } else {
-                build().initial_single_pass_rounds(rounds)
+                build().initial_single_pass_rounds(2)
             }.build_unprepared_with_distance(SquaredEuclidean, None);
             assert_eq!(graph.graph.indices, explicit.neighbor_indices);
             assert_eq!(graph.graph.distances, explicit.neighbor_distances);
@@ -1868,7 +1883,9 @@ mod tests {
         let data: Vec<f32> = (0..points * dimension).map(|position| (position % 97) as f32 * 100000.0).collect();
         let build = || NNDescentBuilder::new(&data, points, dimension).n_neighbors(10).n_trees(2).n_iters(3);
         let custom = build().build_graph_with_distance(ExactSquared, None);
-        let built_in = build().build_graph_with_distance(SquaredEuclidean, None);
+        assert_eq!(custom.stats.nn_descent.progressive_bits, 0);
+        let built_in = build().progressive_build(ProgressiveBuild::Never)
+            .build_graph_with_distance(SquaredEuclidean, None);
         assert_eq!(custom.graph.indices, built_in.graph.indices);
         assert_eq!(custom.graph.distances, built_in.graph.distances);
     }

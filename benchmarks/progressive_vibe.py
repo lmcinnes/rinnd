@@ -203,10 +203,14 @@ def measure(module, args, data, options, mode, seed, truth, queries, kth, metric
         options = dict(options, initial_single_pass_rounds=args.early_rounds)
     elif sampling == "capped":
         options = dict(options, candidate_cap_multiplier=args.cap_multiplier)
+    precision = {"exact": False, "sq8": True}.get(mode, mode)
+    if mode == "auto" and metric == "augmented_l2" and data.shape[1] < 512:
+        # The manual lift bypasses the MIPS wrapper's precision selection.
+        precision = False
     start = time.perf_counter()
     index = module.RINND(
         data, n_neighbors=args.neighbors, random_state=seed, n_jobs=args.jobs,
-        progressive_build={"exact": False, "sq8": True}.get(mode, mode),
+        progressive_build=precision,
         graph_only=args.graph_only,
         quantization=None if args.graph_only else "sq4", **options,
     )

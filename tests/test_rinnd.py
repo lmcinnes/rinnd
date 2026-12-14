@@ -93,9 +93,12 @@ def test_candidate_phase_statistics_partition_candidate_time(graph_only, n_jobs)
         assert phases["reverse"] == [0.0] * count
     expected = (
         stats["forest_seconds"]
+        + stats["code_seconds"]
         + stats["leaf_initialization_seconds"]
         + sum(stats["candidate_seconds"])
         + sum(stats["update_seconds"])
+        + stats["handoff_probe_seconds"]
+        + stats["rescore_seconds"]
     )
     assert stats["nn_descent_seconds"] == pytest.approx(expected)
     assert dict(index.build_stats) == stats
@@ -295,7 +298,7 @@ def test_search_index_uses_breadth_first_forest_by_default():
     )
     default_index = rinnd.RINND(data, **common)
     explicit_index = rinnd.RINND(data, tree_build_strategy="breadth_first", **common)
-    graph_index = rinnd.RINND(data, graph_only=True, **common)
+    graph_index = rinnd.RINND(data, graph_only=True, adaptive_handoff=False, **common)
 
     indices, distances = default_index.neighbor_graph
     for other in (explicit_index, graph_index):
@@ -724,12 +727,39 @@ def test_progressive_build_matches_exact_build(metric):
                 exact.setdefault((point, neighbor), value)
                 assert np.isclose(exact[(point, neighbor)], value, rtol=1e-4, atol=1e-5)
 
-    # 'auto' (the default) leaves narrow data exact.
+    # Both forms of auto use the explicit SQ8 graph schedule.
     for mode in ("auto", None):
         kwargs = {} if mode is None else dict(progressive_build=mode)
-        assert dict(rinnd.RINND(data, **kwargs, **base).build_stats)["approximate_iterations"] == 0
+        auto = rinnd.RINND(data, **kwargs, **base)
+        assert auto.build_stats["progressive_bits"] == 8
+        assert auto.build_stats["adaptive_handoff"]
+        for actual, expected in zip(auto.neighbor_graph, graphs[True]):
+            np.testing.assert_array_equal(actual, expected)
     with pytest.raises(ValueError, match="progressive_build"):
         rinnd.RINND(data, progressive_build="always", **base)
+
+
+@pytest.mark.parametrize("metric,dim,normalize,bits", [
+    ("euclidean", 32, False, 8), ("l2", 511, False, 8), ("sqeuclidean", 512, False, 8),
+    ("cosine", 128, True, 8), ("cosine", 128, False, 0), ("dot", 128, False, 0),
+    ("manhattan", 64, False, 0), ("mips", 128, False, 0),
+    ("mips", 510, False, 0), ("mips", 511, False, 8),
+])
+def test_auto_build_precision(metric, dim, normalize, bits):
+    data = np.random.default_rng(91).standard_normal((200, dim), dtype=np.float32)
+    opts = dict(metric=metric, normalize=normalize, n_neighbors=10, n_jobs=2,
+                n_trees=2, n_iters=5, random_state=31)
+    auto = rinnd.RINND(data, **opts)
+    forced = rinnd.RINND(data, progressive_build="sq8" if bits else False, **opts)
+    assert auto.build_stats["progressive_bits"] == bits
+    assert not auto.build_stats["adaptive_handoff"]
+    assert auto.build_stats["updates"] == forced.build_stats["updates"]
+    for actual, expected in zip(auto.query(data[:8], k=5), forced.query(data[:8], k=5)):
+        np.testing.assert_array_equal(actual, expected)
+    if metric == "mips":
+        for mode, precision in [("sq4", 4), ("sq8", 8), (False, 0)]:
+            explicit = rinnd.RINND(data, progressive_build=mode, **opts)
+            assert explicit.build_stats["progressive_bits"] == precision
 
 
 @pytest.mark.parametrize("mode", ["sq4", "sq8"])
@@ -868,9 +898,9 @@ def test_hub_search_tree(metric):
     data, queries = clustered_data(n_points=3000)
     kwargs = dict(normalize=True, cosine_distance_mode="direct") if metric == "cosine" else {}
     base = dict(metric=metric, n_neighbors=15, random_state=42, **kwargs)
-    graph = rinnd.RINND(data, graph_only=True, **base).neighbor_graph
+    graph = rinnd.RINND(data, graph_only=True, adaptive_handoff=False, **base).neighbor_graph
     index = rinnd.RINND(data, search_tree_leaf_size=40, **base)
-    # The forest only gives leaves: the search index's graph is the graph-only one.
+    # Match the searchable index's ordinary sampling schedule.
     np.testing.assert_array_equal(index.neighbor_graph[0], graph[0])
     index.prepare()
     assert dict(index.build_stats)["search_tree_seconds"] > 0
@@ -952,7 +982,7 @@ def test_initial_single_pass_preserves_precision_schedule(graph_only):
         rinnd.RINND(data, initial_single_pass_rounds=2, single_pass_candidates=True, **kwargs)
 
 
-@pytest.mark.parametrize("mode", ["sq4", "sq8"])
+@pytest.mark.parametrize("mode", ["sq4", "sq8", "auto"])
 def test_graph_only_defaults_and_opt_out(mode):
     data, _ = clustered_data(n_points=900, dimension=127)
     kwargs = dict(n_neighbors=15, progressive_build=mode, n_jobs=2,
@@ -960,7 +990,7 @@ def test_graph_only_defaults_and_opt_out(mode):
     policy = dict(initial_single_pass_rounds=2) if mode == "sq4" else dict(adaptive_handoff=True)
     graph = rinnd.RINND(data, graph_only=True, **kwargs)
     assert graph.build_stats["initial_single_pass_rounds"] == 2
-    assert graph.build_stats["adaptive_handoff"] == (mode == "sq8")
+    assert graph.build_stats["adaptive_handoff"] == (mode != "sq4")
     explicit = rinnd.RINND(data, **policy, **kwargs)
     ordinary = rinnd.RINND(data, **kwargs)
     assert not ordinary.build_stats["adaptive_handoff"]
@@ -1003,7 +1033,7 @@ def test_adaptive_handoff_preserves_budget_and_graph_api(mode):
 
 @pytest.mark.parametrize("mode,dim,budget", [
     ("sq4", 512, 5), ("sq8", 512, 5), ("sq8", 64, 2), ("sq4", 64, 1),
-    ("auto", 128, 5), (False, 128, 5),
+    ("auto", 512, 5), ("auto", 128, 2), (False, 128, 5),
 ])
 def test_adaptive_handoff_leaves_unsupported_schedules_unchanged(mode, dim, budget):
     data, _ = clustered_data(n_points=400, dimension=dim)

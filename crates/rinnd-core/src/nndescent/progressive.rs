@@ -1,4 +1,4 @@
-//! Progressive-precision NN-descent for wide dense data.
+//! Progressive-precision NN-descent for dense data.
 //!
 //! On data with many features most of a build's time goes into distance
 //! evaluations in the RP-tree leaf join and the first NN-descent iterations.
@@ -26,7 +26,8 @@ use rayon::prelude::*;
 /// Precision for the leaf join and early NN-descent iterations.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ProgressiveBuild {
-    /// SQ8 from [`MIN_DIMENSION`] features up, for distances with a code form.
+    /// Use SQ8 for supported Euclidean and normalized cosine distances.
+    /// MIPS retains the [`MIN_DIMENSION`] threshold after augmentation.
     #[default]
     Auto,
     /// SQ8 whenever the distance has a code form.
@@ -37,8 +38,8 @@ pub enum ProgressiveBuild {
     Never,
 }
 
-/// Below this many features the faster code distances do not pay for the
-/// wider approximate heaps and the final re-score.
+/// Boundary for short-vector sampling and precision handoff. Also the
+/// minimum internal dimension for automatic progressive MIPS builds.
 pub const MIN_DIMENSION: usize = 512;
 
 /// Width of the SQ8 phase's heaps, relative to `n_neighbors`.
@@ -76,7 +77,8 @@ pub(crate) fn code_kind<D: Distance<f32>>(
     match mode {
         ProgressiveBuild::Never => None,
         ProgressiveBuild::Always | ProgressiveBuild::Sq4 => Some(kind),
-        ProgressiveBuild::Auto => (dim >= MIN_DIMENSION).then_some(kind),
+        ProgressiveBuild::Auto => (dim >= MIN_DIMENSION
+            || matches!(kind, AffineKind::SquaredEuclidean | AffineKind::Dot)).then_some(kind),
     }
 }
 

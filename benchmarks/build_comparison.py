@@ -52,6 +52,9 @@ def worker(args, seed, arm):
         options["initial_single_pass_rounds"] = args.initial_single_pass_rounds
     if args.graph_only and metric == "ip":
         data = augment_mips(data)
+        # Manual augmentation hides MIPS from the Euclidean builder.
+        if mode == "auto" and data.shape[1] < 512:
+            options["progressive_build"] = False
         config = dict(metric="euclidean")
         metric = "augmented_l2"
 
@@ -137,6 +140,8 @@ def worker(args, seed, arm):
         del index
         if stats.get("progressive_bits") is not None:
             options.setdefault("initial_single_pass_rounds", 0)
+            if mode == "auto":
+                options["progressive_build"] = stats["progressive_bits"] == 8
         index = rinnd.RINND(augment_mips(data), metric="euclidean", graph_only=True, **options)
         replay = index.build_stats
         for key in ("updates", "candidate_active_vertices", "approximate_iterations",

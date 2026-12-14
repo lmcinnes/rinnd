@@ -11,6 +11,10 @@ From a checkout of this RINND branch on the benchmark machine, use a
 fresh VIBE directory. This keeps the previous results and completion
 markers separate. Reuse the existing HDF5 files in the new VIBE
 `data/` directory if available. Build and run on matching CPU hardware.
+Allow enough RAM for both the VIBE input arrays and the index. On
+MUVERA the learn vectors alone occupy 25.4 GiB. VIBE loads them into
+memory, and the index needs its own padded representation while
+constructing the query tree. Avoid concurrent builds on a small host.
 
 ~~~sh
 patch_file="$PWD/benchmarks/vibe/rinnd.patch"
@@ -38,7 +42,8 @@ done
 ## Configuration
 
 The IP matrix has the same six builds (20, 30 and 50 neighbors, each
-with SQ8 or SQ4) and at most 28 explicit query settings per build. Both
+with SQ8 or SQ4) and 28 explicit query settings per build. Eight
+retain epsilon stopping and 20 pair a budget with a width. Both
 precisions use the same YAML list. The adapter sees positional pairs for
 epsilon searches and triples for expansion budgets. The width sets both
 candidate and rerank widths, so every finalist is rescored from the FP16
@@ -49,6 +54,24 @@ The `sq4-aware` entry requests ordinary SQ4 with `query_aware_sq4=True`
 when VIBE supplies a learn split. Without a sample it falls back to
 ordinary SQ4. SQ8 and SQ4 both retain graph and tree adaptation. The
 adapter accepts the existing FP32 and non-IP settings unchanged.
+
+The adapter reads `{epsilon: 0.0, candidate_width: 120, expansion_budget: 264}`
+as a limit of 264 vertex expansions with 120 finalists. Omit the
+`expansion_budget` key for a radius search. Keep the key order in
+the patch because VIBE turns each mapping into a positional list.
+The [local measurements](../mips-public.md) identify which points to
+look for near 95% recall@100. The same settings apply to every IP file.
+
+If you already applied the patch from RINND commit `5ee9c50`, only
+the YAML changed since then. To update that checkout, run these
+commands from the latest RINND checkout, adjusting the VIBE path if
+needed. Both patches are restricted to the RINND configuration.
+
+~~~sh
+config=vibe/algorithms/rinnd/config.yml
+git show 5ee9c50:benchmarks/vibe/rinnd.patch | git -C ../vibe-rinnd apply --reverse --include="$config" -
+git -C ../vibe-rinnd apply --include="$config" "$PWD/benchmarks/vibe/rinnd.patch"
+~~~
 
 ## Check the integration locally
 

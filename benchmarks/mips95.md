@@ -1,5 +1,9 @@
 # Single-threaded MIPS search at 95% recall
 
+The [follow-up with the public API](mips-public.md) tunes reranking
+width independently for SQ8 as well as SQ4. It also measures the
+patched VIBE adapter. Use those settings for new runs.
+
 **Llama reached 95.45% recall@100 in 108.1 µs per query.** On the same
 30-neighbor graphs, tuned release SQ8 reached 95.43% in 125.3 µs. The
 combination of query-aware SQ4 and a limit of 264 graph expansions cut

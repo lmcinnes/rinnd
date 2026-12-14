@@ -1,5 +1,5 @@
 diff --git a/vibe/algorithms/rinnd/config.yml b/vibe/algorithms/rinnd/config.yml
-index 6f1bd8e..bc72ba4 100644
+index 6f1bd8e..ec67c19 100644
 --- a/vibe/algorithms/rinnd/config.yml
 +++ b/vibe/algorithms/rinnd/config.yml
 @@ -133,7 +133,6 @@ float:
@@ -45,7 +45,6 @@ index 6f1bd8e..bc72ba4 100644
 -          - {epsilon: 0.01, candidate_width: 800}
            - {epsilon: 0.01, candidate_width: 1200}
 +          - {epsilon: 0.0, candidate_width: 120, expansion_budget: 160}
-+          - {epsilon: 0.0, candidate_width: 150, expansion_budget: 224}
 +          - {epsilon: 0.0, candidate_width: 120, expansion_budget: 264}
 +          - {epsilon: 0.0, candidate_width: 200, expansion_budget: 264}
 +          - {epsilon: 0.0, candidate_width: 120, expansion_budget: 288}
@@ -56,14 +55,15 @@ index 6f1bd8e..bc72ba4 100644
 +          - {epsilon: 0.0, candidate_width: 200, expansion_budget: 384}
 +          - {epsilon: 0.0, candidate_width: 250, expansion_budget: 384}
 +          - {epsilon: 0.0, candidate_width: 250, expansion_budget: 512}
-+          - {epsilon: 0.0, candidate_width: 300, expansion_budget: 768}
-+          - {epsilon: 0.0, candidate_width: 400, expansion_budget: 1024}
-+          - {epsilon: 0.0, candidate_width: 400, expansion_budget: 1536}
-+          - {epsilon: 0.0, candidate_width: 600, expansion_budget: 2048}
-+          - {epsilon: 0.0, candidate_width: 600, expansion_budget: 3072}
-+          - {epsilon: 0.0, candidate_width: 800, expansion_budget: 4096}
-+          - {epsilon: 0.0, candidate_width: 800, expansion_budget: 6144}
-+          - {epsilon: 0.0, candidate_width: 1200, expansion_budget: 8192}
++          - {epsilon: 0.0, candidate_width: 150, expansion_budget: 1024}
++          - {epsilon: 0.0, candidate_width: 120, expansion_budget: 1280}
++          - {epsilon: 0.0, candidate_width: 150, expansion_budget: 1280}
++          - {epsilon: 0.0, candidate_width: 120, expansion_budget: 1536}
++          - {epsilon: 0.0, candidate_width: 150, expansion_budget: 1536}
++          - {epsilon: 0.0, candidate_width: 120, expansion_budget: 2560}
++          - {epsilon: 0.0, candidate_width: 250, expansion_budget: 2560}
++          - {epsilon: 0.0, candidate_width: 120, expansion_budget: 3072}
++          - {epsilon: 0.0, candidate_width: 300, expansion_budget: 3072}
        mips-sq4:
 -        # sq4 is the faster code at high dimension (2048-d and 5120-d cqadupstack)
 +        # Fit SQ4 to the learn split when available. Fall back to ordinary SQ4 without it.

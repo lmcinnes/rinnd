@@ -6,7 +6,12 @@ Graph delivery and single-query throughput are separate workloads. The current
 priority is full-corpus graph delivery, especially for large datasets; query timing
 is not an adoption gate for lossless construction changes with identical graphs.
 
-The [single-query MIPS study](mips95.md) targets Llama at 95% recall.
+The [public MIPS study](mips-public.md) varies graph expansions and
+FP16 reranking widths independently for SQ4 and SQ8 on VIBE. The
+[adapter patch and instructions](vibe/README.md) reproduce the shared
+query matrix on the benchmark machine.
+
+The [initial single-query MIPS study](mips95.md) targets Llama at 95% recall.
 It measures covariance-aware SQ4 rounding, the cost of encoding and
 search with a fixed number of graph expansions on one calling thread.
 

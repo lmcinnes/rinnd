@@ -29,7 +29,6 @@
 
 use super::int_dot::{dot4_u4, dot4_u8, dot_u4, dot_u8, AlignedBytes, DetectedKernel, Kernel, LINE};
 
-#[cfg(feature = "bench-internals")]
 pub mod mips_fit;
 
 /// The distance the codes approximate.

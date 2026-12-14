@@ -502,6 +502,38 @@ order; distances are returned as negative inner products. It supports
 quantization (the codes hold the original features) and query samples, but
 not `quantization_dims`, `graph_only` or `neighbor_graph`.
 
+For SQ4 and SQ8, pass `expansion_budget` to `query_one_indices_quantized`,
+`query_one_quantized` or `query_quantized` to limit the number of vertices
+expanded for each query. The budget replaces epsilon stopping for that
+call. Omit it or use `None` to restore the usual epsilon search. A vertex
+can expose many neighbors, so this controls expansions, not distance
+computations or elapsed time. Very small budgets can leave missing matches
+(ID `-1`). Each single-vector call runs on the calling thread.
+
+`query_aware_sq4=True` fits the rounding of MIPS search codes to a
+representative `query_sample` of finite vectors. It uses up to 4,096
+evenly spaced rows. With 8 through 512 features it uses a mean direction
+and seven covariance directions. Other widths use the mean with a
+diagonal variance estimate. Set `query_sample_options={"sq4_rank": 1}`
+to use the cheaper fit on short vectors. Supplying `query_neighbors`
+also adapts the graph and tree. For rounding alone, omit the labels.
+The default is ordinary SQ4.
+
+For example, try the following on 128-dimensional MIPS data. Tune the
+expansion budget and the number of finalists independently. Setting both
+widths to the same value reranks every finalist.
+
+```python
+index = rinnd.RINND(
+    data, metric="mips", n_neighbors=30, quantization="sq4",
+    rerank_precision="float16", query_aware_sq4=True,
+    query_sample=learn, query_neighbors=learn_neighbors, n_jobs=1,
+)
+ids = index.query_one_indices_quantized(
+    query, k=100, expansion_budget=264, candidate_width=200, rerank_width=200,
+)
+```
+
 For quantized MIPS search, `mips_entry_points` adds starting points
 outside the selected tree leaf. Each range of the index's physical order
 contributes one point far from the mean of the encoded training data.

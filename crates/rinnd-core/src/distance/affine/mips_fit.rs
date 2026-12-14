@@ -1,4 +1,6 @@
-//! Benchmark-only SQ4 range and rounding experiments on a fixed MIPS index.
+//! Query-aware SQ4 search codes for maximum inner product indexes.
+//! Fit with a representative sample of zero-padded queries. The labels
+//! used for graph adaptation are unnecessary for fitting the codes.
 use super::{clipped_ranges, AffineCodes, AffineKind};
 
 pub type Pair = (Vec<f32>, Vec<f32>);
@@ -23,6 +25,25 @@ struct Feature {
 }
 
 impl Fit {
+    /// Choose eight directions for short vectors and the mean plus a
+    /// regularized diagonal for other widths. The last column is padding.
+    /// Override the automatic choice with rank 1 or 8.
+    pub fn query_aware(
+        queries: &[f32], stride: usize, clip: f32, rank: Option<usize>,
+    ) -> Result<Self, &'static str> {
+        let short = (9..=513).contains(&stride);
+        match rank.unwrap_or(if short { 8 } else { 1 }) {
+            8 => Self::rank_eight(queries, stride, clip),
+            1 => {
+                let mut fit = Self::from_queries(queries, stride, clip)
+                    .ok_or("expected nonempty sample queries for SQ4")?;
+                fit.batched = true;
+                Ok(fit)
+            }
+            _ => Err("SQ4 rank must be 1 or 8"),
+        }
+    }
+
     /// The short-vector pilot uses the mean and seven leading covariance
     /// directions. Bound the size of the dense eigensystem and omit the
     /// last (lifted) coordinate. No held-out queries or labels are used.

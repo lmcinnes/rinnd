@@ -43,6 +43,7 @@ pub(super) fn traverse(
         result_heap,
         visited,
         pending,
+        #[cfg(feature = "bench-internals")]
         mips_bound,
         ..
     } = workspace;
@@ -56,6 +57,7 @@ pub(super) fn traverse(
     }
     let mut threshold = u64::MAX;
     let mut expanded = 0;
+    #[cfg(feature = "bench-internals")]
     let mut scored = 0;
     while expanded < limit && !queue.is_empty() {
         // Take the first step greedily. Then overlap random graph and
@@ -76,7 +78,10 @@ pub(super) fn traverse(
                 }
             }
         }
-        scored += pending.len();
+        #[cfg(feature = "bench-internals")]
+        {
+            scored += pending.len();
+        }
         let mut offer = |id: i32, d: f32| {
             let v = key(d, id);
             if v < threshold {
@@ -110,6 +115,7 @@ pub(super) fn traverse(
     for &v in candidates.iter() {
         result_heap.push(distance(v), v as i32);
     }
+    #[cfg(feature = "bench-internals")]
     mips_bound.finish_visits(expanded, scored, expanded == limit);
 }
 
@@ -172,6 +178,7 @@ mod tests {
                         }
                     }
                 }
+                #[cfg(feature = "bench-internals")]
                 assert_eq!(ws.mips_bound.counts(), (steps, all.len() - 5, steps == limit));
                 all.sort_unstable_by(order);
                 all.truncate(width);

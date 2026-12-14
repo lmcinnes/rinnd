@@ -48,7 +48,6 @@ pub(crate) fn prefetch_row<T>(data: &[T], index: i32, dim: usize) {
 mod binary;
 #[cfg(feature = "bench-internals")]
 mod mips_bound;
-#[cfg(feature = "bench-internals")]
 mod visits;
 #[cfg(feature = "bench-internals")]
 pub use binary::{BinaryCodes, BinaryStage};
@@ -58,8 +57,8 @@ pub use binary::{BinaryCodes, BinaryStage};
 pub struct SearchWorkspace {
     #[cfg(feature = "bench-internals")]
     mips_bound: mips_bound::Monitor,
-    #[cfg(feature = "bench-internals")]
     visits: visits::Buffers,
+    expansion_budget: Option<std::num::NonZeroUsize>,
     #[cfg(feature = "bench-internals")]
     pub code_prefetch_lines: usize,
     visited: VisitedSet,
@@ -76,6 +75,13 @@ pub struct SearchWorkspace {
 }
 
 impl SearchWorkspace {
+    /// Cap the vertices expanded per quantized MIPS query. This replaces
+    /// epsilon stopping while retaining the requested shortlist width.
+    /// Pass None to restore ordinary search. Other metrics ignore the cap.
+    pub fn set_expansion_budget(&mut self, limit: Option<std::num::NonZeroUsize>) {
+        self.expansion_budget = limit;
+    }
+
     /// Set a rank-based MIPS search budget for this workspace. Calling
     /// mips_bound with a rule restores ordinary radius-based search.
     #[cfg(feature = "bench-internals")]
@@ -99,8 +105,8 @@ impl SearchWorkspace {
         Self {
             #[cfg(feature = "bench-internals")]
             mips_bound: mips_bound::Monitor::default(),
-            #[cfg(feature = "bench-internals")]
             visits: visits::Buffers::default(),
+            expansion_budget: None,
             #[cfg(feature = "bench-internals")]
             code_prefetch_lines: CODE_PREFETCH_LINES,
             visited: VisitedSet::new(n_points),
@@ -859,6 +865,12 @@ pub fn greedy_search_affine_into(
     let min_distance = workspace.mips_bound.start(
         k, &workspace.result_heap, codes.kind(), tree_query, min_distance,
     );
+    if let Some(limit) = workspace.expansion_budget {
+        if matches!(codes.kind(), crate::distance::affine::AffineKind::Mips { .. }) {
+            visits::traverse(query, codes, graph, workspace, limit.get(), 4);
+            return;
+        }
+    }
     #[cfg(feature = "bench-internals")]
     if let Some((limit, batch)) = workspace.mips_bound.visits() {
         visits::traverse(query, codes, graph, workspace, limit, batch);

@@ -48,6 +48,9 @@ impl Distance<f32> for SquaredEuclidean {
                 return unsafe { l2_sqr_four_avx2(query, candidates) };
             }
         }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        return super::neon::squared_euclidean_four(query, candidates);
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
         candidates.map(|candidate| scalar_l2_sqr(query, candidate))
     }
 

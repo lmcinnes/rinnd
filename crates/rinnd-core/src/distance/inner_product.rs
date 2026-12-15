@@ -151,6 +151,9 @@ fn dot_product_four(query: &[f32], candidates: [&[f32]; 4]) -> [f32; 4] {
     if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
         return unsafe { dot_four_avx2(query, candidates) };
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    return super::neon::dot_four(query, candidates);
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     candidates.map(|candidate| scalar_dot(query, candidate))
 }
 

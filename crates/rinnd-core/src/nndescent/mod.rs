@@ -2592,6 +2592,9 @@ mod tests {
         check_batched_updates(crate::distance::DirectNormalizedCosine, true);
         check_batched_updates(crate::distance::InnerProduct, false);
         check_batched_updates(crate::distance::Dot, true);
+        check_batched_updates(crate::distance::AlternativeCosine, true);
+        check_batched_updates(crate::distance::AlternativeInnerProduct, false);
+        check_batched_updates(crate::distance::Manhattan, false);
     }
 
     fn check_batched_updates<D: Distance<f32>>(distance: D, angular: bool) {

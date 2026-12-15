@@ -232,6 +232,10 @@ fn normalized_dot_four(query: &[f32], candidates: [&[f32]; 4]) -> [f32; 4] {
             return [first[0], first[1], second[0], second[1]];
         }
     }
+    // normalized_dot_scalar sums in scalar_dot's order.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    return super::neon::dot_four(query, candidates);
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     candidates.map(|candidate| normalized_dot_scalar(query, candidate))
 }
 
@@ -269,6 +273,17 @@ unsafe fn normalized_dot_two_avx2(query: &[f32], candidates: [&[f32]; 2]) -> [f3
 pub struct AlternativeInnerProduct;
 
 impl Distance<f32> for AlternativeInnerProduct {
+    const USE_DISTANCE_FOUR: bool = cfg!(all(target_arch = "aarch64", target_feature = "neon", feature = "batched-angular"));
+
+    #[inline]
+    fn distance_four(&self, query: &[f32], candidates: [&[f32]; 4]) -> [f32; 4] {
+        // The scalar loop in `distance` sums in scalar_dot's order.
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        return super::neon::dot_four(query, candidates).map(alternative_inner_product_from_dot);
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        candidates.map(|candidate| self.distance(query, candidate))
+    }
+
     #[inline]
     fn distance(&self, a: &[f32], b: &[f32]) -> f32 {
         debug_assert_eq!(a.len(), b.len());
@@ -289,15 +304,20 @@ impl Distance<f32> for AlternativeInnerProduct {
             dot += a[start + i] * b[start + i];
         }
 
-        if dot <= 0.0 {
-            FLOAT32_MAX
-        } else {
-            1.0 / dot
-        }
+        alternative_inner_product_from_dot(dot)
     }
 
     fn name(&self) -> &'static str {
         "alternative_inner_product"
+    }
+}
+
+#[inline]
+fn alternative_inner_product_from_dot(dot: f32) -> f32 {
+    if dot <= 0.0 {
+        FLOAT32_MAX
+    } else {
+        1.0 / dot
     }
 }
 
@@ -309,6 +329,19 @@ impl Distance<f32> for AlternativeInnerProduct {
 pub struct AlternativeCosine;
 
 impl Distance<f32> for AlternativeCosine {
+    const USE_DISTANCE_FOUR: bool = cfg!(all(target_arch = "aarch64", target_feature = "neon", feature = "batched-angular"));
+
+    #[inline]
+    fn distance_four(&self, query: &[f32], candidates: [&[f32]; 4]) -> [f32; 4] {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            let (dots, query_norm, norms) = super::neon::dot_and_norms_four(query, candidates);
+            std::array::from_fn(|i| alternative_cosine_from_sums(dots[i], query_norm, norms[i]))
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        candidates.map(|candidate| self.distance(query, candidate))
+    }
+
     #[inline]
     fn distance(&self, a: &[f32], b: &[f32]) -> f32 {
         debug_assert_eq!(a.len(), b.len());
@@ -323,19 +356,24 @@ impl Distance<f32> for AlternativeCosine {
             norm_b += b[i] * b[i];
         }
 
-        if norm_a == 0.0 && norm_b == 0.0 {
-            0.0
-        } else if norm_a == 0.0 || norm_b == 0.0 {
-            FLOAT32_MAX
-        } else if dot <= 0.0 {
-            FLOAT32_MAX
-        } else {
-            ((norm_a * norm_b).sqrt() / dot).log2()
-        }
+        alternative_cosine_from_sums(dot, norm_a, norm_b)
     }
 
     fn name(&self) -> &'static str {
         "alternative_cosine"
+    }
+}
+
+#[inline]
+fn alternative_cosine_from_sums(dot: f32, norm_a: f32, norm_b: f32) -> f32 {
+    if norm_a == 0.0 && norm_b == 0.0 {
+        0.0
+    } else if norm_a == 0.0 || norm_b == 0.0 {
+        FLOAT32_MAX
+    } else if dot <= 0.0 {
+        FLOAT32_MAX
+    } else {
+        ((norm_a * norm_b).sqrt() / dot).log2()
     }
 }
 

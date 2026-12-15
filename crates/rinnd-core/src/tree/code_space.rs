@@ -1,20 +1,20 @@
-//! RP-tree splits on 8-bit codes, for the forest of a progressive build.
+//! RP-tree splits on affine codes, for the forest of a progressive build.
 //!
 //! A split is chosen from two points' rows as for float trees, then moved into
 //! code space: with `x ~ offset + scale * c`, the margin `<h, x> + b` is
 //! `<h * scale, c> + (<h, offset> + b)`, so a point's side comes from the int8
 //! weights `w ~ h * scale / step` against its code row, an integer dot product
-//! (one code row against four trees' weights with AVX-512 VNNI). Code rows and
-//! weights are a quarter of the float rows and hyperplanes, the memory traffic
-//! that bounds forest construction on wide data. Only the leaves are kept.
+//! (one code row against four trees' weights with AVX-512 VNNI). SQ4 stores two
+//! features per byte with separate even and odd weight planes. Only the
+//! leaves are kept.
 
 use super::breadth_first::{attempt_seed, choose_split, make_split, tie_side, Split, MAX_TREE_BATCH_WIDTH, SPLIT_ATTEMPTS};
 use super::hybrid_forest::SplitSpace;
 use crate::distance::affine::{quantize_i8, AffineCodes};
-use crate::distance::int_dot::{dot4_u8, dot_u8, dot_u8_weights4, AlignedBytes, Kernel};
+use crate::distance::int_dot::{dot4_u4, dot4_u8, dot_u4, dot_u8, dot_u8_weights4, AlignedBytes, Kernel};
 use crate::rng::FastRng;
 
-/// The points of a forest as 8-bit codes (splits are chosen from `data`).
+/// The points of a forest as affine codes (splits are chosen from `data`).
 pub(crate) struct CodeSpace<'a> {
     pub data: &'a [f32],
     pub dim: usize,
@@ -37,7 +37,7 @@ impl CodeSpace<'_> {
     /// `split` in code space.
     fn code_split(&self, split: &Split) -> CodeSplit {
         let (offsets, scales) = (self.codes.offsets(), self.codes.scales());
-        let mut weights = AlignedBytes::zeroed(self.codes.stride());
+        let mut weights = AlignedBytes::zeroed(self.codes.weight_stride());
         let u: Vec<f32> = split.hyperplane.iter().zip(scales).map(|(&h, &s)| h * s).collect();
         let largest = u.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
         if largest == 0.0 {
@@ -45,7 +45,17 @@ impl CodeSpace<'_> {
             return CodeSplit { weights, threshold: 0.0, tie_seed: split.tie_seed };
         }
         let inverse = 127.0 / largest;
-        quantize_i8(&u, inverse, &mut weights.as_mut_i8_slice()[..self.dim]);
+        if self.codes.bits == 4 {
+            let mut sequential = vec![0i8; self.dim];
+            quantize_i8(&u, inverse, &mut sequential);
+            let (even, odd) = weights.as_mut_i8_slice().split_at_mut(self.codes.stride());
+            for (i, pair) in sequential.chunks(2).enumerate() {
+                even[i] = pair[0];
+                odd[i] = pair.get(1).copied().unwrap_or(0);
+            }
+        } else {
+            quantize_i8(&u, inverse, &mut weights.as_mut_i8_slice()[..self.dim]);
+        }
         let constant: f64 =
             split.hyperplane.iter().zip(offsets).map(|(&h, &o)| f64::from(h) * f64::from(o)).sum::<f64>()
                 + f64::from(split.offset);
@@ -68,7 +78,12 @@ impl CodeSpace<'_> {
     }
 
     fn point_side(&self, split: &CodeSplit, point: i32) -> u8 {
-        let dot = dot_u8(self.kernel(), self.codes.row(point), Self::weights(split));
+        let row = self.codes.row(point);
+        let dot = if self.codes.bits == 4 {
+            dot_u4(self.kernel(), row, Self::weights(split))
+        } else {
+            dot_u8(self.kernel(), row, Self::weights(split))
+        };
         Self::side(split, dot, point as usize)
     }
 }
@@ -129,7 +144,15 @@ impl SplitSpace for CodeSpace<'_> {
             for position in group.len()..4 {
                 weights[position] = weights[0];
             }
-            let dots = dot_u8_weights4(self.kernel(), row, weights, group.len());
+            let dots = if self.codes.bits == 4 {
+                let mut dots = [0; 4];
+                for i in 0..group.len() {
+                    dots[i] = dot_u4(self.kernel(), row, weights[i]);
+                }
+                dots
+            } else {
+                dot_u8_weights4(self.kernel(), row, weights, group.len())
+            };
             for (position, &slot) in group.iter().enumerate() {
                 sides[slot] = Self::side(splits[slot].unwrap(), dots[position], point);
             }
@@ -146,7 +169,11 @@ impl SplitSpace for CodeSpace<'_> {
         let mut groups = ids.chunks_exact(4);
         for group in &mut groups {
             let rows = [0, 1, 2, 3].map(|position| self.codes.row(group[position]));
-            let dots = dot4_u8(self.kernel(), rows, weights);
+            let dots = if self.codes.bits == 4 {
+                dot4_u4(self.kernel(), rows, weights)
+            } else {
+                dot4_u8(self.kernel(), rows, weights)
+            };
             for position in 0..4 {
                 sides.push(Self::side(split, dots[position], group[position] as usize));
             }
@@ -223,6 +250,27 @@ mod tests {
             // Leaves hold as many true neighbours as float leaves do.
             let (code_coverage, float_coverage) = (coverage(&leaves, &truth), coverage(&float_leaves, &truth));
             assert!(code_coverage > 0.95 * float_coverage, "angular={angular}: {code_coverage} vs {float_coverage}");
+        }
+    }
+
+    #[test]
+    fn sq4_split_sides_agree_for_batched_local_and_single_evaluation() {
+        let (n, dim) = (103, 129);
+        let data = clustered(n, dim, 7);
+        let codes = AffineCodes::encode_bits(&data, dim, AffineKind::Dot, 4, None);
+        let ids: Vec<i32> = (0..n as i32).collect();
+        let space = CodeSpace { data: &data, dim, angular: true, codes: &codes };
+        let planes: Vec<_> = (1..=6).map(|seed| space.choose_split(&ids, seed)).collect();
+        let splits = std::array::from_fn(|i| planes.get(i));
+        let mut sides = [0; MAX_TREE_BATCH_WIDTH];
+        let mut local = Vec::new();
+        for (slot, split) in planes.iter().enumerate() {
+            space.node_sides(&mut (), &[], &ids, split, &mut local);
+            for (i, &side) in local.iter().enumerate() {
+                space.batch_sides(i, &splits, planes.len(), &mut sides);
+                assert_eq!(side, sides[slot]);
+                assert_eq!(side, space.point_side(split, i as i32));
+            }
         }
     }
 

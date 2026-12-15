@@ -31,6 +31,8 @@ active-candidates = []
 batched-leaves = []
 # Register-tiled leaf-initialization kernels (bit-identical distances).
 tiled-leaves = []
+# Experimental hardware-selected 4x4 or 2x4 quantized joins on x86-64.
+x86-tiles = []
 # Prefetch next hub's candidate vectors during update generation (dim <= 256).
 generation-prefetch = []
 packed-updates = []

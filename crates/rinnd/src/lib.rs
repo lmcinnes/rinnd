@@ -7,6 +7,7 @@ use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rayon::{ThreadPool, ThreadPoolBuilder};
+use std::num::NonZeroUsize;
 use std::sync::{Mutex, RwLock};
 use std::time::Instant;
 
@@ -18,6 +19,9 @@ use rinnd_core::distance::quantized::{
     quantized_i8_alternative_dot, quantized_i8_dot, quantized_u8_sq_euclidean,
 };
 use rinnd_core::distance::*;
+#[cfg(feature = "bench-internals")]
+use rinnd_core::distance::affine::mips_fit::Pair as MipsPair;
+use rinnd_core::distance::affine::mips_fit::Fit as MipsFit;
 use rinnd_core::graph::{NeighborGraph, SearchGraph};
 use rinnd_core::index::{BuildStats, GraphBuildResult, NNDescentBuilder, NNDescentIndex, VertexOrder};
 use rinnd_core::ProgressiveBuild;
@@ -97,12 +101,40 @@ fn install_in_pool<R: Send>(
 ///     ``diversify_alpha`` (alpha-pruning). Values above 1.0 keep more long
 ///     edges, giving a denser graph that can help harder (e.g.
 ///     out-of-distribution) queries.
-/// progressive_build : {'auto', True, False}, optional
+/// progressive_build : {'auto', 'sq8', 'sq4', True, False}, optional
 ///     Whether the RP-tree leaf join and the first NN-descent iterations run
-///     on 8-bit codes (integer dot products, AVX-512 VNNI where available),
+///     on affine codes (8-bit by default, packed 4-bit for 'sq4'),
 ///     with wider heaps, before every candidate is re-scored exactly and
-///     NN-descent finishes with float32 distances. ``None`` or 'auto' does so
-///     from 512 features up, for euclidean metrics and normalized cosine.
+///     NN-descent finishes with float32 distances. ``None`` or 'auto' uses
+///     SQ8 for Euclidean metrics and normalized cosine at all dimensions.
+///     MIPS uses SQ8 from 512 dimensions including the extra coordinate.
+///     True or 'sq8' forces SQ8 on supported metrics. 'sq4' is opt-in
+///     and independent of the search-time quantization setting.
+/// single_pass_candidates : bool, default=False
+///     Sample each new edge for one iteration, favoring reverse candidates.
+///     Below 512 features both progressive modes switch to float after at
+///     most two iterations. SQ8 halves the candidate limit for refinement.
+///     SQ4 seeds it with the three closest rescored edges. Experimental,
+///     may change recall.
+/// adaptive_handoff : bool, optional
+///     With SQ4 or SQ8 on short vectors, sample
+///     once for two rounds, then adapt the handoff and exact refinement.
+///     Default for graph-only SQ8 below 512 dimensions with at least
+///     three iterations. Set False to disable automatic sampling.
+/// initial_single_pass_rounds : int, optional
+///     Give each new edge one sampling round for this many
+///     initial iterations, then resume retries. Preserves the standard SQ8
+///     precision schedule. Short SQ4 builds refresh three rescored edges.
+///     Defaults to two for graph-only SQ4 below 512 dimensions with at
+///     least three iterations. Set zero to disable automatic sampling.
+///     Searchable indexes use ordinary retries unless opted in.
+/// degree_weighting : bool, default=False
+///     Favor less frequent candidates throughout construction and filter
+///     overlapping old candidates in rounds two and three. This can improve
+///     graph recall at the cost of additional sampling work.
+/// candidate_cap_multiplier : float, default=0.0
+///     Limit the expected number of new lists containing a point to this
+///     multiple of max_candidates. Zero disables frequency capping.
 /// vertex_order : {'tree', 'rcm'}, default='tree'
 ///     How the search index numbers (and lays out) the points: in the leaf
 ///     order of the first search tree, or by reverse Cuthill-McKee on the
@@ -113,6 +145,14 @@ fn install_in_pool<R: Send>(
 ///     splitting each node between two of its highest in-degree points
 ///     ("hubs"), as pynndescent does; it also sets the 'tree' vertex order. A
 ///     query sample's tree (``query_sample``) replaces it for searches.
+/// mips_entry_points : int, default=0
+///     For SQ4 or SQ8 MIPS search, score this many peripheral data points
+///     in addition to the hub tree leaf. The best point per four starts
+///     another route in the same beam. Zero keeps tree-only seeding.
+/// query_aware_sq4 : bool, default=False
+///     Fit SQ4 rounding to query_sample for metric="mips". The 8 to 512
+///     feature case uses eight directions, other widths use the mean.
+///     Supply query_neighbors as well to adapt the graph and search tree.
 /// search_tree_leaf_budget : int, default=1
 ///     Search tree leaves visited to start a search.
 ///
@@ -166,9 +206,10 @@ trait AnyIndex: Send + Sync {
         _epsilon: f32,
         _candidate_width: usize,
         _rerank_width: usize,
+        _expansion_budget: Option<NonZeroUsize>,
     ) -> PyResult<(Vec<i32>, Vec<f32>)> {
         Err(PyValueError::new_err(
-            "query-time quantized widths require a quantized cosine_distance_mode",
+            "query-time quantized widths require a quantized cosine_distance_mode or SQ4/SQ8 index",
         ))
     }
     fn query_one(&self, query: &[f32], k: usize, epsilon: f32) -> (Vec<i32>, Vec<f32>);
@@ -180,10 +221,18 @@ trait AnyIndex: Send + Sync {
         _epsilon: f32,
         _candidate_width: usize,
         _rerank_width: usize,
+        _expansion_budget: Option<NonZeroUsize>,
     ) -> PyResult<(Vec<i32>, Vec<f32>)> {
         Err(PyValueError::new_err(
-            "query-time quantized widths require a quantized cosine_distance_mode",
+            "query-time quantized widths require a quantized cosine_distance_mode or SQ4/SQ8 index",
         ))
+    }
+    fn query_one_quantized_indices(
+        &self, query: &[f32], k: usize, epsilon: f32, candidate_width: usize, rerank_width: usize,
+        expansion_budget: Option<NonZeroUsize>,
+    ) -> PyResult<Vec<i32>> {
+        self.query_one_quantized_widths(query, k, epsilon, candidate_width, rerank_width, expansion_budget)
+            .map(|result| result.0)
     }
     fn neighbor_graph(&self) -> (Vec<i32>, Vec<f32>);
     fn build_stats(&self) -> BuildStats;
@@ -191,6 +240,22 @@ trait AnyIndex: Send + Sync {
     fn search_graph_min_distance(&self) -> f32;
     fn export_search_tree(&self) -> Option<FlatTree>;
     fn storage_info(&self) -> (&'static str, usize, usize, usize, f64);
+    #[cfg(feature = "bench-internals")]
+    fn replay_mips_search(&mut self, _bits: u32, _entries: usize) -> PyResult<(f64, f64)> {
+        Err(PyValueError::new_err("requires a quantized MIPS index"))
+    }
+    #[cfg(feature = "bench-internals")]
+    fn refit_mips_sq4(&mut self, _fit: &MipsFit, _stable: bool) -> PyResult<(f64, MipsPair)> {
+        Err(PyValueError::new_err("requires a quantized MIPS index"))
+    }
+    #[cfg(feature = "bench-internals")]
+    fn mips_bound(&self, _config: Option<(&str, f32)>) -> PyResult<(usize, usize, bool)> {
+        Err(PyValueError::new_err("requires a quantized MIPS index"))
+    }
+    #[cfg(feature = "bench-internals")]
+    fn mips_visits(&self, _limit: usize, _batch: usize) -> PyResult<()> {
+        Err(PyValueError::new_err("requires a quantized MIPS index"))
+    }
     fn quantized_tree_storage_info(&self) -> (usize, usize, usize, usize, usize, usize) {
         (0, 0, 0, 0, 0, 0)
     }
@@ -526,6 +591,7 @@ impl AnyIndex for QuantizedI8Index {
         epsilon: f32,
         candidate_width: usize,
         rerank_width: usize,
+        _expansion_budget: Option<NonZeroUsize>,
     ) -> PyResult<(Vec<i32>, Vec<f32>)> {
         self.ensure_rerank_available(k, candidate_width, rerank_width)?;
         let mut all_indices = Vec::with_capacity(n_queries * k);
@@ -554,6 +620,7 @@ impl AnyIndex for QuantizedI8Index {
         epsilon: f32,
         candidate_width: usize,
         rerank_width: usize,
+        _expansion_budget: Option<NonZeroUsize>,
     ) -> PyResult<(Vec<i32>, Vec<f32>)> {
         self.ensure_rerank_available(k, candidate_width, rerank_width)?;
         Ok(self.query_one_quantized_widths(query, k, epsilon, candidate_width, rerank_width))
@@ -653,6 +720,8 @@ impl AnyIndex for QuantizedI8Index {
 
 /// Sample queries and their nearest data points (`query_sample=...`), owned.
 struct OwnedQuerySample {
+    query_aware_sq4: bool,
+    sq4_rank: Option<usize>,
     queries: Vec<f32>,
     neighbors: Vec<i32>,
     n_queries: usize,
@@ -674,8 +743,8 @@ impl OwnedQuerySample {
 /// Prepare `index` for search, adapted to `sample` when given.
 fn prepare_index<D: Distance<f32>>(index: &mut NNDescentIndex<D>, sample: Option<&OwnedQuerySample>) {
     match sample {
-        Some(sample) => index.prepare_with_query_sample(&sample.sample(), &sample.options),
-        None => index.prepare(),
+        Some(sample) if sample.width > 0 => index.prepare_with_query_sample(&sample.sample(), &sample.options),
+        _ => index.prepare(),
     }
 }
 
@@ -686,6 +755,7 @@ struct SqOptions {
     clip_quantile: Option<f32>,
     rerank_half: bool,
     dims: Option<ProjectionDims>,
+    mips_entry_points: usize,
 }
 
 /// Search over per-feature affine 8-bit or 4-bit codes with an int8-weighted
@@ -702,9 +772,8 @@ struct QuantizedSqIndex<D: Distance<f32> + Send + Sync> {
     /// Leading features of each indexed point that are coded (all but the
     /// augmenting one for mips).
     features: usize,
-    workspace: Mutex<SearchWorkspace>,
-    /// Prepared code query, projected query, prepared float16 query.
-    query_scratch: Mutex<(AffineQuery, Vec<f32>, HalfQuery)>,
+    /// Traversal and query preparation use the same lifetime. Lock once.
+    scratch: Mutex<(SearchWorkspace, AffineQuery, Vec<f32>, HalfQuery)>,
     candidate_width: usize,
     rerank_width: usize,
     encode_seconds: f64,
@@ -718,7 +787,8 @@ impl<D: Distance<f32> + Send + Sync> QuantizedSqIndex<D> {
         candidate_width: usize,
         rerank_width: usize,
         seed: u64,
-    ) -> Self {
+        sample: Option<&OwnedQuerySample>,
+    ) -> PyResult<Self> {
         let encode_start = Instant::now();
         let mips = matches!(kind, AffineKind::Mips { .. });
         let features = if mips { index.dim - 1 } else { index.dim };
@@ -727,7 +797,7 @@ impl<D: Distance<f32> + Send + Sync> QuantizedSqIndex<D> {
             .dims
             .filter(|_| !mips)
             .and_then(|dims| PcaProjection::fit(&index.data, index.dim, dims, 20_000, seed));
-        let codes = match &projection {
+        let mut codes = match &projection {
             Some(projection) => {
                 let projected = projection.project_rows(&index.data);
                 AffineCodes::encode_bits(
@@ -738,32 +808,54 @@ impl<D: Distance<f32> + Send + Sync> QuantizedSqIndex<D> {
                     options.clip_quantile,
                 )
             }
-            None => AffineCodes::encode_columns(
-                &index.data,
-                index.dim,
-                features,
-                kind,
-                options.bits,
-                options.clip_quantile,
-            ),
+            None => {
+                let ordinary = || AffineCodes::encode_columns(
+                    &index.data, index.dim, features, kind, options.bits, options.clip_quantile,
+                );
+                if let Some(s) = sample.filter(|s| s.query_aware_sq4) {
+                    let fit = MipsFit::query_aware(
+                        &s.queries, index.dim, options.clip_quantile.unwrap_or(0.0), s.sq4_rank,
+                    ).map_err(PyValueError::new_err)?;
+                    fit.encode(&index.data, index.dim, features, kind, Some(&index.vertex_order))
+                        .map_err(PyValueError::new_err)?.0
+                } else {
+                    #[cfg(feature = "bench-internals")]
+                    if mips && options.bits == 4 && std::env::var("RINND_MIPS_SQ4_FIT").as_deref() == Ok("1") {
+                        sample.and_then(|s| MipsFit::from_queries(
+                            &s.queries, index.dim, options.clip_quantile.unwrap_or(0.0),
+                        )).and_then(|fit| fit.encode(
+                            &index.data, index.dim, features, kind, Some(&index.vertex_order),
+                        ).ok()).map(|(codes, _)| codes).unwrap_or_else(ordinary)
+                    } else {
+                        ordinary()
+                    }
+                    #[cfg(not(feature = "bench-internals"))]
+                    ordinary()
+                }
+            }
         };
+        if options.mips_entry_points > 0 {
+            codes.set_mips_entry_points(&index.data, index.dim, options.mips_entry_points);
+        }
         let half = options
             .rerank_half
             .then(|| HalfRows::encode_columns(&index.data, index.dim, features, kind));
         let n_points = index.n_points;
         let initial_k = index.n_neighbors.max(1);
-        Self {
+        Ok(Self {
             index,
             codes,
             projection,
             half,
             features,
-            workspace: Mutex::new(SearchWorkspace::new(n_points, initial_k)),
-            query_scratch: Mutex::new((AffineQuery::default(), Vec::new(), HalfQuery::default())),
+            scratch: Mutex::new((
+                SearchWorkspace::new(n_points, initial_k),
+                AffineQuery::default(), Vec::new(), HalfQuery::default(),
+            )),
             candidate_width,
             rerank_width,
             encode_seconds: encode_start.elapsed().as_secs_f64(),
-        }
+        })
     }
 
     fn default_widths(&self, k: usize) -> (usize, usize) {
@@ -773,17 +865,20 @@ impl<D: Distance<f32> + Send + Sync> QuantizedSqIndex<D> {
         (candidate_width.max(k), rerank_width.min(candidate_width.max(k)))
     }
 
-    fn query_one_widths(
+    fn query_one_widths<const DISTANCES: bool>(
         &self,
         query: &[f32],
         k: usize,
         epsilon: f32,
         candidate_width: usize,
         rerank_width: usize,
+        expansion_budget: Option<NonZeroUsize>,
     ) -> (Vec<i32>, Vec<f32>) {
-        // Always acquire these mutexes in scratch-then-workspace order.
-        let mut scratch = self.query_scratch.lock().expect("quantized query mutex poisoned");
-        let (prepared, projected, half_query) = &mut *scratch;
+        let mut scratch = self.scratch.lock().expect("quantized query mutex poisoned");
+        let (workspace, prepared, projected, half_query) = &mut *scratch;
+        // Always set the option under the same lock as the search. No
+        // budget carries over to a subsequent caller, including query().
+        workspace.set_expansion_budget(expansion_budget);
         let features = &query[..self.features];
         match &self.projection {
             Some(projection) => {
@@ -800,18 +895,16 @@ impl<D: Distance<f32> + Send + Sync> QuantizedSqIndex<D> {
             }
             None => None,
         };
-        let mut workspace = self.workspace.lock().expect("query workspace mutex poisoned");
-        self.index.query_one_codes(
-            query,
-            prepared,
-            &self.codes,
-            half,
-            k,
-            candidate_width,
-            rerank_width,
-            epsilon,
-            &mut workspace,
-        )
+        if DISTANCES {
+            self.index.query_one_codes(
+                query, prepared, &self.codes, half, k, candidate_width, rerank_width, epsilon, workspace,
+            )
+        } else {
+            let ids = self.index.query_one_code_indices(
+                query, prepared, &self.codes, half, k, candidate_width, rerank_width, epsilon, workspace,
+            );
+            (ids, Vec::new())
+        }
     }
 }
 
@@ -838,7 +931,7 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for QuantizedSqIndex<D> {
         let mut all_distances = Vec::with_capacity(n_queries * k);
         for query in queries.chunks_exact(self.index.dim).take(n_queries) {
             let (indices, distances) =
-                self.query_one_widths(query, k, epsilon, candidate_width, rerank_width);
+                self.query_one_widths::<true>(query, k, epsilon, candidate_width, rerank_width, None);
             all_indices.extend(indices);
             all_distances.extend(distances);
         }
@@ -853,12 +946,13 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for QuantizedSqIndex<D> {
         epsilon: f32,
         candidate_width: usize,
         rerank_width: usize,
+        expansion_budget: Option<NonZeroUsize>,
     ) -> PyResult<(Vec<i32>, Vec<f32>)> {
         let mut all_indices = Vec::with_capacity(n_queries * k);
         let mut all_distances = Vec::with_capacity(n_queries * k);
         for query in queries.chunks_exact(self.index.dim).take(n_queries) {
             let (indices, distances) =
-                self.query_one_widths(query, k, epsilon, candidate_width, rerank_width);
+                self.query_one_widths::<true>(query, k, epsilon, candidate_width, rerank_width, expansion_budget);
             all_indices.extend(indices);
             all_distances.extend(distances);
         }
@@ -867,11 +961,12 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for QuantizedSqIndex<D> {
 
     fn query_one(&self, query: &[f32], k: usize, epsilon: f32) -> (Vec<i32>, Vec<f32>) {
         let (candidate_width, rerank_width) = self.default_widths(k);
-        self.query_one_widths(query, k, epsilon, candidate_width, rerank_width)
+        self.query_one_widths::<true>(query, k, epsilon, candidate_width, rerank_width, None)
     }
 
     fn query_one_indices(&self, query: &[f32], k: usize, epsilon: f32) -> Vec<i32> {
-        self.query_one(query, k, epsilon).0
+        let (cw, rw) = self.default_widths(k);
+        self.query_one_widths::<false>(query, k, epsilon, cw, rw, None).0
     }
 
     fn query_one_quantized_widths(
@@ -881,8 +976,16 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for QuantizedSqIndex<D> {
         epsilon: f32,
         candidate_width: usize,
         rerank_width: usize,
+        expansion_budget: Option<NonZeroUsize>,
     ) -> PyResult<(Vec<i32>, Vec<f32>)> {
-        Ok(self.query_one_widths(query, k, epsilon, candidate_width, rerank_width))
+        Ok(self.query_one_widths::<true>(query, k, epsilon, candidate_width, rerank_width, expansion_budget))
+    }
+
+    fn query_one_quantized_indices(
+        &self, query: &[f32], k: usize, epsilon: f32, candidate_width: usize, rerank_width: usize,
+        expansion_budget: Option<NonZeroUsize>,
+    ) -> PyResult<Vec<i32>> {
+        Ok(self.query_one_widths::<false>(query, k, epsilon, candidate_width, rerank_width, expansion_budget).0)
     }
 
     fn neighbor_graph(&self) -> (Vec<i32>, Vec<f32>) {
@@ -903,6 +1006,63 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for QuantizedSqIndex<D> {
     fn export_search_tree(&self) -> Option<FlatTree> {
         self.index.export_search_tree()
     }
+    #[cfg(feature = "bench-internals")]
+    fn mips_visits(&self, limit: usize, batch: usize) -> PyResult<()> {
+        if !matches!(self.codes.kind(), AffineKind::Mips { .. }) {
+            return Err(PyValueError::new_err("requires a quantized MIPS index"));
+        }
+        let mut scratch = self.scratch.lock().expect("quantized query mutex poisoned");
+        if !scratch.0.mips_visits(limit, batch) {
+            return Err(PyValueError::new_err("expected positive limit and batch in 1..=32"));
+        }
+        Ok(())
+    }
+    #[cfg(feature = "bench-internals")]
+    fn mips_bound(&self, config: Option<(&str, f32)>) -> PyResult<(usize, usize, bool)> {
+        if !matches!(self.codes.kind(), AffineKind::Mips { .. }) {
+            return Err(PyValueError::new_err("requires a quantized MIPS index"));
+        }
+        let mut scratch = self.scratch.lock().expect("quantized query mutex poisoned");
+        scratch.0.mips_bound(config).ok_or_else(|| {
+            PyValueError::new_err("expected graph, norm or spread and a finite nonnegative rate")
+        })
+    }
+    #[cfg(feature = "bench-internals")]
+    fn refit_mips_sq4(&mut self, fit: &MipsFit, stable: bool) -> PyResult<(f64, MipsPair)> {
+        if !matches!(self.codes.kind(), AffineKind::Mips { .. }) || !self.codes.mips_entry_points().is_empty() {
+            return Err(PyValueError::new_err("requires quantized MIPS with zero extra entries"));
+        }
+        let start = Instant::now();
+        let (codes, ranges) = fit.encode(
+            &self.index.data, self.index.dim, self.features, self.codes.kind(),
+            stable.then_some(self.index.vertex_order.as_slice()),
+        ).map_err(PyValueError::new_err)?;
+        self.codes = codes;
+        Ok((start.elapsed().as_secs_f64(), ranges))
+    }
+    #[cfg(feature = "bench-internals")]
+    fn replay_mips_search(&mut self, bits: u32, entries: usize) -> PyResult<(f64, f64)> {
+        let kind = self.codes.kind();
+        if !matches!(kind, AffineKind::Mips { .. }) || !matches!(bits, 4 | 8)
+            || entries > self.index.n_points
+        {
+            return Err(PyValueError::new_err("expected MIPS, 4 or 8 bits and entries <= n_points"));
+        }
+        let index = &self.index;
+        let mut encode = 0.0;
+        if bits != self.codes.bits {
+            let started = Instant::now();
+            let codes = AffineCodes::encode_columns(
+                &index.data, index.dim, self.features, kind, bits,
+                (bits == 4).then_some(DEFAULT_SQ4_CLIP_QUANTILE),
+            );
+            encode = started.elapsed().as_secs_f64();
+            self.codes = codes;
+        }
+        let started = Instant::now();
+        self.codes.set_mips_entry_points(&index.data, index.dim, entries);
+        Ok((encode, started.elapsed().as_secs_f64()))
+    }
     fn storage_info(&self) -> (&'static str, usize, usize, usize, f64) {
         let projection_bytes = self.projection.as_ref().map_or(0, |projection| {
             projection.projection8.len()
@@ -918,6 +1078,7 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for QuantizedSqIndex<D> {
             encoding,
             self.codes.storage_bytes(),
             (self.codes.offsets.len() + self.codes.scales.len()) * std::mem::size_of::<f32>()
+                + std::mem::size_of_val(self.codes.mips_entry_points())
                 + projection_bytes
                 + self.half.as_ref().map_or(0, HalfRows::storage_bytes),
             self.index.retained_fp32_bytes(),
@@ -993,11 +1154,12 @@ impl AnyIndex for MipsIndex {
         epsilon: f32,
         candidate_width: usize,
         rerank_width: usize,
+        expansion_budget: Option<NonZeroUsize>,
     ) -> PyResult<(Vec<i32>, Vec<f32>)> {
         let (padded, norms) = self.pad(&queries[..n_queries * self.dim]);
         let (indices, mut distances) =
             self.inner
-                .query_quantized_widths(&padded, n_queries, k, epsilon, candidate_width, rerank_width)?;
+                .query_quantized_widths(&padded, n_queries, k, epsilon, candidate_width, rerank_width, expansion_budget)?;
         self.to_inner_products(&mut distances, k, &norms);
         Ok((indices, distances))
     }
@@ -1020,13 +1182,24 @@ impl AnyIndex for MipsIndex {
         epsilon: f32,
         candidate_width: usize,
         rerank_width: usize,
+        expansion_budget: Option<NonZeroUsize>,
     ) -> PyResult<(Vec<i32>, Vec<f32>)> {
         let (padded, norms) = self.pad(query);
         let (indices, mut distances) =
             self.inner
-                .query_one_quantized_widths(&padded, k, epsilon, candidate_width, rerank_width)?;
+                .query_one_quantized_widths(&padded, k, epsilon, candidate_width, rerank_width, expansion_budget)?;
         self.to_inner_products(&mut distances, k, &norms);
         Ok((indices, distances))
+    }
+
+    fn query_one_quantized_indices(
+        &self, query: &[f32], k: usize, epsilon: f32, candidate_width: usize, rerank_width: usize,
+        expansion_budget: Option<NonZeroUsize>,
+    ) -> PyResult<Vec<i32>> {
+        let mut padded = Vec::with_capacity(query.len() + 1);
+        padded.extend_from_slice(query);
+        padded.push(0.0);
+        self.inner.query_one_quantized_indices(&padded, k, epsilon, candidate_width, rerank_width, expansion_budget)
     }
 
     /// The euclidean k-NN graph of the augmented points.
@@ -1047,6 +1220,22 @@ impl AnyIndex for MipsIndex {
     }
     fn storage_info(&self) -> (&'static str, usize, usize, usize, f64) {
         self.inner.storage_info()
+    }
+    #[cfg(feature = "bench-internals")]
+    fn replay_mips_search(&mut self, bits: u32, entries: usize) -> PyResult<(f64, f64)> {
+        self.inner.replay_mips_search(bits, entries)
+    }
+    #[cfg(feature = "bench-internals")]
+    fn refit_mips_sq4(&mut self, fit: &MipsFit, stable: bool) -> PyResult<(f64, MipsPair)> {
+        self.inner.refit_mips_sq4(fit, stable)
+    }
+    #[cfg(feature = "bench-internals")]
+    fn mips_visits(&self, limit: usize, batch: usize) -> PyResult<()> {
+        self.inner.mips_visits(limit, batch)
+    }
+    #[cfg(feature = "bench-internals")]
+    fn mips_bound(&self, config: Option<(&str, f32)>) -> PyResult<(usize, usize, bool)> {
+        self.inner.mips_bound(config)
     }
 }
 
@@ -1150,8 +1339,9 @@ impl<D: Distance<f32> + Send + Sync> AnyIndexWithWorkspace<D> {
 
 impl<D: Distance<f32> + Send + Sync> AnyIndex for AnyIndexWithWorkspace<D> {
     fn prepare(&self) {
-        let mut index = self.index.write().expect("index lock poisoned");
-        index.prepare();
+        if !self.is_prepared() {
+            self.index.write().expect("index lock poisoned").prepare();
+        }
     }
 
     fn is_prepared(&self) -> bool {
@@ -1243,7 +1433,7 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for AnyIndexWithWorkspace<D> {
 #[pymethods]
 impl PyNNDescent {
     #[new]
-    #[pyo3(signature = (data, metric="euclidean", n_neighbors=30, n_trees=None, search_tree_leaf_budget=1, leaf_size=None, max_candidates=None, n_iters=None, delta=0.001, random_state=None, diversify_prob=1.0, pruning_degree_multiplier=1.5, verbose=false, normalize=false, cosine_distance_mode="log", quantized_candidate_width=0, quantized_rerank_width=0, tree_quantization="none", retain_fp32_data=None, input_normalized=false, graph_only=false, tree_build_strategy="auto", tree_batch_width=6, n_jobs=None, quantization=None, quantization_dims=None, rerank_precision="float32", quantization_clip=None, query_sample=None, query_neighbors=None, query_sample_options=None, diversify_alpha=1.0, vertex_order="tree", progressive_build=None, search_tree_leaf_size=None))]
+    #[pyo3(signature = (data, metric="euclidean", n_neighbors=30, n_trees=None, search_tree_leaf_budget=1, leaf_size=None, max_candidates=None, n_iters=None, delta=0.001, random_state=None, diversify_prob=1.0, pruning_degree_multiplier=1.5, verbose=false, normalize=false, cosine_distance_mode="log", quantized_candidate_width=0, quantized_rerank_width=0, tree_quantization="none", retain_fp32_data=None, input_normalized=false, graph_only=false, tree_build_strategy="auto", tree_batch_width=6, n_jobs=None, quantization=None, quantization_dims=None, rerank_precision="float32", quantization_clip=None, query_sample=None, query_neighbors=None, query_sample_options=None, diversify_alpha=1.0, vertex_order="tree", progressive_build=None, search_tree_leaf_size=None, single_pass_candidates=false, candidate_cap_multiplier=0.0, initial_single_pass_rounds=None, adaptive_handoff=None, mips_entry_points=0, degree_weighting=false, query_aware_sq4=false))]
     fn new(
         data: PyReadonlyArray2<f32>,
         metric: &str,
@@ -1280,7 +1470,27 @@ impl PyNNDescent {
         vertex_order: &str,
         progressive_build: Option<&Bound<'_, PyAny>>,
         search_tree_leaf_size: Option<usize>,
+        single_pass_candidates: bool,
+        candidate_cap_multiplier: f32,
+        initial_single_pass_rounds: Option<usize>,
+        adaptive_handoff: Option<bool>,
+        mips_entry_points: usize,
+        degree_weighting: bool,
+        query_aware_sq4: bool,
     ) -> PyResult<Self> {
+        if adaptive_handoff == Some(true) && (single_pass_candidates || initial_single_pass_rounds.unwrap_or(0) > 0) {
+            return Err(PyValueError::new_err(
+                "adaptive_handoff controls initial sampling and cannot be combined with single_pass_candidates or initial_single_pass_rounds",
+            ));
+        }
+        if single_pass_candidates && initial_single_pass_rounds.unwrap_or(0) > 0 {
+            return Err(PyValueError::new_err(
+                "choose either single_pass_candidates or initial_single_pass_rounds",
+            ));
+        }
+        if !candidate_cap_multiplier.is_finite() || candidate_cap_multiplier < 0.0 {
+            return Err(PyValueError::new_err("candidate_cap_multiplier must be finite and nonnegative"));
+        }
         let shape = data.shape();
         let n_points = shape[0];
         let dim = shape[1];
@@ -1338,18 +1548,29 @@ impl PyNNDescent {
                     } else {
                         ProgressiveBuild::Never
                     }
-                } else if value.extract::<String>().is_ok_and(|text| text == "auto") {
-                    ProgressiveBuild::Auto
                 } else {
-                    return Err(PyValueError::new_err(
-                        "progressive_build must be 'auto', True or False",
-                    ));
+                    match value.extract::<String>().as_deref() {
+                        Ok("auto") => ProgressiveBuild::Auto,
+                        Ok("sq8") => ProgressiveBuild::Always,
+                        Ok("sq4") => ProgressiveBuild::Sq4,
+                        _ => return Err(PyValueError::new_err(
+                            "progressive_build must be 'auto', 'sq8', 'sq4', True or False",
+                        )),
+                    }
                 }
             }
         };
 
         // For cosine, optional pre-normalization lets query-time distance use a dot-only path.
         let normalize_cosine = normalize && matches!(parsed_metric, Metric::Cosine);
+        if progressive == ProgressiveBuild::Sq4
+            && !normalize_cosine
+            && !matches!(parsed_metric, Metric::Euclidean | Metric::SquaredEuclidean | Metric::L2)
+        {
+            return Err(PyValueError::new_err(
+                "progressive_build='sq4' requires euclidean, normalized cosine or mips",
+            ));
+        }
         if input_normalized && !normalize_cosine {
             return Err(PyValueError::new_err(
                 "input_normalized=True requires metric='cosine' and normalize=True",
@@ -1480,13 +1701,24 @@ impl PyNNDescent {
                 ));
             }
         }
+        if mips_entry_points > 0 && (!mips || bits.is_none() || mips_entry_points > n_points) {
+            return Err(PyValueError::new_err(
+                "mips_entry_points requires metric='mips', quantization='sq4' or 'sq8', and at most one entry per point",
+            ));
+        }
         let sq_options = bits.map(|bits| SqOptions {
+            mips_entry_points,
             bits,
             clip_quantile,
             rerank_half,
             dims: projection_dims,
         });
 
+        if query_aware_sq4 && (!mips || bits != Some(4) || query_sample.is_none()) {
+            return Err(PyValueError::new_err(
+                "query_aware_sq4 requires metric='mips', quantization='sq4' and query_sample",
+            ));
+        }
         let owned_sample = match (query_sample, query_neighbors) {
             (None, None) => {
                 if query_sample_options.is_some() {
@@ -1494,13 +1726,13 @@ impl PyNNDescent {
                 }
                 None
             }
-            (Some(_), None) => {
+            (Some(_), None) if !query_aware_sq4 => {
                 return Err(PyValueError::new_err(
                     "query_sample requires query_neighbors: the indices of each sample query's nearest data points",
                 ))
             }
             (None, Some(_)) => return Err(PyValueError::new_err("query_neighbors requires query_sample")),
-            (Some(sample), Some(neighbors)) => {
+            (Some(sample), neighbors) => {
                 if graph_only || quantized_encoding.is_some() {
                     return Err(PyValueError::new_err(
                         "query_sample is incompatible with graph_only and quantized cosine modes",
@@ -1512,33 +1744,42 @@ impl PyNNDescent {
                         "query_sample must have {dim} features, got {sample_dim}"
                     )));
                 }
-                let (n_rows, width) = (neighbors.shape()[0], neighbors.shape()[1]);
-                if n_rows != n_queries || width == 0 {
-                    return Err(PyValueError::new_err(
-                        "query_neighbors must have a row of neighbor indices for each sample query",
-                    ));
-                }
-                let sample_view = sample.as_array();
-                let mut queries =
-                    install_in_pool(thread_pool.as_ref(), || owned_rows(sample_view, normalize_cosine));
-                let neighbors: Vec<i32> = neighbors.as_array().iter().copied().collect();
-                if neighbors.iter().any(|&idx| idx >= n_points as i32 || idx < -1) {
-                    return Err(PyValueError::new_err(
-                        "query_neighbors holds indices beyond the indexed data",
-                    ));
-                }
-                if mips {
-                    queries = queries
-                        .chunks_exact(dim)
-                        .flat_map(|query| query.iter().copied().chain([0.0]))
-                        .collect();
-                }
+                let (neighbors, width) = if let Some(neighbors) = neighbors {
+                    let (n_rows, width) = (neighbors.shape()[0], neighbors.shape()[1]);
+                    if n_rows != n_queries || width == 0 {
+                        return Err(PyValueError::new_err(
+                            "query_neighbors must have a row of neighbor indices for each sample query",
+                        ));
+                    }
+                    let ids: Vec<i32> = neighbors.as_array().iter().copied().collect();
+                    if ids.iter().any(|&idx| idx >= n_points as i32 || idx < -1) {
+                        return Err(PyValueError::new_err(
+                            "query_neighbors holds indices beyond the indexed data",
+                        ));
+                    }
+                    (ids, width)
+                } else {
+                    (Vec::new(), 0)
+                };
                 let mut options = QuerySampleOptions::default();
+                let mut sq4_rank = None;
                 if let Some(dict) = query_sample_options {
                     for (key, value) in dict.iter() {
                         let key: String = key.extract()?;
                         let value: usize = value.extract()?;
                         match key.as_str() {
+                            "sq4_rank" => {
+                                if !mips || bits != Some(4) || n_queries == 0 || !matches!(value, 1 | 8)
+                                    || (value == 8 && !(8..=512).contains(&dim)) {
+                                    return Err(PyValueError::new_err(
+                                        "sq4_rank requires MIPS SQ4 and nonempty queries (1, or 8 for 8..=512 features)",
+                                    ));
+                                }
+                                sq4_rank = Some(value);
+                            }
+                            _ if width == 0 => return Err(PyValueError::new_err(
+                                "graph and tree options require query_neighbors",
+                            )),
                             "edges" => options.edges = value,
                             "pivots" => options.pivots = value,
                             "candidates" => options.candidates = value,
@@ -1553,7 +1794,25 @@ impl PyNNDescent {
                         }
                     }
                 }
-                Some(OwnedQuerySample { queries, neighbors, n_queries, width, options })
+                let query_aware_sq4 = query_aware_sq4 || sq4_rank.is_some();
+                if query_aware_sq4 && n_queries == 0 {
+                    return Err(PyValueError::new_err("query_aware_sq4 requires a nonempty query_sample"));
+                }
+                // For calibration alone, retain just the rows the fitter reads.
+                let step = if width == 0 { n_queries.div_ceil(4096) } else { 1 };
+                let sample_view = sample.as_array().slice_axis_move(
+                    numpy::ndarray::Axis(0), numpy::ndarray::Slice::new(0, None, step as isize),
+                );
+                let queries = install_in_pool(thread_pool.as_ref(), || {
+                    owned_rows_padded(sample_view, normalize_cosine, usize::from(mips))
+                });
+                if query_aware_sq4 && queries.iter().any(|x| !x.is_finite()) {
+                    return Err(PyValueError::new_err("query_aware_sq4 requires finite sample queries"));
+                }
+                Some(OwnedQuerySample {
+                    queries, neighbors, n_queries: n_queries.div_ceil(step), width, options,
+                    query_aware_sq4, sq4_rank,
+                })
             }
         };
 
@@ -1585,6 +1844,11 @@ impl PyNNDescent {
                     n_trees,
                     leaf_size,
                     max_candidates,
+                    single_pass_candidates,
+                    candidate_cap_multiplier,
+                    degree_weighting,
+                    initial_single_pass_rounds,
+                    adaptive_handoff,
                     n_iters,
                     delta,
                     random_state.unwrap_or(42),
@@ -1616,6 +1880,15 @@ impl PyNNDescent {
         }
 
         let (index_dim, mips_norm2) = if mips { (dim + 1, Some(0.0)) } else { (dim, None) };
+        // The builder sees only squared L2 after the MIPS transform.
+        // Preserve the old auto threshold on the augmented dimension.
+        let progressive = if mips && progressive == ProgressiveBuild::Auto
+            && index_dim < rinnd_core::nndescent::progressive::MIN_DIMENSION
+        {
+            ProgressiveBuild::Never
+        } else {
+            progressive
+        };
         // Search-capable indexes own their input after construction.
         let (data_vec, mips_norm2): (Vec<f32>, Option<f32>) = if mips_norm2.is_some() {
             let view = data.as_array();
@@ -1652,6 +1925,11 @@ impl PyNNDescent {
                 search_tree_leaf_budget,
                 leaf_size,
                 max_candidates,
+                single_pass_candidates,
+                candidate_cap_multiplier,
+                degree_weighting,
+                initial_single_pass_rounds.unwrap_or(0),
+                adaptive_handoff.unwrap_or(false),
                 n_iters,
                 delta,
                 random_state.unwrap_or(42),
@@ -1755,7 +2033,9 @@ impl PyNNDescent {
 
     /// Query a quantized index with independent query-time candidate and FP32
     /// rerank widths. The index and graph are reused for every width policy.
-    #[pyo3(signature = (query_data, k=10, epsilon=0.1, candidate_width=0, rerank_width=0))]
+    /// For MIPS SQ4/SQ8, a positive expansion_budget replaces epsilon
+    /// stopping per query. Reranking is independent of this limit.
+    #[pyo3(signature = (query_data, k=10, epsilon=0.1, candidate_width=0, rerank_width=0, *, expansion_budget=None))]
     fn query_quantized<'py>(
         &self,
         py: Python<'py>,
@@ -1764,9 +2044,11 @@ impl PyNNDescent {
         epsilon: f32,
         candidate_width: usize,
         rerank_width: usize,
+        expansion_budget: Option<usize>,
     ) -> PyResult<(Bound<'py, PyArray2<i32>>, Bound<'py, PyArray2<f32>>)> {
         self.ensure_search_enabled()?;
         validate_quantized_widths(k, candidate_width, rerank_width)?;
+        let expansion_budget = self.validate_expansion_budget(expansion_budget)?;
         let shape = query_data.shape();
         let n_queries = shape[0];
         let query_dim = shape[1];
@@ -1801,6 +2083,7 @@ impl PyNNDescent {
                     epsilon,
                     candidate_width,
                     rerank_width,
+                    expansion_budget,
                 )
             })
         })?;
@@ -1819,31 +2102,9 @@ impl PyNNDescent {
         epsilon: f32,
     ) -> PyResult<(Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<f32>>)> {
         self.ensure_search_enabled()?;
-        let qdim = query.shape()[0];
-        if qdim != self.dim {
-            return Err(PyValueError::new_err(format!(
-                "Query dimension {} does not match data dimension {}",
-                qdim, self.dim
-            )));
-        }
-
-        let query_slice = query.as_slice()?;
-        let (indices, distances) = if self.normalize {
-            let mut scratch = self
-                .query_scratch
-                .lock()
-                .expect("query scratch mutex poisoned");
-            if scratch.len() != qdim {
-                scratch.resize(qdim, 0.0);
-            }
-            scratch.copy_from_slice(query_slice);
-            normalize_rows_inplace(&mut scratch[..], qdim);
-            py.detach(|| {
-                self.run_single_query(|| self.index_data.query_one(&scratch[..], k, epsilon))
-            })
-        } else {
-            py.detach(|| self.run_single_query(|| self.index_data.query_one(query_slice, k, epsilon)))
-        };
+        let (indices, distances) = self.run_single_query(py, query, |q| {
+            self.index_data.query_one(q, k, epsilon)
+        })?;
 
         let idx = PyArray1::from_vec(py, indices);
         let dist = PyArray1::from_vec(py, distances);
@@ -1863,34 +2124,9 @@ impl PyNNDescent {
         epsilon: f32,
     ) -> PyResult<Bound<'py, PyArray1<i32>>> {
         self.ensure_search_enabled()?;
-        let qdim = query.shape()[0];
-        if qdim != self.dim {
-            return Err(PyValueError::new_err(format!(
-                "Query dimension {} does not match data dimension {}",
-                qdim, self.dim
-            )));
-        }
-
-        let query_slice = query.as_slice()?;
-        let indices = if self.normalize {
-            let mut scratch = self
-                .query_scratch
-                .lock()
-                .expect("query scratch mutex poisoned");
-            if scratch.len() != qdim {
-                scratch.resize(qdim, 0.0);
-            }
-            scratch.copy_from_slice(query_slice);
-            normalize_rows_inplace(&mut scratch[..], qdim);
-            py.detach(|| {
-                self.run_single_query(|| self.index_data.query_one_indices(&scratch[..], k, epsilon))
-            })
-        } else {
-            py.detach(|| {
-                self.run_single_query(|| self.index_data.query_one_indices(query_slice, k, epsilon))
-            })
-        };
-
+        let indices = self.run_single_query(py, query, |q| {
+            self.index_data.query_one_indices(q, k, epsilon)
+        })?;
         Ok(PyArray1::from_vec(py, indices))
     }
 
@@ -1900,7 +2136,10 @@ impl PyNNDescent {
     /// `candidate_width=0` selects legacy compatibility semantics:
     /// `max(k, rerank_width)`. An explicit candidate width must be at least
     /// `k`; rerank width must be zero or in `k..=candidate_width`.
-    #[pyo3(signature = (query, k=10, epsilon=0.1, candidate_width=0, rerank_width=0))]
+    /// For MIPS SQ4/SQ8, expansion_budget is a positive limit on vertices
+    /// expanded instead of epsilon stopping. Small budgets can return
+    /// fewer than k matches, padded with -1. The next call is independent.
+    #[pyo3(signature = (query, k=10, epsilon=0.1, candidate_width=0, rerank_width=0, *, expansion_budget=None))]
     fn query_one_indices_quantized<'py>(
         &self,
         py: Python<'py>,
@@ -1909,53 +2148,40 @@ impl PyNNDescent {
         epsilon: f32,
         candidate_width: usize,
         rerank_width: usize,
+        expansion_budget: Option<usize>,
     ) -> PyResult<Bound<'py, PyArray1<i32>>> {
         self.ensure_search_enabled()?;
         validate_quantized_widths(k, candidate_width, rerank_width)?;
-        let qdim = query.shape()[0];
-        if qdim != self.dim {
-            return Err(PyValueError::new_err(format!(
-                "Query dimension {} does not match data dimension {}",
-                qdim, self.dim
-            )));
-        }
+        let expansion_budget = self.validate_expansion_budget(expansion_budget)?;
+        let indices = self.run_single_query(py, query, |q| {
+            self.index_data.query_one_quantized_indices(q, k, epsilon, candidate_width, rerank_width, expansion_budget)
+        })??;
+        Ok(PyArray1::from_vec(py, indices))
+    }
 
-        let query_slice = query.as_slice()?;
-        let result = if self.normalize {
-            let mut scratch = self
-                .query_scratch
-                .lock()
-                .expect("query scratch mutex poisoned");
-            if scratch.len() != qdim {
-                scratch.resize(qdim, 0.0);
-            }
-            scratch.copy_from_slice(query_slice);
-            normalize_rows_inplace(&mut scratch[..], qdim);
-            py.detach(|| {
-                self.run_single_query(|| {
-                    self.index_data.query_one_quantized_widths(
-                        &scratch[..],
-                        k,
-                        epsilon,
-                        candidate_width,
-                        rerank_width,
-                    )
-                })
-            })
-        } else {
-            py.detach(|| {
-                self.run_single_query(|| {
-                    self.index_data.query_one_quantized_widths(
-                        query_slice,
-                        k,
-                        epsilon,
-                        candidate_width,
-                        rerank_width,
-                    )
-                })
-            })
-        }?;
-        Ok(PyArray1::from_vec(py, result.0))
+    /// Return IDs and distances for one vector with the same independent
+    /// candidate and rerank widths as query_quantized, on the calling thread.
+    /// For MIPS SQ4/SQ8, expansion_budget is a positive limit on vertices
+    /// expanded instead of epsilon stopping. Small budgets can return
+    /// fewer than k matches, padded with -1. The next call is independent.
+    #[pyo3(signature = (query, k=10, epsilon=0.1, candidate_width=0, rerank_width=0, *, expansion_budget=None))]
+    fn query_one_quantized<'py>(
+        &self,
+        py: Python<'py>,
+        query: numpy::PyReadonlyArray1<f32>,
+        k: usize,
+        epsilon: f32,
+        candidate_width: usize,
+        rerank_width: usize,
+        expansion_budget: Option<usize>,
+    ) -> PyResult<(Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<f32>>)> {
+        self.ensure_search_enabled()?;
+        validate_quantized_widths(k, candidate_width, rerank_width)?;
+        let expansion_budget = self.validate_expansion_budget(expansion_budget)?;
+        let (ids, distances) = self.run_single_query(py, query, |q| {
+            self.index_data.query_one_quantized_widths(q, k, epsilon, candidate_width, rerank_width, expansion_budget)
+        })??;
+        Ok((PyArray1::from_vec(py, ids), PyArray1::from_vec(py, distances)))
     }
 
     /// Export current search graph in CSR format.
@@ -2068,16 +2294,58 @@ impl PyNNDescent {
                 "metric='mips' indexes have no inner-product neighbor graph; query the index with its data for one",
             ));
         }
-        // Return the stored neighbor graph (no re-query needed)
-        let (indices, distances) = self.index_data.neighbor_graph();
+        self.stored_neighbor_graph(py)
+    }
 
-        let indices_arr = PyArray1::from_vec(py, indices);
-        let distances_arr = PyArray1::from_vec(py, distances);
+    /// Benchmark access to the actual construction graph. For MIPS these
+    /// neighbors live in augmented Euclidean space, even after adaptation.
+    #[cfg(feature = "bench-internals")]
+    #[getter]
+    fn _construction_graph<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<(Bound<'py, PyArray2<i32>>, Bound<'py, PyArray2<f32>>)> {
+        self.stored_neighbor_graph(py)
+    }
 
-        let indices_2d = indices_arr.reshape([self.n_points, self.n_neighbors])?;
-        let distances_2d = distances_arr.reshape([self.n_points, self.n_neighbors])?;
+    /// Replay entry selection on this exact graph, tree and physical order.
+    /// Changing search precision refits codes with default clipping. Return
+    /// separate encoding and selection times. Constructor timings stay fixed.
+    #[cfg(feature = "bench-internals")]
+    fn _replay_mips_search(&mut self, bits: u32, entries: usize) -> PyResult<(f64, f64)> {
+        let index = &mut self.index_data;
+        install_in_pool(self.thread_pool.as_ref(), || index.replay_mips_search(bits, entries))
+    }
 
-        Ok((indices_2d, distances_2d))
+    /// Re-encode on a fixed graph, optionally crossing fitted ranges between indexes.
+    #[cfg(feature = "bench-internals")]
+    #[pyo3(signature = (clip=0.003, ranges=None, moments=None, passes=0, stable=false, factors=None, batched=false))]
+    fn _refit_mips_sq4(
+        &mut self, clip: f32, ranges: Option<MipsPair>, moments: Option<MipsPair>, passes: usize,
+        stable: bool, factors: Option<Vec<Vec<f32>>>, batched: bool,
+    ) -> PyResult<(f64, MipsPair)> {
+        let fit = MipsFit { clip, ranges, moments, passes, factors: factors.unwrap_or_default(), batched };
+        let index = &mut self.index_data;
+        install_in_pool(self.thread_pool.as_ref(), || index.refit_mips_sq4(&fit, stable))
+    }
+
+    /// Replace epsilon stopping with an expansion limit until the next
+    /// _mips_bound(rule) call. Only affects the quantized MIPS workspace.
+    #[cfg(feature = "bench-internals")]
+    #[pyo3(signature = (limit, batch=1))]
+    fn _mips_visits(&self, limit: usize, batch: usize) -> PyResult<()> {
+        self.index_data.mips_visits(limit, batch)
+    }
+
+    /// Configure MIPS stopping, or read the previous call's expansion count,
+    /// neighbor score count (excluding seeds) and progress-stop flag.
+    #[cfg(feature = "bench-internals")]
+    #[pyo3(signature = (rule=None, min_rate=0.0))]
+    fn _mips_bound(&self, rule: Option<&str>, min_rate: f32) -> PyResult<(usize, usize, bool)> {
+        if rule.is_none() && min_rate != 0.0 {
+            return Err(PyValueError::new_err("min_rate requires a stopping rule"));
+        }
+        self.index_data.mips_bound(rule.map(|name| (name, min_rate)))
     }
 
     /// Return construction phase timings in seconds.
@@ -2086,9 +2354,30 @@ impl PyNNDescent {
         let stats = self.index_data.build_stats();
         let result = PyDict::new(py);
         result.set_item("forest_seconds", stats.nn_descent.forest_seconds)?;
+        result.set_item("progressive_bits", stats.nn_descent.progressive_bits)?;
+        result.set_item("join_tile_kernel", stats.nn_descent.join_tile_kernel)?;
+        result.set_item("join_tile_rows", stats.nn_descent.join_tile_rows)?;
+        result.set_item("progressive_bytes", stats.nn_descent.progressive_bytes)?;
+        result.set_item("approximate_width", stats.nn_descent.approximate_width)?;
         result.set_item("code_seconds", stats.nn_descent.code_seconds)?;
         result.set_item("approximate_iterations", stats.nn_descent.approximate_iterations)?;
         result.set_item("rescore_seconds", stats.nn_descent.rescore_seconds)?;
+        #[cfg(feature = "bench-internals")]
+        {
+            let nn = &stats.nn_descent;
+            result.set_item("intermediate_iterations", nn.intermediate_iterations)?;
+            result.set_item("intermediate_width", nn.intermediate_width)?;
+            result.set_item("intermediate_code_seconds", nn.intermediate_code_seconds)?;
+            result.set_item("intermediate_rescore_seconds", nn.intermediate_rescore_seconds)?;
+        }
+        result.set_item("rescore_refresh", stats.nn_descent.rescore_refresh)?;
+        result.set_item("degree_weighting", stats.nn_descent.degree_weighting)?;
+        result.set_item("initial_single_pass_rounds", stats.nn_descent.initial_single_pass_rounds)?;
+        result.set_item("adaptive_handoff", stats.nn_descent.adaptive_handoff)?;
+        result.set_item("handoff_probe_seconds", stats.nn_descent.handoff_probe_seconds)?;
+        result.set_item("handoff_promoted_fraction", stats.nn_descent.handoff_promoted_fraction)?;
+        result.set_item("handoff_early_sq8", stats.nn_descent.handoff_early_sq8)?;
+        result.set_item("handoff_stopped", stats.nn_descent.handoff_stopped)?;
         result.set_item(
             "leaf_initialization_seconds",
             stats.nn_descent.leaf_initialization_seconds,
@@ -2122,6 +2411,8 @@ impl PyNNDescent {
             "update_application_seconds",
             stats.nn_descent.update_application_seconds.clone(),
         )?;
+        result.set_item("join_pairs", stats.nn_descent.join_pairs.clone())?;
+        result.set_item("emitted_updates", stats.nn_descent.emitted_updates.clone())?;
         result.set_item("updates", stats.nn_descent.updates.clone())?;
         result.set_item("nn_descent_seconds", stats.nn_descent.total_seconds())?;
         result.set_item("sort_seconds", stats.sort_seconds)?;
@@ -2197,14 +2488,21 @@ fn normalize_row(row: &mut [f32]) {
 /// A Rust-owned copy of `data` (any strides), each row L2-normalized when
 /// `normalize`: one pass, parallel over rows (run it in the index's pool).
 fn owned_rows(data: numpy::ndarray::ArrayView2<'_, f32>, normalize: bool) -> Vec<f32> {
+    owned_rows_padded(data, normalize, 0)
+}
+
+// Lift MIPS queries directly into the owned copy. A second copy of a
+// full learn split can otherwise cost tens of GB at high dimensions.
+fn owned_rows_padded(data: numpy::ndarray::ArrayView2<'_, f32>, normalize: bool, padding: usize) -> Vec<f32> {
     use rayon::prelude::*;
     let (n_rows, dim) = data.dim();
     // Zeroed allocations are lazily mapped, so the threads fault their own pages in.
-    let mut out = vec![0.0f32; n_rows * dim];
+    let mut out = vec![0.0f32; n_rows * (dim + padding)];
     if dim == 0 {
         return out;
     }
-    out.par_chunks_mut(dim).with_min_len(64).enumerate().for_each(|(index, row)| {
+    out.par_chunks_mut(dim + padding).with_min_len(64).enumerate().for_each(|(index, row)| {
+        let row = &mut row[..dim];
         let source = data.row(index);
         match source.as_slice() {
             Some(values) => row.copy_from_slice(values),
@@ -2289,12 +2587,60 @@ impl PyNNDescent {
         install_in_pool(self.thread_pool.as_ref(), operation)
     }
 
+    fn stored_neighbor_graph<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<(Bound<'py, PyArray2<i32>>, Bound<'py, PyArray2<f32>>)> {
+        let (indices, distances) = self.index_data.neighbor_graph();
+
+        let indices_arr = PyArray1::from_vec(py, indices);
+        let distances_arr = PyArray1::from_vec(py, distances);
+
+        let indices_2d = indices_arr.reshape([self.n_points, self.n_neighbors])?;
+        let distances_2d = distances_arr.reshape([self.n_points, self.n_neighbors])?;
+
+        Ok((indices_2d, distances_2d))
+    }
+
     /// Run a single-query search on the calling thread. One query is searched
     /// serially, so handing it to the thread pool would only add a thread
     /// switch (several microseconds) per call.
     #[inline]
-    fn run_single_query<R>(&self, operation: impl FnOnce() -> R) -> R {
-        operation()
+    fn run_single_query<R: Send>(
+        &self, py: Python<'_>, query: numpy::PyReadonlyArray1<f32>,
+        operation: impl FnOnce(&[f32]) -> R + Send,
+    ) -> PyResult<R> {
+        let qdim = query.shape()[0];
+        if qdim != self.dim {
+            return Err(PyValueError::new_err(format!(
+                "Query dimension {} does not match data dimension {}", qdim, self.dim
+            )));
+        }
+        let values = query.as_slice()?;
+        Ok(py.detach(|| {
+            if self.normalize {
+                // Drop the guard before reattaching to Python. A concurrent
+                // caller must never block on it while holding the GIL.
+                let mut scratch = self.query_scratch.lock().expect("query scratch mutex poisoned");
+                scratch.resize(qdim, 0.0);
+                scratch.copy_from_slice(values);
+                normalize_row(&mut scratch);
+                operation(&scratch)
+            } else {
+                operation(values)
+            }
+        }))
+    }
+
+    fn validate_expansion_budget(&self, budget: Option<usize>) -> PyResult<Option<NonZeroUsize>> {
+        match budget {
+            None => Ok(None),
+            Some(0) => Err(PyValueError::new_err("expansion_budget must be positive")),
+            Some(_) if !self.mips => Err(PyValueError::new_err(
+                "expansion_budget requires metric='mips' and SQ4 or SQ8 search",
+            )),
+            Some(n) => Ok(NonZeroUsize::new(n)),
+        }
     }
 
     fn ensure_search_enabled(&self) -> PyResult<()> {
@@ -2319,6 +2665,11 @@ impl PyNNDescent {
         n_trees: Option<usize>,
         leaf_size: Option<usize>,
         max_candidates: Option<usize>,
+        single_pass_candidates: bool,
+        candidate_cap_multiplier: f32,
+        degree_weighting: bool,
+        initial_single_pass_rounds: Option<usize>,
+        adaptive_handoff: Option<bool>,
         n_iters: Option<usize>,
         delta: f32,
         random_seed: u64,
@@ -2336,8 +2687,17 @@ impl PyNNDescent {
             .n_trees(effective_n_trees)
             .delta(delta)
             .random_seed(random_seed)
+            .single_pass_candidates(single_pass_candidates)
+            .candidate_cap_multiplier(candidate_cap_multiplier)
+            .degree_weighting(degree_weighting)
             .progressive_build(progressive)
             .verbose(verbose);
+        if let Some(rounds) = initial_single_pass_rounds {
+            builder = builder.initial_single_pass_rounds(rounds);
+        }
+        if let Some(enabled) = adaptive_handoff {
+            builder = builder.adaptive_handoff(enabled);
+        }
         if let Some(leaf_size) = leaf_size {
             builder = builder.leaf_size(leaf_size);
         }
@@ -2420,6 +2780,11 @@ impl PyNNDescent {
         search_tree_leaf_budget: usize,
         leaf_size: Option<usize>,
         max_candidates: Option<usize>,
+        single_pass_candidates: bool,
+        candidate_cap_multiplier: f32,
+        degree_weighting: bool,
+        initial_single_pass_rounds: usize,
+        adaptive_handoff: bool,
         n_iters: Option<usize>,
         delta: f32,
         random_seed: u64,
@@ -2451,6 +2816,11 @@ impl PyNNDescent {
             .diversify_prob(diversify_prob)
             .diversify_relax(diversify_relax)
             .vertex_order(vertex_order)
+            .single_pass_candidates(single_pass_candidates)
+            .initial_single_pass_rounds(initial_single_pass_rounds)
+            .adaptive_handoff(adaptive_handoff)
+            .candidate_cap_multiplier(candidate_cap_multiplier)
+            .degree_weighting(degree_weighting)
             .progressive_build(progressive)
             .pruning_degree_multiplier(pruning_degree_multiplier)
             .verbose(verbose);
@@ -2496,7 +2866,8 @@ impl PyNNDescent {
                     quantized_candidate_width,
                     quantized_rerank_width,
                     random_seed,
-                )) as Box<dyn AnyIndex>
+                    query_sample.as_ref(),
+                )?) as Box<dyn AnyIndex>
             }};
         }
 
@@ -3148,7 +3519,7 @@ mod quantization_tests {
         let index = make_quantized(&data, n, dim, QuantizedI8Encoding::PerVectorCosine, 0);
 
         let (batch_indices, batch_distances) = index
-            .query_quantized_widths(queries, 3, 6, 0.08, 18, 12)
+            .query_quantized_widths(queries, 3, 6, 0.08, 18, 12, None)
             .expect("retained index should support exact reranking");
         let mut expected_indices = Vec::new();
         let mut expected_distances = Vec::new();
@@ -3181,8 +3552,8 @@ mod quantization_tests {
         let query = &data[7 * dim..8 * dim];
 
         assert!(index.released_fp32_data_bytes > 0);
-        assert!(AnyIndex::query_one_quantized_widths(&index, query, 6, 0.08, 18, 0).is_ok());
-        let error = AnyIndex::query_one_quantized_widths(&index, query, 6, 0.08, 18, 12)
+        assert!(AnyIndex::query_one_quantized_widths(&index, query, 6, 0.08, 18, 0, None).is_ok());
+        let error = AnyIndex::query_one_quantized_widths(&index, query, 6, 0.08, 18, 12, None)
             .expect_err("pure storage must reject exact reranking");
         assert!(error.to_string().contains("FP32 vector data was released"));
     }

@@ -44,9 +44,23 @@ pub(crate) fn prefetch_row<T>(data: &[T], index: i32, dim: usize) {
     prefetch(data, index, dim);
 }
 
+#[cfg(feature = "bench-internals")]
+mod binary;
+#[cfg(feature = "bench-internals")]
+mod mips_bound;
+mod visits;
+#[cfg(feature = "bench-internals")]
+pub use binary::{BinaryCodes, BinaryStage};
+
 /// Reusable state for greedy graph search.
 #[derive(Clone, Debug)]
 pub struct SearchWorkspace {
+    #[cfg(feature = "bench-internals")]
+    mips_bound: mips_bound::Monitor,
+    visits: visits::Buffers,
+    expansion_budget: Option<std::num::NonZeroUsize>,
+    #[cfg(feature = "bench-internals")]
+    pub code_prefetch_lines: usize,
     visited: VisitedSet,
     result_heap: BoundedHeap,
     seed_set: CandidateHeap,
@@ -54,15 +68,47 @@ pub struct SearchWorkspace {
     tree_leaves: Vec<(usize, usize)>,
     pending: Vec<i32>,
     k: usize,
-    /// The search's results, sorted (see [`SearchWorkspace::sort_results`]).
+    /// Search results, sorted for direct output or partitioned for reranking.
     pub(crate) results: Vec<(f32, i32)>,
     /// Scratch for reranking.
     pub(crate) reranked: Vec<(f32, i32)>,
 }
 
 impl SearchWorkspace {
+    /// Cap the vertices expanded per quantized MIPS query. This replaces
+    /// epsilon stopping while retaining the requested shortlist width.
+    /// Pass None to restore ordinary search. Other metrics ignore the cap.
+    pub fn set_expansion_budget(&mut self, limit: Option<std::num::NonZeroUsize>) {
+        self.expansion_budget = limit;
+    }
+
+    /// Set a rank-based MIPS search budget for this workspace. Calling
+    /// mips_bound with a rule restores ordinary radius-based search.
+    #[cfg(feature = "bench-internals")]
+    pub fn mips_visits(&mut self, limit: usize, batch: usize) -> bool {
+        self.mips_bound.configure_visits(limit, batch)
+    }
+
+    /// Configure or read the experimental MIPS traversal for this workspace.
+    /// Counters report expanded vertices and scored neighbors, excluding seeds.
+    #[cfg(feature = "bench-internals")]
+    pub fn mips_bound(&mut self, config: Option<(&str, f32)>) -> Option<(usize, usize, bool)> {
+        if let Some((name, rate)) = config {
+            if !self.mips_bound.configure(name, rate) {
+                return None;
+            }
+        }
+        Some(self.mips_bound.counts())
+    }
+
     pub fn new(n_points: usize, k: usize) -> Self {
         Self {
+            #[cfg(feature = "bench-internals")]
+            mips_bound: mips_bound::Monitor::default(),
+            visits: visits::Buffers::default(),
+            expansion_budget: None,
+            #[cfg(feature = "bench-internals")]
+            code_prefetch_lines: CODE_PREFETCH_LINES,
             visited: VisitedSet::new(n_points),
             result_heap: BoundedHeap::new(k),
             seed_set: CandidateHeap::with_capacity(k.saturating_mul(4).max(32)),
@@ -79,6 +125,18 @@ impl SearchWorkspace {
     /// index), keeping both allocations for the next query.
     pub(crate) fn sort_results(&mut self) {
         self.result_heap.drain_sorted_into(&mut self.results);
+    }
+
+    #[inline(always)]
+    fn prefetch_lines(&self) -> usize {
+        #[cfg(feature = "bench-internals")]
+        return self.code_prefetch_lines;
+        #[cfg(not(feature = "bench-internals"))]
+        return CODE_PREFETCH_LINES;
+    }
+
+    pub(crate) fn select_for_rerank(&mut self, keep: usize) {
+        self.result_heap.drain_for_rerank(&mut self.results, keep);
     }
 
     #[inline]
@@ -253,10 +311,12 @@ fn traverse<T, F: Fn(i32) -> f32>(
     min_distance: f32,
     distance_to: &F,
     workspace: &mut SearchWorkspace,
+    max_expansions: usize,
 ) {
     let mut bound = distance_bound(&workspace.result_heap, epsilon, min_distance);
     let mut pending = std::mem::take(&mut workspace.pending);
-    while let Some((vertex_distance, vertex)) = workspace.seed_set.pop() {
+    for _ in 0..max_expansions {
+        let Some((vertex_distance, vertex)) = workspace.seed_set.pop() else { break };
         if workspace.result_heap.is_full() && vertex_distance >= bound {
             break;
         }
@@ -351,7 +411,7 @@ fn search<D: Distance<f32>>(
     min_distance: f32,
     rng: &mut FastRng,
     workspace: &mut SearchWorkspace,
-) -> BoundedHeap {
+) {
     workspace.reset(graph.n_vertices, k);
     initialize_fp32(
         query,
@@ -373,10 +433,10 @@ fn search<D: Distance<f32>>(
         traverse_four(query, data, dim, graph, epsilon, min_distance, distance, workspace);
     } else {
         traverse(
-            Some(data), dim, graph, epsilon, min_distance, &distance_to, workspace,
+            Some(data), dim, graph, epsilon, min_distance, &distance_to, workspace, usize::MAX,
         );
     }
-    workspace.result_heap.clone()
+    workspace.result_heap.drain_distance_order(&mut workspace.results);
 }
 
 pub fn greedy_search_with_workspace_initialized<D: Distance<f32>>(
@@ -406,8 +466,8 @@ pub fn greedy_search_with_workspace_initialized<D: Distance<f32>>(
         min_distance,
         rng,
         workspace,
-    )
-    .into_sorted()
+    );
+    workspace.results.iter().map(|&(d, id)| (id, d)).unzip()
 }
 
 pub fn greedy_search_with_workspace<D: Distance<f32>>(
@@ -467,8 +527,8 @@ pub fn greedy_search_indices_with_workspace_initialized<D: Distance<f32>>(
         min_distance,
         rng,
         workspace,
-    )
-    .into_sorted_indices()
+    );
+    workspace.results.iter().map(|r| r.1).collect()
 }
 
 pub fn greedy_search_indices_with_workspace<D: Distance<f32>>(
@@ -547,6 +607,7 @@ pub fn greedy_search_quantized_i8_with_workspace_initialized(
         min_distance,
         &distance_to,
         workspace,
+        usize::MAX,
     );
     workspace.result_heap.clone().into_sorted()
 }
@@ -623,11 +684,12 @@ pub fn greedy_search_quantized_custom_with_workspace_initialized<F: Fn(i32) -> f
         min_distance,
         &distance_to,
         workspace,
+        usize::MAX,
     );
     workspace.result_heap.clone().into_sorted()
 }
 
-/// Traverse with affine 8-bit code distances: gather each expanded vertex's
+/// Traverse with affine SQ4 or SQ8 distances: gather each expanded vertex's
 /// unvisited neighbors (prefetching their code rows), then score them four
 /// at a time.
 fn traverse_affine(
@@ -637,11 +699,24 @@ fn traverse_affine(
     epsilon: f32,
     min_distance: f32,
     workspace: &mut SearchWorkspace,
+    max_expansions: usize,
 ) {
+    #[cfg(not(feature = "bench-internals"))]
     let mut bound = distance_bound(&workspace.result_heap, epsilon, min_distance);
+    #[cfg(feature = "bench-internals")]
+    let mut bound = workspace.mips_bound.radius(
+        &workspace.result_heap, epsilon, min_distance, f32::INFINITY,
+    );
+    #[cfg(feature = "bench-internals")]
+    let consider_neighbor = mips_bound::consider;
     let mut pending = std::mem::take(&mut workspace.pending);
-    while let Some((vertex_distance, vertex)) = workspace.seed_set.pop() {
+    for _ in 0..max_expansions {
+        let Some((vertex_distance, vertex)) = workspace.seed_set.pop() else { break };
         if workspace.result_heap.is_full() && vertex_distance >= bound {
+            break;
+        }
+        #[cfg(feature = "bench-internals")]
+        if !workspace.mips_bound.expand(vertex_distance, &workspace.result_heap) {
             break;
         }
         if let Some((_, next)) = workspace.seed_set.peek() {
@@ -652,9 +727,11 @@ fn traverse_affine(
             if neighbor < 0 || workspace.visited.check_and_mark(neighbor) {
                 continue;
             }
-            codes.prefetch(neighbor, CODE_PREFETCH_LINES);
+            codes.prefetch(neighbor, workspace.prefetch_lines());
             pending.push(neighbor);
         }
+        #[cfg(feature = "bench-internals")]
+        workspace.mips_bound.record_scores(pending.len());
         let mut chunks = pending.chunks_exact(4);
         for chunk in &mut chunks {
             let candidates = [chunk[0], chunk[1], chunk[2], chunk[3]];
@@ -700,12 +777,46 @@ fn initialize_affine(
         for &(start, end) in &workspace.tree_leaves {
             for &idx in &tree.indices[start..end] {
                 if idx >= 0 && !workspace.visited.check_and_mark(idx) {
-                    codes.prefetch(idx, CODE_PREFETCH_LINES);
+                    codes.prefetch(idx, workspace.prefetch_lines());
                     pending.push(idx);
                 }
             }
         }
     }
+    seed_affine(query, codes, &pending, workspace);
+    workspace.pending = pending;
+    if !codes.mips_entry_points().is_empty() {
+        seed_mips_entries(query, codes, workspace);
+    }
+}
+
+/// Score peripheral points four at a time. Only the best in each group
+/// enters the frontier. Leave the others unmarked so traversal can still
+/// find them. A winner already in a tree leaf needs no second insertion.
+fn seed_mips_entries(query: &AffineQuery, codes: &AffineCodes, workspace: &mut SearchWorkspace) {
+    let entries = codes.mips_entry_points();
+    for &id in entries {
+        codes.prefetch(id, workspace.prefetch_lines());
+    }
+    for group in entries.chunks(4) {
+        let ids = std::array::from_fn(|i| group.get(i).copied().unwrap_or(group[0]));
+        let scores = codes.distance_four(query, ids);
+        let mut best = 0;
+        for j in 1..4 {
+            if scores[j] < scores[best] {
+                best = j;
+            }
+        }
+        let id = ids[best];
+        if !workspace.visited.check_and_mark(id) {
+            workspace.result_heap.push(scores[best], id);
+            workspace.seed_set.push(scores[best], id);
+        }
+    }
+}
+
+#[inline]
+fn seed_affine(query: &AffineQuery, codes: &AffineCodes, pending: &[i32], workspace: &mut SearchWorkspace) {
     let mut chunks = pending.chunks_exact(4);
     for chunk in &mut chunks {
         let candidates = [chunk[0], chunk[1], chunk[2], chunk[3]];
@@ -720,7 +831,6 @@ fn initialize_affine(
         workspace.result_heap.push(d, idx);
         workspace.seed_set.push(d, idx);
     }
-    workspace.pending = pending;
 }
 
 /// Greedy search over affine codes, leaving the best `k` by code distance in
@@ -728,7 +838,7 @@ fn initialize_affine(
 ///
 /// `tree_query` routes the float32 search trees; `query` is the same query
 /// prepared for `codes` (in the coded space, which may be a projection).
-/// Searches start from the trees' leaves only (as PyNNDescent's do): until the
+/// Searches start from the trees' leaves and any configured MIPS entries. Until the
 /// result heap is full nothing bounds the search, so it fills from the leaves'
 /// graph neighbourhoods rather than from random points, which are needed only
 /// when the trees give no seeds.
@@ -751,7 +861,22 @@ pub fn greedy_search_affine_into(
         let distance_to = |idx: i32| codes.distance(query, idx);
         fill_random(graph.n_vertices, k, &distance_to, rng, workspace);
     }
-    traverse_affine(query, codes, graph, epsilon, min_distance, workspace);
+    #[cfg(feature = "bench-internals")]
+    let min_distance = workspace.mips_bound.start(
+        k, &workspace.result_heap, codes.kind(), tree_query, min_distance,
+    );
+    if let Some(limit) = workspace.expansion_budget {
+        if matches!(codes.kind(), crate::distance::affine::AffineKind::Mips { .. }) {
+            visits::traverse(query, codes, graph, workspace, limit.get(), 4);
+            return;
+        }
+    }
+    #[cfg(feature = "bench-internals")]
+    if let Some((limit, batch)) = workspace.mips_bound.visits() {
+        visits::traverse(query, codes, graph, workspace, limit, batch);
+        return;
+    }
+    traverse_affine(query, codes, graph, epsilon, min_distance, workspace, usize::MAX);
 }
 
 /// Greedy search over affine codes, returning the best `k` by code distance
@@ -863,6 +988,29 @@ pub fn batch_search<D: Distance<f32> + Sync>(
 mod tests {
     use super::*;
     use crate::distance::SquaredEuclidean;
+
+    #[test]
+    fn mips_seeds_deduplicate_against_leaves_and_keep_losers_reachable() {
+        let data = [0., 1., 2., 3., 4.];
+        let mut codes = AffineCodes::encode_bits(
+            &data, 1, crate::distance::affine::AffineKind::Mips { norm2: 16. }, 4, None,
+        );
+        codes.set_mips_entry_points(&data, 1, data.len());
+        let mut query = AffineQuery::default();
+        codes.prepare_query(&[1.0], &mut query);
+        let mut workspace = SearchWorkspace::new(5, 5);
+        workspace.reset(5, 5);
+        // The first group's winner is already present in the tree leaf.
+        workspace.visited.check_and_mark(3);
+        seed_affine(&query, &codes, &[3], &mut workspace);
+        seed_mips_entries(&query, &codes, &mut workspace);
+        assert_eq!(workspace.seed_set.len(), 2);
+        assert_eq!(workspace.seed_set.pop().unwrap().1, 4);
+        assert_eq!(workspace.seed_set.pop().unwrap().1, 3);
+        for id in 0..3 {
+            assert!(!workspace.visited.check_and_mark(id));
+        }
+    }
 
     #[test]
     fn batched_traversal_matches_individual_results() {

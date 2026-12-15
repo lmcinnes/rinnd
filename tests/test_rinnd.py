@@ -93,9 +93,12 @@ def test_candidate_phase_statistics_partition_candidate_time(graph_only, n_jobs)
         assert phases["reverse"] == [0.0] * count
     expected = (
         stats["forest_seconds"]
+        + stats["code_seconds"]
         + stats["leaf_initialization_seconds"]
         + sum(stats["candidate_seconds"])
         + sum(stats["update_seconds"])
+        + stats["handoff_probe_seconds"]
+        + stats["rescore_seconds"]
     )
     assert stats["nn_descent_seconds"] == pytest.approx(expected)
     assert dict(index.build_stats) == stats
@@ -295,7 +298,7 @@ def test_search_index_uses_breadth_first_forest_by_default():
     )
     default_index = rinnd.RINND(data, **common)
     explicit_index = rinnd.RINND(data, tree_build_strategy="breadth_first", **common)
-    graph_index = rinnd.RINND(data, graph_only=True, **common)
+    graph_index = rinnd.RINND(data, graph_only=True, adaptive_handoff=False, **common)
 
     indices, distances = default_index.neighbor_graph
     for other in (explicit_index, graph_index):
@@ -588,6 +591,57 @@ def test_mips_finds_largest_inner_products(quantization, rerank_precision):
     np.testing.assert_allclose(one_distances, distances[0], rtol=1e-6)
 
 
+@pytest.mark.parametrize("bits", ["sq4", "sq8"])
+@pytest.mark.parametrize("order", ["tree", "rcm"])
+def test_mips_extra_entries_preserve_graph_and_rerank(bits, order):
+    data, queries = mips_data(n_points=875, n_queries=12, dimension=63)
+    opts = dict(metric="mips", quantization=bits, n_neighbors=12, n_jobs=2,
+                vertex_order=order, random_state=24, progressive_build="sq8")
+    plain = rinnd.RINND(data, **opts)
+    entries = rinnd.RINND(data, mips_entry_points=259, **opts)
+    assert entries.storage_info()["metadata_bytes"] == plain.storage_info()["metadata_bytes"] + 259 * 4
+    for a, b in zip(plain.search_graph, entries.search_graph):
+        np.testing.assert_array_equal(a, b)
+    for a, b in zip(plain.export_search_tree(), entries.export_search_tree()):
+        np.testing.assert_array_equal(a, b)
+    kwargs = dict(k=10, epsilon=0.01, candidate_width=40, rerank_width=40)
+    batch, distances = entries.query_quantized(queries, **kwargs)
+    single = [entries.query_one_indices_quantized(q, **kwargs) for q in queries]
+    np.testing.assert_array_equal(batch, single)
+    assert all(len(set(ids)) == 10 and min(ids) >= 0 for ids in batch)
+    want = -np.einsum("ij,ikj->ik", queries, data[batch])
+    np.testing.assert_allclose(distances, want, atol=1e-3)
+
+
+@pytest.mark.skipif(not hasattr(rinnd.RINND, "_replay_mips_search"), reason="needs bench-internals")
+def test_mips_entry_replay_matches_fresh_search():
+    data, queries = mips_data(n_points=875, n_queries=12, dimension=63)
+    opts = dict(metric="mips", n_neighbors=12, n_jobs=2, random_state=24, progressive_build="sq4")
+    index = rinnd.RINND(data, quantization="sq4", **opts)
+    for bits, entries in [(4, 259), (8, 0), (8, 259), (4, 0)]:
+        index._replay_mips_search(bits, entries)
+        fresh = rinnd.RINND(data, quantization=f"sq{bits}", mips_entry_points=entries, **opts)
+        for a, b in zip(index._construction_graph, fresh._construction_graph):
+            np.testing.assert_array_equal(a, b)
+        for query in queries:
+            for a, b in zip(index.query_one(query, k=10), fresh.query_one(query, k=10)):
+                np.testing.assert_array_equal(a, b)
+    for bits, entries in [(7, 0), (4, 876)]:
+        with pytest.raises(ValueError):
+            index._replay_mips_search(bits, entries)
+    for opts in [dict(metric="mips"), dict(quantization="sq4")]:
+        with pytest.raises(ValueError):
+            rinnd.RINND(data, **opts)._replay_mips_search(4, 100)
+
+
+def test_mips_entry_validation():
+    data, _ = mips_data(n_points=100)
+    for kwargs in (dict(metric="mips"), dict(quantization="sq4"),
+                   dict(metric="mips", quantization="sq8", mips_entry_points=101)):
+        with pytest.raises(ValueError, match="mips_entry_points"):
+            rinnd.RINND(data, **dict({"mips_entry_points": 16}, **kwargs))
+
+
 def test_mips_learn_queries_and_validation():
     data, queries = mips_data(n_points=3000, n_queries=200)
     index = rinnd.RINND(data, metric="mips", n_neighbors=10, random_state=42)
@@ -673,12 +727,156 @@ def test_progressive_build_matches_exact_build(metric):
                 exact.setdefault((point, neighbor), value)
                 assert np.isclose(exact[(point, neighbor)], value, rtol=1e-4, atol=1e-5)
 
-    # 'auto' (the default) leaves narrow data exact.
+    # Both forms of auto use the explicit SQ8 graph schedule.
     for mode in ("auto", None):
         kwargs = {} if mode is None else dict(progressive_build=mode)
-        assert dict(rinnd.RINND(data, **kwargs, **base).build_stats)["approximate_iterations"] == 0
+        auto = rinnd.RINND(data, **kwargs, **base)
+        assert auto.build_stats["progressive_bits"] == 8
+        assert auto.build_stats["adaptive_handoff"]
+        for actual, expected in zip(auto.neighbor_graph, graphs[True]):
+            np.testing.assert_array_equal(actual, expected)
     with pytest.raises(ValueError, match="progressive_build"):
         rinnd.RINND(data, progressive_build="always", **base)
+
+
+@pytest.mark.parametrize("metric,dim,normalize,bits", [
+    ("euclidean", 32, False, 8), ("l2", 511, False, 8), ("sqeuclidean", 512, False, 8),
+    ("cosine", 128, True, 8), ("cosine", 128, False, 0), ("dot", 128, False, 0),
+    ("manhattan", 64, False, 0), ("mips", 128, False, 0),
+    ("mips", 510, False, 0), ("mips", 511, False, 8),
+])
+def test_auto_build_precision(metric, dim, normalize, bits):
+    data = np.random.default_rng(91).standard_normal((200, dim), dtype=np.float32)
+    opts = dict(metric=metric, normalize=normalize, n_neighbors=10, n_jobs=2,
+                n_trees=2, n_iters=5, random_state=31)
+    auto = rinnd.RINND(data, **opts)
+    forced = rinnd.RINND(data, progressive_build="sq8" if bits else False, **opts)
+    assert auto.build_stats["progressive_bits"] == bits
+    assert not auto.build_stats["adaptive_handoff"]
+    assert auto.build_stats["updates"] == forced.build_stats["updates"]
+    for actual, expected in zip(auto.query(data[:8], k=5), forced.query(data[:8], k=5)):
+        np.testing.assert_array_equal(actual, expected)
+    if metric == "mips":
+        for mode, precision in [("sq4", 4), ("sq8", 8), (False, 0)]:
+            explicit = rinnd.RINND(data, progressive_build=mode, **opts)
+            assert explicit.build_stats["progressive_bits"] == precision
+
+
+@pytest.mark.parametrize("mode", ["sq4", "sq8"])
+@pytest.mark.parametrize("graph_only", [True, False])
+def test_single_pass_candidates(mode, graph_only):
+    data, _ = clustered_data(n_points=1500, dimension=64)
+    options = dict(
+        n_neighbors=16, progressive_build=mode, graph_only=graph_only, n_jobs=2, random_state=42,
+    )
+    default = rinnd.RINND(data, **options)
+    explicit = rinnd.RINND(data, single_pass_candidates=False, candidate_cap_multiplier=0, **options)
+    pruned = rinnd.RINND(data, single_pass_candidates=True, **options)
+    ids, distances = pruned.neighbor_graph
+    switch = pruned.build_stats["approximate_iterations"]
+    assert 0 < switch <= 2
+    if mode == "sq8":
+        # Half-width lists in the float pass allow at most 8*7/2 + 8*8 pairs per row.
+        assert all(pairs <= len(data) * 92 for pairs in pruned.build_stats["join_pairs"][switch:])
+    np.testing.assert_array_equal(default.neighbor_graph[0], explicit.neighbor_graph[0])
+    assert sum(pruned.build_stats["join_pairs"]) < sum(default.build_stats["join_pairs"])
+    assert np.all(ids >= 0)
+    assert np.all(ids != np.arange(len(data))[:, None])
+    x = data.astype(np.float64)
+    d = np.sum(x * x, axis=1)
+    d = np.sqrt(np.maximum(d[:, None] + d[None, :] - 2 * x @ x.T, 0))
+    np.fill_diagonal(d, np.inf)
+    np.testing.assert_allclose(distances, np.take_along_axis(d, ids, axis=1), rtol=1e-5, atol=2e-6)
+    truth = np.argpartition(d, 15, axis=1)[:, :16]
+    recall = (ids[:, :, None] == truth[:, None, :]).any(axis=2).mean()
+    assert recall > 0.97
+
+
+@pytest.mark.parametrize("mode", ["sq4", "sq8", False])
+@pytest.mark.parametrize("graph_only,jobs", [(True, 2), (False, 1)])
+def test_degree_weighting(mode, graph_only, jobs):
+    data, _ = clustered_data(n_points=900, dimension=64)
+    opts = dict(n_neighbors=12, max_candidates=9, graph_only=graph_only, n_jobs=jobs,
+                progressive_build=mode, n_trees=2, n_iters=6, random_state=27, delta=0.0)
+    base = rinnd.RINND(data, **opts)
+    off = rinnd.RINND(data, degree_weighting=False, **opts)
+    weighted = rinnd.RINND(data, degree_weighting=True, **opts)
+    repeat = rinnd.RINND(data, degree_weighting=True, **opts)
+    assert not base.build_stats["degree_weighting"]
+    assert weighted.build_stats["degree_weighting"]
+    assert weighted.build_stats["updates"] != base.build_stats["updates"]
+    for key in ("initial_single_pass_rounds", "adaptive_handoff"):
+        assert weighted.build_stats[key] == base.build_stats[key]
+    for x, y in ((base, off), (weighted, repeat)):
+        for a, b in zip(x.neighbor_graph, y.neighbor_graph):
+            np.testing.assert_array_equal(a, b)
+    ids, distances = weighted.neighbor_graph
+    assert np.all(ids >= 0) and np.isfinite(distances).all()
+    assert np.all(ids != np.arange(len(data))[:, None])
+    assert np.all(np.diff(np.sort(ids, axis=1), axis=1) > 0)
+
+
+def test_candidate_cap_multiplier():
+    data, _ = clustered_data(n_points=500, dimension=32)
+    for invalid in (-1, np.inf, np.nan):
+        with pytest.raises(ValueError, match="candidate_cap_multiplier"):
+            rinnd.RINND(data, candidate_cap_multiplier=invalid)
+    index = rinnd.RINND(data, n_neighbors=10, candidate_cap_multiplier=1.5)
+    assert np.all(index.neighbor_graph[0] >= 0)
+
+
+@pytest.mark.parametrize("metric", ["euclidean", "cosine"])
+@pytest.mark.parametrize("dim", [129, 513])
+def test_packed_progressive_build(metric, dim):
+    data, _ = clustered_data(n_points=750, dimension=dim)
+    cosine = metric == "cosine"
+    base = dict(
+        metric=metric, normalize=cosine, cosine_distance_mode="direct" if cosine else "log",
+        n_neighbors=12, random_state=42, graph_only=True, n_jobs=2,
+    )
+    index = rinnd.RINND(data, progressive_build="sq4", **base)
+    stats = index.build_stats
+    assert stats["progressive_bits"] == 4
+    assert stats["approximate_width"] == 16
+    assert 0 < stats["approximate_iterations"] <= (2 if dim < 512 else len(stats["updates"]))
+    sq8 = rinnd.RINND(data, progressive_build="sq8", **base)
+    assert sq8.build_stats["progressive_bits"] == 8
+    for counters in (stats, sq8.build_stats):
+        pairs, emitted, changes = (counters[k] for k in ("join_pairs", "emitted_updates", "updates"))
+        assert len(pairs) == len(emitted) == len(changes) > 0
+        assert all(0 <= u <= 2 * e and e <= 2 * p for p, e, u in zip(pairs, emitted, changes))
+    if dim == 513:
+        assert stats["progressive_bytes"] < sq8.build_stats["progressive_bytes"]
+    ids, distances = index.neighbor_graph
+    assert np.all(ids >= 0)
+    assert np.all(ids != np.arange(len(data))[:, None])
+    assert np.all(np.diff(distances, axis=1) >= 0)
+    x = data.astype(np.float64)
+    if cosine:
+        x /= np.linalg.norm(x, axis=1, keepdims=True)
+        d = 1 - x @ x.T
+    else:
+        z = np.sum(x * x, axis=1)
+        d = np.sqrt(np.maximum(z[:, None] + z[None] - 2 * x @ x.T, 0))
+    np.fill_diagonal(d, np.inf)
+    np.testing.assert_allclose(distances, np.take_along_axis(d, ids, axis=1), rtol=1e-5, atol=2e-6)
+    truth = np.argpartition(d, 12, axis=1)[:, :12]
+    assert (ids[:, :, None] == truth[:, None, :]).any(axis=2).mean() > 0.95
+
+
+def test_sq4_construction_is_independent_of_search_precision():
+    data, queries = clustered_data(n_points=400, dimension=63)
+    for precision in (None, "sq8", "sq4"):
+        index = rinnd.RINND(data, n_neighbors=12, n_iters=1, random_state=2,
+                            progressive_build="sq4", quantization=precision)
+        assert index.build_stats["progressive_bits"] == 4
+        assert index.build_stats["approximate_iterations"] == 1
+        ids, distances = index.query(queries[:4], k=6)
+        expected = np.linalg.norm(data[ids] - queries[:4, None], axis=2)
+        np.testing.assert_allclose(distances, expected, rtol=1e-5)
+    for metric in ("manhattan", "cosine"):
+        with pytest.raises(ValueError, match="progressive_build"):
+            rinnd.RINND(data, metric=metric, progressive_build="sq4")
 
 
 def test_normalize_copies_any_layout_in_parallel():
@@ -700,9 +898,9 @@ def test_hub_search_tree(metric):
     data, queries = clustered_data(n_points=3000)
     kwargs = dict(normalize=True, cosine_distance_mode="direct") if metric == "cosine" else {}
     base = dict(metric=metric, n_neighbors=15, random_state=42, **kwargs)
-    graph = rinnd.RINND(data, graph_only=True, **base).neighbor_graph
+    graph = rinnd.RINND(data, graph_only=True, adaptive_handoff=False, **base).neighbor_graph
     index = rinnd.RINND(data, search_tree_leaf_size=40, **base)
-    # The forest only gives leaves: the search index's graph is the graph-only one.
+    # Match the searchable index's ordinary sampling schedule.
     np.testing.assert_array_equal(index.neighbor_graph[0], graph[0])
     index.prepare()
     assert dict(index.build_stats)["search_tree_seconds"] > 0
@@ -718,3 +916,204 @@ def test_hub_search_tree(metric):
         rinnd.RINND(data, search_tree_leaf_size=0, **base)
     with pytest.raises(TypeError):
         rinnd.RINND(data, n_search_trees=2, **base)
+
+
+@pytest.mark.parametrize("metric", ["euclidean", "cosine", "mips"])
+@pytest.mark.parametrize("precision", ["float32", "float16"])
+def test_single_quantized_widths_and_output_bits(metric, precision):
+    rng = np.random.default_rng(178)
+    data = rng.standard_normal((500, 65), dtype=np.float32)
+    data[10:20] = data[0]
+    options = {}
+    if metric == "cosine":
+        options.update(normalize=True, cosine_distance_mode="direct")
+    index = rinnd.RINND(
+        data, n_neighbors=15, random_state=67, quantization="sq4",
+        n_jobs=2, metric=metric, rerank_precision=precision, **options,
+    )
+    queries = data[:6]
+    for cw, rw in [(33, 33), (40, 21), (37, 19), (35, 10), (41, 0), (0, 0), (0, 10)]:
+        kwargs = dict(k=10, epsilon=0.01, candidate_width=cw, rerank_width=rw)
+        ids, distances = index.query_quantized(queries, **kwargs)
+        for i, q in enumerate(queries):
+            one, scores = index.query_one_quantized(q, **kwargs)
+            np.testing.assert_array_equal(one, ids[i])
+            np.testing.assert_array_equal(scores.view("u4"), distances[i].view("u4"))
+            np.testing.assert_array_equal(index.query_one_indices_quantized(q, **kwargs), one)
+    with pytest.raises(ValueError):
+        index.query_one_quantized(queries[0], k=10, candidate_width=12, rerank_width=13)
+    with pytest.raises(ValueError, match="dimension"):
+        index.query_one_quantized(queries[0, :-1], k=10)
+
+
+def test_normalized_single_query_paths_share_scratch_safely():
+    from concurrent.futures import ThreadPoolExecutor
+
+    rng = np.random.default_rng(79)
+    data = rng.standard_normal((300, 67), dtype=np.float32)
+    index = rinnd.RINND(
+        data, metric="cosine", normalize=True, cosine_distance_mode="direct",
+        n_neighbors=12, random_state=18, quantization="sq4", n_jobs=2,
+    )
+    queries = data[:64]
+    kwargs = dict(k=9, epsilon=0.02, candidate_width=21, rerank_width=17)
+    expected, _ = index.query_quantized(queries, **kwargs)
+    with ThreadPoolExecutor(max_workers=3) as threads:
+        ids = list(threads.map(lambda q: index.query_one_indices_quantized(q, **kwargs), queries))
+    np.testing.assert_array_equal(np.stack(ids), expected)
+
+
+@pytest.mark.parametrize("graph_only", [True, False])
+def test_initial_single_pass_preserves_precision_schedule(graph_only):
+    data, _ = clustered_data(n_points=900, dimension=127)
+    kwargs = dict(graph_only=graph_only, n_neighbors=15, progressive_build="sq8",
+                  n_jobs=2, n_trees=2, n_iters=8, random_state=11, delta=0.0)
+    regular = rinnd.RINND(data, adaptive_handoff=False, **kwargs)
+    early = rinnd.RINND(data, initial_single_pass_rounds=2, **kwargs)
+    legacy = rinnd.RINND(data, single_pass_candidates=True, **kwargs)
+    assert early.build_stats["approximate_iterations"] > 2
+    assert legacy.build_stats["approximate_iterations"] == 2
+    assert early.build_stats["updates"][:2] == legacy.build_stats["updates"][:2]
+    assert early.build_stats["updates"] != regular.build_stats["updates"]
+    explicit = rinnd.RINND(data, initial_single_pass_rounds=0, **kwargs)
+    for a, b in zip(regular.neighbor_graph, explicit.neighbor_graph):
+        np.testing.assert_array_equal(a, b)
+    with pytest.raises(ValueError, match="initial_single_pass_rounds"):
+        rinnd.RINND(data, initial_single_pass_rounds=2, single_pass_candidates=True, **kwargs)
+
+
+@pytest.mark.parametrize("mode", ["sq4", "sq8", "auto"])
+def test_graph_only_defaults_and_opt_out(mode):
+    data, _ = clustered_data(n_points=900, dimension=127)
+    kwargs = dict(n_neighbors=15, progressive_build=mode, n_jobs=2,
+                  n_trees=2, n_iters=8, random_state=11, delta=0.0)
+    policy = dict(initial_single_pass_rounds=2) if mode == "sq4" else dict(adaptive_handoff=True)
+    graph = rinnd.RINND(data, graph_only=True, **kwargs)
+    assert graph.build_stats["initial_single_pass_rounds"] == 2
+    assert graph.build_stats["adaptive_handoff"] == (mode != "sq4")
+    explicit = rinnd.RINND(data, **policy, **kwargs)
+    ordinary = rinnd.RINND(data, **kwargs)
+    assert not ordinary.build_stats["adaptive_handoff"]
+    assert ordinary.build_stats["initial_single_pass_rounds"] == 0
+    for a, b in zip(graph.neighbor_graph, explicit.neighbor_graph):
+        np.testing.assert_array_equal(a, b)
+    for opt_out in [dict(initial_single_pass_rounds=0), dict(adaptive_handoff=False)]:
+        old = rinnd.RINND(data, graph_only=True, **opt_out, **kwargs)
+        assert old.build_stats["initial_single_pass_rounds"] == 0
+        assert old.build_stats["updates"] == ordinary.build_stats["updates"]
+        for a, b in zip(old.neighbor_graph, ordinary.neighbor_graph):
+            np.testing.assert_array_equal(a, b)
+
+
+@pytest.mark.parametrize("mode", ["sq4", "sq8"])
+def test_adaptive_handoff_preserves_budget_and_graph_api(mode):
+    data, _ = clustered_data(n_points=1100, dimension=127)
+    opts = dict(n_neighbors=15, progressive_build=mode, n_jobs=2, n_trees=3, n_iters=6,
+                random_state=97, delta=0.0)
+    fixed = rinnd.RINND(data, initial_single_pass_rounds=2, **opts)
+    adaptive = rinnd.RINND(data, adaptive_handoff=True, **opts)
+    graph = rinnd.RINND(data, adaptive_handoff=True, graph_only=True, **opts)
+    stats = adaptive.build_stats
+    assert stats["adaptive_handoff"]
+    assert stats["updates"][:2] == fixed.build_stats["updates"][:2]
+    assert stats["updates"] == graph.build_stats["updates"]
+    assert 2 <= stats["approximate_iterations"] <= len(stats["updates"]) <= 6
+    assert stats["handoff_promoted_fraction"] == graph.build_stats["handoff_promoted_fraction"]
+    if mode == "sq8":
+        assert 0 <= stats["handoff_promoted_fraction"] <= 1
+    else:
+        assert stats["handoff_promoted_fraction"] is None
+        assert stats["approximate_iterations"] == 2
+    for a, b in zip(adaptive.neighbor_graph, graph.neighbor_graph):
+        assert a.tobytes() == b.tobytes()
+    ids, distances = adaptive.neighbor_graph
+    direct = np.linalg.norm(data[:, None, :] - data[ids], axis=2)
+    np.testing.assert_allclose(distances, direct, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("mode,dim,budget", [
+    ("sq4", 512, 5), ("sq8", 512, 5), ("sq8", 64, 2), ("sq4", 64, 1),
+    ("auto", 512, 5), ("auto", 128, 2), (False, 128, 5),
+])
+def test_adaptive_handoff_leaves_unsupported_schedules_unchanged(mode, dim, budget):
+    data, _ = clustered_data(n_points=400, dimension=dim)
+    opts = dict(n_neighbors=12, progressive_build=mode, graph_only=True, n_jobs=2,
+                n_trees=2, n_iters=budget, random_state=14)
+    fixed = rinnd.RINND(data, **opts)
+    adaptive = rinnd.RINND(data, adaptive_handoff=True, **opts)
+    assert fixed.build_stats["initial_single_pass_rounds"] == 0
+    assert not adaptive.build_stats["adaptive_handoff"]
+    assert adaptive.build_stats["handoff_probe_seconds"] == 0
+    assert fixed.build_stats["updates"] == adaptive.build_stats["updates"]
+    for x, y in zip(fixed.neighbor_graph, adaptive.neighbor_graph):
+        assert x.tobytes() == y.tobytes()
+
+
+def test_adaptive_handoff_controls_sampling():
+    for option in [dict(single_pass_candidates=True), dict(initial_single_pass_rounds=2)]:
+        with pytest.raises(ValueError, match="adaptive_handoff"):
+            rinnd.RINND(make_data(), adaptive_handoff=True, **option)
+
+
+def test_adaptive_sq8_uses_the_probe_and_continues_large_corrections():
+    data = np.random.default_rng(201).standard_normal((1500, 63), dtype=np.float32)
+    opts = dict(n_neighbors=30, n_trees=4, n_jobs=2, random_state=97, graph_only=True,
+                n_iters=9, delta=0.0, progressive_build="sq8")
+    # On well-resolved data the probe must leave the full schedule intact.
+    fixed = rinnd.RINND(data, initial_single_pass_rounds=2, **opts)
+    adaptive = rinnd.RINND(data, adaptive_handoff=True, **opts)
+    assert adaptive.build_stats["handoff_promoted_fraction"] < 0.25
+    assert not adaptive.build_stats["handoff_early_sq8"]
+    assert adaptive.build_stats["updates"] == fixed.build_stats["updates"]
+    for x, y in zip(fixed.neighbor_graph, adaptive.neighbor_graph):
+        assert x.tobytes() == y.tobytes()
+
+    # Two separated groups, with less SQ8 precision for within-group distances.
+    data[::2, 0] = 35
+    data[1::2, 0] = -35
+    stats = rinnd.RINND(data, adaptive_handoff=True, **opts).build_stats
+    assert stats["handoff_early_sq8"] and stats["approximate_iterations"] == 2
+    assert stats["rescore_refresh"] == (3 if stats["updates"][1] < len(data) else 0)
+    updates = stats["updates"]
+    assert len(updates) >= 4 and stats["handoff_stopped"]
+    limit = len(data) * opts["n_neighbors"] // 6
+    assert all(count > limit for count in updates[2:-1])
+    assert 0 < updates[-1] <= limit
+
+
+@pytest.mark.skipif(not hasattr(rinnd.RINND, "_construction_graph"), reason="needs bench-internals")
+@pytest.mark.parametrize("metric", ["euclidean", "cosine"])
+def test_intermediate_sq8_rescores_exactly(monkeypatch, metric):
+    data, _ = clustered_data(n_points=1000, dimension=129)
+    options = dict(metric=metric, n_neighbors=12, n_iters=6, random_state=13, n_jobs=2)
+    if metric == "cosine":
+        options.update(normalize=True, cosine_distance_mode="direct")
+    monkeypatch.setenv("RINND_CODE_ITERS", "2")
+    monkeypatch.setenv("RINND_SQ8_ROUNDS", "99")
+    monkeypatch.setenv("RINND_SQ8_WIDTH", "14")
+    index = rinnd.RINND(data, progressive_build="sq4", **options)
+    stats = index.build_stats
+    assert stats["approximate_width"] == 16
+    assert stats["intermediate_width"] == 14
+    assert 1 <= stats["intermediate_iterations"] <= 3
+    assert stats["approximate_iterations"] == 2 + stats["intermediate_iterations"]
+    assert stats["approximate_iterations"] < len(stats["updates"]) <= 6
+    assert 0 < stats["intermediate_code_seconds"] < stats["code_seconds"]
+    assert 0 < stats["intermediate_rescore_seconds"] < stats["rescore_seconds"]
+    ids, distances = index.neighbor_graph
+    assert np.all(ids >= 0) and np.all(ids != np.arange(len(data))[:, None])
+    assert np.all(np.diff(distances, axis=1) >= 0)
+    x = data.astype(np.float64)
+    if metric == "cosine":
+        x /= np.linalg.norm(x, axis=1, keepdims=True)
+        expected = 1 - np.einsum("ij,ikj->ik", x, x[ids])
+    else:
+        expected = np.linalg.norm(x[:, None] - x[ids], axis=2)
+    np.testing.assert_allclose(distances, expected, rtol=1e-5, atol=2e-6)
+
+    # SQ8-only and exact builds ignore the extra stage. With just three
+    # iterations there is no room between two SQ4 rounds and one FP32 round.
+    for mode, budget in [("sq4", 3), ("sq8", 6), (False, 6)]:
+        control = rinnd.RINND(data, progressive_build=mode, **dict(options, n_iters=budget))
+        assert control.build_stats["intermediate_iterations"] == 0
+        assert control.build_stats["intermediate_width"] == 0

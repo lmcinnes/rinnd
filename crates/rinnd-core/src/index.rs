@@ -341,6 +341,43 @@ impl<D: Distance<f32>> NNDescentIndex<D> {
         epsilon: f32,
         workspace: &mut SearchWorkspace,
     ) -> (Vec<i32>, Vec<f32>) {
+        self.query_codes_impl::<true>(
+            tree_query, query, codes, half, k, candidate_width, rerank_width, epsilon, workspace,
+        )
+    }
+
+    /// IDs-only version of `query_one_codes`. Omits the distance output
+    /// allocation and the final distance correction.
+    pub fn query_one_code_indices(
+        &self,
+        tree_query: &[f32],
+        query: &AffineQuery,
+        codes: &AffineCodes,
+        half: Option<(&HalfRows, &HalfQuery)>,
+        k: usize,
+        candidate_width: usize,
+        rerank_width: usize,
+        epsilon: f32,
+        workspace: &mut SearchWorkspace,
+    ) -> Vec<i32> {
+        self.query_codes_impl::<false>(
+            tree_query, query, codes, half, k, candidate_width, rerank_width, epsilon, workspace,
+        ).0
+    }
+
+    #[inline]
+    fn query_codes_impl<const DISTANCES: bool>(
+        &self,
+        tree_query: &[f32],
+        query: &AffineQuery,
+        codes: &AffineCodes,
+        half: Option<(&HalfRows, &HalfQuery)>,
+        k: usize,
+        candidate_width: usize,
+        rerank_width: usize,
+        epsilon: f32,
+        workspace: &mut SearchWorkspace,
+    ) -> (Vec<i32>, Vec<f32>) {
         let mut rng = FastRng::new(self.rng_seed);
         let search_k = resolve_quantized_candidate_width(k, candidate_width, rerank_width);
         greedy_search_affine_into(
@@ -356,14 +393,50 @@ impl<D: Distance<f32>> NNDescentIndex<D> {
             &mut rng,
             workspace,
         );
-        workspace.sort_results();
+        self.finish_codes::<DISTANCES>(tree_query, half, k, candidate_width, rerank_width, workspace)
+    }
+
+    /// Experimental graph traversal on packed signs, followed by SQ4 refinement
+    /// and an exact float32 rerank. Requires normalized cosine rows in index order.
+    #[cfg(feature = "bench-internals")]
+    pub fn query_one_binary(
+        &self,
+        tree_query: &[f32],
+        query: &AffineQuery,
+        codes: &AffineCodes,
+        stage: &mut crate::search::BinaryStage<'_>,
+        k: usize,
+        width: usize,
+        epsilon: f32,
+        workspace: &mut SearchWorkspace,
+    ) -> (Vec<i32>, Vec<f32>) {
+        assert!(width >= k && k > 0 && codes.bits == 4);
+        assert_eq!(codes.kind(), crate::distance::affine::AffineKind::Dot);
+        stage.search(
+            tree_query, query, codes, &self.search_graph, self.search_tree.as_slice(),
+            self.search_tree_leaf_budget, width, epsilon, self.min_distance,
+            &mut FastRng::new(self.rng_seed), workspace,
+        );
+        self.finish_codes::<true>(tree_query, None, k, width, width, workspace)
+    }
+
+    #[inline]
+    fn finish_codes<const DISTANCES: bool>(
+        &self,
+        tree_query: &[f32],
+        half: Option<(&HalfRows, &HalfQuery)>,
+        k: usize,
+        candidate_width: usize,
+        rerank_width: usize,
+        workspace: &mut SearchWorkspace,
+    ) -> (Vec<i32>, Vec<f32>) {
         let order = |a: &(f32, i32), b: &(f32, i32)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
         let mut finalists = std::mem::take(&mut workspace.reranked);
         finalists.clear();
         let reranked = should_rerank_quantized(k, candidate_width, rerank_width);
         if reranked {
-            let count = rerank_width.min(workspace.results.len());
-            let candidates = &workspace.results[..count];
+            workspace.select_for_rerank(rerank_width);
+            let candidates = &workspace.results;
             // Request every finalist's row up front so their memory accesses
             // overlap, then score four at a time.
             match half {
@@ -404,17 +477,22 @@ impl<D: Distance<f32>> NNDescentIndex<D> {
             }
             finalists.sort_unstable_by(order);
         } else {
+            workspace.sort_results();
             finalists.extend_from_slice(&workspace.results[..k.min(workspace.results.len())]);
         }
         let correction = if reranked { self.distance_correction } else { None };
         let mut indices = Vec::with_capacity(k);
-        let mut distances = Vec::with_capacity(k);
+        let mut distances = if DISTANCES { Vec::with_capacity(k) } else { Vec::new() };
         for &(distance, idx) in finalists.iter().take(k) {
             indices.push(self.vertex_order[idx as usize] as i32);
-            distances.push(correction.map_or(distance, |correct| correct(distance)));
+            if DISTANCES {
+                distances.push(correction.map_or(distance, |correct| correct(distance)));
+            }
         }
         indices.resize(k, -1);
-        distances.resize(k, f32::INFINITY);
+        if DISTANCES {
+            distances.resize(k, f32::INFINITY);
+        }
         workspace.reranked = finalists;
         (indices, distances)
     }
@@ -763,6 +841,12 @@ pub struct NNDescentBuilder<'a> {
     progressive: ProgressiveBuild,
     code_trees: bool,
     candidate_cap_multiplier: f32,
+    degree_weighting: bool,
+    single_pass_candidates: bool,
+    initial_single_pass_rounds: usize,
+    adaptive_handoff: bool,
+    // Distinguish omitted settings from an explicit request for ordinary retries.
+    sampling_explicit: bool,
     one_sided_updates: bool,
     breadth_first_batch_width: Option<usize>,
 }
@@ -798,7 +882,12 @@ impl<'a> NNDescentBuilder<'a> {
             progressive: ProgressiveBuild::Auto,
             code_trees: true,
             candidate_cap_multiplier: 0.0,
-            one_sided_updates: false,
+            degree_weighting: false,
+            single_pass_candidates: false,
+            initial_single_pass_rounds: 0,
+            adaptive_handoff: false,
+            sampling_explicit: false,
+            one_sided_updates: true,
             breadth_first_batch_width: Some(6),
         }
     }
@@ -828,7 +917,12 @@ impl<'a> NNDescentBuilder<'a> {
             progressive: ProgressiveBuild::Auto,
             code_trees: true,
             candidate_cap_multiplier: 0.0,
-            one_sided_updates: false,
+            degree_weighting: false,
+            single_pass_candidates: false,
+            initial_single_pass_rounds: 0,
+            adaptive_handoff: false,
+            sampling_explicit: false,
+            one_sided_updates: true,
             breadth_first_batch_width: Some(6),
         }
     }
@@ -940,9 +1034,9 @@ impl<'a> NNDescentBuilder<'a> {
         self
     }
 
-    /// Set whether the leaf join and first iterations run on 8-bit codes
-    /// (default: from 512 features up, for euclidean and dot-ordered
-    /// distances; see [`crate::nndescent::progressive`]).
+    /// Select the precision of the leaf join and early iterations
+    /// (default SQ8 for Euclidean and normalized cosine distances with a
+    /// code form, see [`crate::nndescent::progressive`]).
     pub fn progressive_build(mut self, mode: ProgressiveBuild) -> Self {
         self.progressive = mode;
         self
@@ -954,7 +1048,7 @@ impl<'a> NNDescentBuilder<'a> {
         self
     }
 
-    /// Whether the breadth-first forest splits 8-bit codes rather than the
+    /// Whether the breadth-first forest splits affine codes rather than the
     /// data, in progressive builds and from
     /// [`crate::nndescent::CODE_TREE_MIN_DIM`] features (default true).
     #[doc(hidden)]
@@ -973,9 +1067,61 @@ impl<'a> NNDescentBuilder<'a> {
         self
     }
 
-    /// Send each local-join update only to the endpoints whose heaps can take
-    /// it (default false: to both endpoints). The opt-in `packed-updates`
-    /// record format always sends updates to both.
+    /// Favor candidates with fewer sampled incoming edges throughout graph
+    /// construction. In rounds two and three, use packed overlap estimates
+    /// to remove redundant old candidates. This changes the graph and can
+    /// increase build time. Off by default for both kinds of index.
+    pub fn degree_weighting(mut self, enabled: bool) -> Self {
+        self.degree_weighting = enabled;
+        self
+    }
+
+    /// Give new edges one round of candidate sampling, with higher priority
+    /// for reverse edges. For progressive builds below 512 dimensions,
+    /// switch to float after at most two rounds. SQ8 halves the candidate
+    /// limit for refinement. SQ4 refreshes the three nearest edges.
+    /// Experimental, off by default. May reduce recall.
+    pub fn single_pass_candidates(mut self, enabled: bool) -> Self {
+        self.single_pass_candidates = enabled;
+        if enabled {
+            self.initial_single_pass_rounds = 0;
+            self.adaptive_handoff = false;
+        }
+        self
+    }
+
+    /// Sample once in the first `rounds` iterations, then restore retries.
+    /// Keeps the regular precision schedule. Short SQ4 builds refresh up to
+    /// three neighbors at rescore. A positive value replaces all-round
+    /// single-pass sampling. Two rounds are the graph-only default on
+    /// short SQ4 builds. Set zero to opt out of graph sampling defaults.
+    pub fn initial_single_pass_rounds(mut self, rounds: usize) -> Self {
+        self.sampling_explicit = true;
+        self.initial_single_pass_rounds = rounds;
+        if rounds > 0 {
+            self.adaptive_handoff = false;
+            self.single_pass_candidates = false;
+        }
+        self
+    }
+
+    /// On progressive builds below 512 dimensions, sample
+    /// once for two rounds and adapt the precision switch and refinement.
+    /// Replaces explicit single-pass sampling options when enabled. Does
+    /// not enable progressive construction by itself. Enabled by default
+    /// for graph-only short SQ8. False opts out of graph sampling defaults.
+    pub fn adaptive_handoff(mut self, enabled: bool) -> Self {
+        self.sampling_explicit = true;
+        self.adaptive_handoff = enabled;
+        if enabled {
+            self.single_pass_candidates = false;
+            self.initial_single_pass_rounds = 0;
+        }
+        self
+    }
+
+    /// Check each endpoint's threshold before queuing updates (default true).
+    /// The opt-in `packed-updates` format keeps local joins two-sided.
     pub fn one_sided_updates(mut self, enabled: bool) -> Self {
         self.one_sided_updates = enabled;
         self
@@ -1008,6 +1154,18 @@ impl<'a> NNDescentBuilder<'a> {
         self.build_with_distance(InnerProduct, None)
     }
 
+    // Raw dot and normalized cosine can use the same code scorer. Only
+    // normalized cosine should opt in automatically on short vectors.
+    fn build_precision(&self) -> ProgressiveBuild {
+        if self.progressive == ProgressiveBuild::Auto && matches!(self.metric, Metric::Dot)
+            && self.dim < crate::nndescent::progressive::MIN_DIMENSION
+        {
+            ProgressiveBuild::Never
+        } else {
+            self.progressive
+        }
+    }
+
     /// Build only the sorted k-NN graph and discard data and RP trees.
     pub fn build_graph_with_distance<D: Distance<f32>>(
         self,
@@ -1033,6 +1191,14 @@ impl<'a> NNDescentBuilder<'a> {
         let n_iters = self
             .n_iters
             .unwrap_or_else(|| ((self.n_points as f64).log2().ceil() as usize).max(5));
+        // Only promote the measured short-vector schedules. A build that
+        // falls back to floats or cannot refine must keep ordinary retries.
+        let progressive = self.build_precision();
+        let use_graph_defaults = !self.sampling_explicit && !self.single_pass_candidates
+            && n_iters > 2 && self.dim < crate::nndescent::progressive::MIN_DIMENSION
+            && crate::nndescent::progressive::code_kind(
+                progressive, &distance, self.n_points, self.dim, self.n_neighbors,
+            ).is_some();
         let params = NNDescentParams {
             n_neighbors: self.n_neighbors,
             n_trees: self.n_trees,
@@ -1043,9 +1209,18 @@ impl<'a> NNDescentBuilder<'a> {
             angular,
             max_depth: 200,
             verbose: self.verbose,
-            progressive: self.progressive,
+            progressive,
             code_trees: self.code_trees,
             candidate_cap_multiplier: self.candidate_cap_multiplier,
+            degree_weighting: self.degree_weighting,
+            single_pass_candidates: self.single_pass_candidates,
+            initial_single_pass_rounds: if use_graph_defaults && progressive == ProgressiveBuild::Sq4 {
+                2
+            } else {
+                self.initial_single_pass_rounds
+            },
+            adaptive_handoff: self.adaptive_handoff
+                || (use_graph_defaults && progressive != ProgressiveBuild::Sq4),
             one_sided_updates: self.one_sided_updates,
         };
         let mut rng = FastRng::new(self.random_seed);
@@ -1146,9 +1321,13 @@ impl<'a> NNDescentBuilder<'a> {
             angular,
             max_depth: 200,
             verbose: self.verbose,
-            progressive: self.progressive,
+            progressive: self.build_precision(),
             code_trees: self.code_trees,
             candidate_cap_multiplier: self.candidate_cap_multiplier,
+            degree_weighting: self.degree_weighting,
+            single_pass_candidates: self.single_pass_candidates,
+            initial_single_pass_rounds: self.initial_single_pass_rounds,
+            adaptive_handoff: self.adaptive_handoff,
             one_sided_updates: self.one_sided_updates,
         };
 
@@ -1171,12 +1350,15 @@ impl<'a> NNDescentBuilder<'a> {
         neighbor_heap.sort_all();
         let sort_seconds = sort_start.elapsed().as_secs_f64();
 
-        // Apply distance correction to stored distances if needed
+        // Keep the original proxy distances for pruning only when the public
+        // graph needs corrected distances. Move the buffer in either case.
         let distance_correction_start = Instant::now();
-        let neighbor_distances = if let Some(corr) = correction {
-            neighbor_heap.distances.iter().map(|&d| corr(d)).collect()
+        drop(neighbor_heap.flags);
+        let (neighbor_distances, construction_distances) = if let Some(corr) = correction {
+            let public = neighbor_heap.distances.iter().map(|&d| corr(d)).collect();
+            (public, Some(neighbor_heap.distances))
         } else {
-            neighbor_heap.distances.clone()
+            (neighbor_heap.distances, None)
         };
         let distance_correction_seconds = distance_correction_start.elapsed().as_secs_f64();
 
@@ -1192,8 +1374,6 @@ impl<'a> NNDescentBuilder<'a> {
             raw_graph_seconds,
             total_seconds: build_start.elapsed().as_secs_f64(),
         };
-
-        let construction_distances = correction.map(|_| neighbor_heap.distances.clone());
 
         NNDescentIndex {
             data: self.data.into_owned(),
@@ -1254,6 +1434,64 @@ mod tests {
 
         assert_eq!(index.n_points, n);
         assert_eq!(index.dim, dim);
+    }
+
+    #[test]
+    fn deferred_pruning_uses_original_distances_before_and_after_correction() {
+        let data = create_test_data(300, 17);
+        let builder = || NNDescentBuilder::new(&data, 300, 17)
+            .n_neighbors(15).n_trees(3).random_seed(47);
+        let mut raw = builder().build_unprepared_with_distance(SquaredEuclidean, None);
+        let mut corrected = builder().build_unprepared_with_distance(SquaredEuclidean, Some(f32::sqrt));
+        assert!(raw.construction_distances.is_none());
+        assert_eq!(raw.neighbor_indices, corrected.neighbor_indices);
+        let proxy = corrected.construction_distances.as_ref().unwrap();
+        assert_eq!(proxy.len(), raw.neighbor_distances.len());
+        for ((&d, &p), &public) in raw.neighbor_distances.iter().zip(proxy).zip(&corrected.neighbor_distances) {
+            assert_eq!(d.to_bits(), p.to_bits());
+            assert_eq!(d.sqrt().to_bits(), public.to_bits());
+        }
+        raw.prepare();
+        corrected.prepare();
+        assert!(corrected.construction_distances.is_none());
+        assert_eq!(raw.search_graph.indptr, corrected.search_graph.indptr);
+        assert_eq!(raw.search_graph.indices, corrected.search_graph.indices);
+        assert_eq!(raw.min_distance.to_bits(), corrected.min_distance.to_bits());
+    }
+
+    #[cfg(feature = "bench-internals")]
+    #[test]
+    fn binary_refinement_reranks_original_rows_and_resets_state() {
+        use crate::distance::{affine::AffineKind, DirectNormalizedCosine};
+        use crate::search::{BinaryCodes, BinaryStage};
+
+        let (n, dim) = (256, 65);
+        let mut rng = FastRng::new(27);
+        let mut rows: Vec<f32> = (0..n * dim).map(|_| rng.next_float() - 0.5).collect();
+        for row in rows.chunks_exact_mut(dim) {
+            let norm = row.iter().map(|x| x * x).sum::<f32>().sqrt();
+            row.iter_mut().for_each(|x| *x /= norm);
+        }
+        let index = NNDescentBuilder::new(&rows, n, dim).metric(Metric::Cosine)
+            .n_neighbors(15).random_seed(57).build_with_distance(DirectNormalizedCosine, None);
+        let binary = BinaryCodes::encode(&index.data, dim);
+        let codes = AffineCodes::encode_bits(&index.data, dim, AffineKind::Dot, 4, None);
+        let mut prepared = AffineQuery::default();
+        let mut ws = SearchWorkspace::new(n, 5);
+        let mut stage = BinaryStage::new(&binary, 16, 8, 32);
+        for id in [50, 71, 5, 50] {
+            let q = &rows[id * dim..(id + 1) * dim];
+            codes.prepare_query(q, &mut prepared);
+            let (ids, d) = index.query_one_binary(q, &prepared, &codes, &mut stage, 5, 24, 0.01, &mut ws);
+            assert_eq!(ids[0], id as i32);
+            assert!(d.windows(2).all(|w| w[0] <= w[1]));
+            for (j, &neighbor) in ids.iter().enumerate() {
+                assert!(neighbor >= 0 && !ids[..j].contains(&neighbor));
+                let offset = neighbor as usize * dim;
+                let exact = DirectNormalizedCosine.distance(q, &rows[offset..offset + dim]);
+                assert!((d[j] - exact).abs() < 1e-5);
+            }
+        }
     }
 
     #[test]
@@ -1355,6 +1593,10 @@ mod tests {
         };
         let progressive = build(ProgressiveBuild::Always);
         let exact = build(ProgressiveBuild::Never);
+        // Here the second single-pass round leaves most rows without any
+        // fresh edges. The first exact join must have work to do.
+        assert!(progressive.stats.nn_descent.adaptive_handoff);
+        assert_eq!(progressive.stats.nn_descent.rescore_refresh, 3);
         assert!(progressive.stats.nn_descent.approximate_iterations > 0);
         assert_eq!(exact.stats.nn_descent.approximate_iterations, 0);
         let (progressive_recall, exact_recall) = (recall(&progressive.graph), recall(&exact.graph));
@@ -1370,8 +1612,10 @@ mod tests {
                 }
             }
         }
-        // Auto leaves narrow data exact.
-        assert_eq!(build(ProgressiveBuild::Auto).stats.nn_descent.approximate_iterations, 0);
+        let auto = build(ProgressiveBuild::Auto);
+        assert_eq!(auto.stats.nn_descent.progressive_bits, 8);
+        assert_eq!(auto.graph.indices, progressive.graph.indices);
+        assert_eq!(auto.graph.distances, progressive.graph.distances);
     }
 
     #[test]
@@ -1391,6 +1635,7 @@ mod tests {
                 .n_neighbors(k)
                 .random_seed(3)
                 .code_trees(code_trees)
+                .progressive_build(ProgressiveBuild::Never)
                 .build_graph_with_distance(SquaredEuclidean, None)
         };
         let row = |i: usize| &data[i * dim..(i + 1) * dim];
@@ -1565,6 +1810,29 @@ mod tests {
     }
 
     #[test]
+    fn graph_sampling_defaults_depend_on_effective_precision() {
+        let data = create_test_data(300, 16);
+        for mode in [ProgressiveBuild::Sq4, ProgressiveBuild::Always, ProgressiveBuild::Auto] {
+            let build = || NNDescentBuilder::new(&data, 300, 16)
+                .n_neighbors(10).n_trees(2).n_iters(5).progressive_build(mode);
+            let graph = build().build_graph_with_distance(SquaredEuclidean, None);
+            let stats = graph.stats.nn_descent;
+            assert_eq!(stats.initial_single_pass_rounds, 2);
+            assert_eq!(stats.adaptive_handoff, mode != ProgressiveBuild::Sq4);
+            let explicit = if mode != ProgressiveBuild::Sq4 {
+                build().adaptive_handoff(true)
+            } else {
+                build().initial_single_pass_rounds(2)
+            }.build_unprepared_with_distance(SquaredEuclidean, None);
+            assert_eq!(graph.graph.indices, explicit.neighbor_indices);
+            assert_eq!(graph.graph.distances, explicit.neighbor_distances);
+            let fallback = build().build_graph_with_distance(crate::distance::Manhattan, None);
+            assert_eq!(fallback.stats.nn_descent.progressive_bits, 0);
+            assert_eq!(fallback.stats.nn_descent.initial_single_pass_rounds, 0);
+        }
+    }
+
+    #[test]
     fn test_build_graph_with_distance_retains_only_graph() {
         let n = 50;
         let dim = 8;
@@ -1615,7 +1883,9 @@ mod tests {
         let data: Vec<f32> = (0..points * dimension).map(|position| (position % 97) as f32 * 100000.0).collect();
         let build = || NNDescentBuilder::new(&data, points, dimension).n_neighbors(10).n_trees(2).n_iters(3);
         let custom = build().build_graph_with_distance(ExactSquared, None);
-        let built_in = build().build_graph_with_distance(SquaredEuclidean, None);
+        assert_eq!(custom.stats.nn_descent.progressive_bits, 0);
+        let built_in = build().progressive_build(ProgressiveBuild::Never)
+            .build_graph_with_distance(SquaredEuclidean, None);
         assert_eq!(custom.graph.indices, built_in.graph.indices);
         assert_eq!(custom.graph.distances, built_in.graph.distances);
     }

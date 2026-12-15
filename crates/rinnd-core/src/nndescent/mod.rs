@@ -3,7 +3,24 @@
 //! This module implements the core NN-Descent algorithm for approximate
 //! k-nearest neighbor graph construction.
 
+#[cfg(feature = "bench-internals")]
+mod allocation;
 mod candidates;
+mod degree;
+mod handoff;
+mod leaves;
+#[cfg(feature = "bench-internals")]
+mod join_experiment;
+#[cfg(feature = "bench-internals")]
+mod exposure;
+#[cfg(feature = "bench-internals")]
+mod priority;
+#[cfg(feature = "bench-internals")]
+mod refinement;
+#[cfg(feature = "bench-internals")]
+mod routes;
+#[cfg(feature = "bench-internals")]
+mod emeans;
 pub mod progressive;
 mod update;
 
@@ -44,12 +61,49 @@ pub struct NNDescentStats {
     /// Distinct unordered pairs among `join_pairs`, per iteration; only
     /// measured with `bench-internals` and `RINND_DISTINCT_PAIRS=1`.
     pub distinct_join_pairs: Vec<usize>,
-    /// Encoding the progressive build's 8-bit codes (zero without one).
+    /// Bits per feature during progressive construction, or zero for exact builds.
+    pub progressive_bits: u32,
+    /// Selected SIMD path for tiled local joins, None when disabled.
+    pub join_tile_kernel: Option<&'static str>,
+    /// Number of query rows per strip. Zero for the untiled scorer.
+    pub join_tile_rows: usize,
+    /// Slots per row before exact rescoring, or zero without a progressive stage.
+    pub approximate_width: usize,
+    /// Bytes in code and weight rows, records and code norms during construction.
+    pub progressive_bytes: usize,
+    /// Encoding the progressive build's codes (zero without one).
     pub code_seconds: f64,
     /// Iterations (the first ones) run on the codes.
     pub approximate_iterations: usize,
-    /// Re-scoring the approximate graph with exact distances.
+    /// Re-scoring the graph at each change of precision.
     pub rescore_seconds: f64,
+    /// Optional SQ8 pass between SQ4 and FP32. These figures are included
+    /// in approximate_iterations, code_seconds and rescore_seconds above.
+    #[cfg(feature = "bench-internals")]
+    pub intermediate_iterations: usize,
+    #[cfg(feature = "bench-internals")]
+    pub intermediate_width: usize,
+    #[cfg(feature = "bench-internals")]
+    pub intermediate_code_seconds: f64,
+    #[cfg(feature = "bench-internals")]
+    pub intermediate_rescore_seconds: f64,
+    /// Up to this many nearest edges per heap were marked new at rescore.
+    pub rescore_refresh: usize,
+    /// Use sampled in-degree priorities and the early packed overlap filter.
+    pub degree_weighting: bool,
+    /// Configured initial sampling window, including automatic policies.
+    pub initial_single_pass_rounds: usize,
+    /// Whether the adaptive schedule was active on this build.
+    pub adaptive_handoff: bool,
+    /// Wall time of the SQ8 membership probe, zero if skipped.
+    pub handoff_probe_seconds: f64,
+    /// Fraction of eligible extra slots promoted into the top k by FP32.
+    /// None when no full heap was sampled or the probe did not run.
+    pub handoff_promoted_fraction: Option<f64>,
+    /// Switched to FP32 after two SQ8 rounds on advice of the probe.
+    pub handoff_early_sq8: bool,
+    /// The adaptive rule ended refinement before convergence or the limit.
+    pub handoff_stopped: bool,
 }
 
 impl NNDescentStats {
@@ -59,6 +113,7 @@ impl NNDescentStats {
             + self.leaf_initialization_seconds
             + self.candidate_seconds.iter().sum::<f64>()
             + self.update_seconds.iter().sum::<f64>()
+            + self.handoff_probe_seconds
             + self.rescore_seconds
     }
 }
@@ -84,17 +139,28 @@ pub struct NNDescentParams {
     pub max_depth: usize,
     /// Verbose output
     pub verbose: bool,
-    /// Whether early phases run on 8-bit codes (see [`progressive`]).
+    /// Precision of the early phases (see [`progressive`]).
     pub progressive: ProgressiveBuild,
-    /// Whether the (breadth-first) forest splits 8-bit codes (see
+    /// Whether the (breadth-first) forest splits codes (see
     /// [`CODE_TREE_MIN_DIM`]).
     pub code_trees: bool,
     /// Keep each point in about `candidate_cap_multiplier * max_candidates`
     /// new-candidate lists per iteration at most (see
     /// [`CandidateSets::build_from_graph_capped`]); 0 disables the cap.
     pub candidate_cap_multiplier: f32,
-    /// Send each local-join update only to the endpoints whose heaps can take
-    /// it, instead of to both.
+    /// Use sampled in-degree priorities in all rounds and filter old
+    /// candidates by packed overlap in rounds two and three. Off by default.
+    pub degree_weighting: bool,
+    /// Sample new edges once, favoring reverse candidates (experimental).
+    pub single_pass_candidates: bool,
+    /// Limit single-pass sampling to this many initial iterations, keeping
+    /// the default precision schedule. Zero disables it.
+    pub initial_single_pass_rounds: usize,
+    /// Adapt the handoff and float stopping criterion on short progressive builds.
+    /// Explicit single-pass sampling settings take precedence in this struct.
+    pub adaptive_handoff: bool,
+    /// Check each endpoint's threshold before queuing its update (default true).
+    /// Packed local joins still use two-sided records.
     pub one_sided_updates: bool,
 }
 
@@ -113,7 +179,11 @@ impl Default for NNDescentParams {
             progressive: ProgressiveBuild::Auto,
             code_trees: true,
             candidate_cap_multiplier: 0.0,
-            one_sided_updates: false,
+            degree_weighting: false,
+            single_pass_candidates: false,
+            initial_single_pass_rounds: 0,
+            adaptive_handoff: false,
+            one_sided_updates: true,
         }
     }
 }
@@ -183,25 +253,33 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
 ) -> (NeighborHeap, NNDescentStats) {
     use std::time::Instant;
 
-    let effective_max_candidates = params.max_candidates.min(60).min(params.n_neighbors);
+    #[cfg(feature = "bench-internals")]
+    let experiment = join_experiment::Schedule::from_env();
+    let mut effective_max_candidates = params.max_candidates.min(60).min(params.n_neighbors);
 
     // A progressive build encodes first: its forest can split the codes.
     let code_started = Instant::now();
+    let sq4 = params.progressive == ProgressiveBuild::Sq4;
     let codes = progressive::code_kind(params.progressive, distance, n_points, dim, params.n_neighbors)
-        .map(|kind| progressive::CodePairs::encode(data, dim, kind));
+        .map(|kind| progressive::CodePairs::encode(data, dim, kind, sq4));
     let code_seconds = if codes.is_some() { code_started.elapsed().as_secs_f64() } else { 0.0 };
 
     let t_forest_start = Instant::now();
+
+    let rp_trees = params.n_trees;
+    #[cfg(feature = "bench-internals")]
+    let rp_trees = rp_trees.checked_sub(emeans::option("RINND_EMEANS_TREES", 0))
+        .expect("more e-means partitions than trees");
 
     if params.verbose {
         println!("Building RP forest with {} trees...", params.n_trees);
     }
 
-    // The forest splits 8-bit codes: the progressive build's, or (from
-    // CODE_TREE_MIN_DIM features) codes encoded for it alone. Only leaves are
+    // The forest reuses the progressive build's codes. From CODE_TREE_MIN_DIM
+    // features even an exact build can use SQ8 for splits. Only leaves are
     // kept, so their splits need no data-space form.
     #[cfg(feature = "hybrid-forest")]
-    let code_forest = match breadth_first_batch_width.filter(|_| params.code_trees) {
+    let code_forest = match breadth_first_batch_width.filter(|_| params.code_trees && rp_trees > 0) {
         Some(batch_width) => {
             let tree_codes;
             let forest_codes = match &codes {
@@ -219,7 +297,7 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
                 build_space_forest(
                     &space,
                     n_points,
-                    params.n_trees,
+                    rp_trees,
                     params.leaf_size,
                     rng,
                     params.max_depth,
@@ -233,7 +311,9 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
     #[cfg(not(feature = "hybrid-forest"))]
     let code_forest: Option<Vec<Vec<i32>>> = None;
 
-    let leaf_array = if let Some(leaves) = code_forest {
+    let leaf_array = if rp_trees == 0 {
+        vec![]
+    } else if let Some(leaves) = code_forest {
         leaves
     } else if let Some(batch_width) = breadth_first_batch_width {
         #[cfg(feature = "hybrid-forest")]
@@ -241,7 +321,7 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
             data,
             n_points,
             dim,
-            params.n_trees,
+            rp_trees,
             params.leaf_size,
             rng,
             params.angular,
@@ -254,7 +334,7 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
             data,
             n_points,
             dim,
-            params.n_trees,
+            rp_trees,
             params.leaf_size,
             rng,
             params.angular,
@@ -267,12 +347,25 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
             data,
             n_points,
             dim,
-            params.n_trees,
+            rp_trees,
             params.leaf_size,
             rng,
             params.angular,
             params.max_depth,
         )
+    };
+
+    #[cfg(feature = "bench-internals")]
+    let leaf_array = {
+        let mut leaves = leaf_array;
+        if rp_trees < params.n_trees {
+            let mut partition_rng = rng.clone();
+            partition_rng.jump();
+            for _ in rp_trees..params.n_trees {
+                leaves.extend(emeans::partition(data, dim, params, partition_rng.fork()));
+            }
+        }
+        leaves
     };
 
     let t_forest = t_forest_start.elapsed();
@@ -288,10 +381,46 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
     let mut apply_imbalance = Vec::with_capacity(params.n_iters);
     #[allow(unused_mut)]
     let mut distinct_join_pairs: Vec<usize> = Vec::new();
+    #[cfg(feature = "bench-internals")]
+    let mut partners = None;
+    #[cfg(feature = "bench-internals")]
+    let mut budget = allocation::Budget::from_env();
+    #[cfg(feature = "bench-internals")]
+    let replay = budget.rounds();
+    #[cfg(not(feature = "bench-internals"))]
+    let replay: Option<usize> = None;
+    #[cfg(feature = "bench-internals")]
+    if let Some(rounds) = replay {
+        assert!(rounds <= params.n_iters && experiment.code_iters <= rounds
+            && experiment.intermediate_rounds(0, rounds) == 0 && codes.is_some(),
+            "replay requires a valid two-stage precision schedule");
+    }
     let mut actual_iters = 0;
+    #[cfg(feature = "bench-internals")]
+    let refinement = refinement::Policy::from_env();
+    #[cfg(feature = "bench-internals")]
+    let mut first_exact = None;
+    let adaptive_handoff = params.adaptive_handoff
+        && !params.single_pass_candidates
+        && params.initial_single_pass_rounds == 0
+        && codes.is_some()
+        && dim < progressive::MIN_DIMENSION
+        && params.n_iters > 2;
+    let initial_rounds = if adaptive_handoff { 2 } else { params.initial_single_pass_rounds };
+    let mut handoff_early_sq8 = false;
+    let mut handoff_probe_seconds = 0.0;
+    let mut handoff_promoted_fraction = None;
+    let mut handoff_stopped = false;
+    let slots = n_points * params.n_neighbors;
     #[cfg(feature = "candidate-workspace")]
     let mut candidate_workspace = candidates::CandidateWorkspace::default();
     let threshold = (params.delta * params.n_neighbors as f32 * n_points as f32) as usize;
+
+    // Only the very first iteration is guaranteed to have no old edges.
+    // Rescoring preserves flags, even when the workspace is reset.
+    #[cfg(feature = "candidate-workspace")]
+    let skip_empty_old = !cfg!(feature = "bench-internals")
+        || !std::env::var("RINND_SKIP_EMPTY_OLD").is_ok_and(|v| v == "0");
 
     // One NN-descent iteration on `$graph` with the distances of `$source`;
     // evaluates to the number of graph changes.
@@ -299,32 +428,81 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         ($graph:expr, $source:expr, $label:expr) => {{
             actual_iters += 1;
             // Build candidate sets (separating new from old); this also marks
-            // neighbors that appear in new_candidates as old.
+            // sampled neighbors (all existing edges in single-pass mode) as old.
             let t_cand_start = Instant::now();
+            let settings = (
+                effective_max_candidates,
+                params.candidate_cap_multiplier,
+                params.single_pass_candidates || actual_iters <= initial_rounds,
+            );
+            #[cfg(feature = "bench-internals")]
+            let settings = experiment.round(actual_iters, settings, rng);
+            let (round_width, round_cap, round_single_pass) = settings;
+            #[cfg(not(feature = "candidate-workspace"))]
+            let mut candidate_workspace = candidates::CandidateWorkspace::default();
+            if params.degree_weighting {
+                candidate_workspace.sampling.begin($graph, actual_iters);
+            }
+            #[cfg(all(feature = "bench-internals", feature = "candidate-workspace"))]
+            {
+                candidate_workspace.incoming.prepare(n_points, actual_iters, &mut candidate_workspace.sampling.packed);
+                candidate_workspace.sampler.begin($graph, actual_iters, round_width, round_single_pass);
+            }
             #[cfg(feature = "candidate-workspace")]
             let (candidates, phases) = CandidateSets::build_from_graph_reusing(
-                $graph, effective_max_candidates, rng, &mut candidate_workspace,
-                params.candidate_cap_multiplier,
+                $graph, round_width, rng, &mut candidate_workspace,
+                round_cap, round_single_pass,
+                skip_empty_old && actual_iters == 1,
             );
             #[cfg(not(feature = "candidate-workspace"))]
             let (candidates, phases) =
                 CandidateSets::build_from_graph_profiled(
-                    $graph, effective_max_candidates, rng, params.candidate_cap_multiplier,
+                    &mut candidate_workspace, $graph, round_width, rng, round_cap, round_single_pass,
                 );
+            #[cfg(feature = "bench-internals")]
+            let candidates = exposure::filter(
+                $graph, candidates, actual_iters,
+                #[cfg(feature = "candidate-workspace")]
+                &candidate_workspace.incoming,
+                #[cfg(not(feature = "candidate-workspace"))]
+                &exposure::Incoming::default(),
+            );
+            #[cfg(feature = "bench-internals")]
+            let candidates = {
+                let mut lists = candidates;
+                if first_exact == Some(actual_iters) {
+                    refinement.trim(&mut lists);
+                }
+                #[cfg(feature = "candidate-workspace")]
+                let degrees = candidate_workspace.sampler.degrees();
+                #[cfg(not(feature = "candidate-workspace"))]
+                let degrees = &[];
+                budget.apply(&mut lists, actual_iters, degrees);
+                lists
+            };
+            #[cfg(feature = "bench-internals")]
+            {
+                if actual_iters == 1 {
+                    partners = priority::audit_first_join($graph, &candidates);
+                }
+                if let Some(trace) = &mut partners {
+                    trace.observe(&candidates);
+                }
+            }
             candidate_seconds.push(t_cand_start.elapsed().as_secs_f64());
             candidate_phases.push(phases);
 
-            join_pairs.push(candidates.join_pairs());
             #[cfg(feature = "bench-internals")]
             if std::env::var("RINND_DISTINCT_PAIRS").is_ok_and(|v| v == "1") {
                 distinct_join_pairs.push(candidates.distinct_join_pairs());
             }
 
             let t_upd_start = Instant::now();
-            let (n_changes, generation_seconds, application_seconds, emitted, imbalance) =
+            let (n_changes, generation_seconds, application_seconds, load) =
                 update_iteration_counted($graph, &candidates, $source, params.one_sided_updates);
-            emitted_updates.push(emitted);
-            apply_imbalance.push(imbalance);
+            join_pairs.push(load.pairs);
+            emitted_updates.push(load.emitted);
+            apply_imbalance.push(load.imbalance());
             update_seconds.push(t_upd_start.elapsed().as_secs_f64());
             update_generation_seconds.push(generation_seconds);
             update_application_seconds.push(application_seconds);
@@ -340,51 +518,166 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
     }
 
     let exact = FloatPairs { data, dim, distance };
+    let progressive_bits = codes.as_ref().map_or(0, |pairs| pairs.codes().bits);
+    let progressive_bytes = codes.as_ref().map_or(0, progressive::CodePairs::storage_bytes);
+    let join_tile_rows = codes.as_ref().map_or(0, |pairs| pairs.tile_rows);
+    let join_tile_kernel = codes.as_ref().filter(|pairs| pairs.tile_rows != 0)
+        .map(|pairs| pairs.codes().detected_kernel().tile_name());
+    let mut approximate_width = 0;
     let mut approximate_iterations = 0;
     let mut rescore_seconds = 0.0;
+    let mut rescore_refresh = 0;
+    #[cfg(feature = "bench-internals")]
+    let mut intermediate_iterations = 0;
+    #[cfg(feature = "bench-internals")]
+    let mut intermediate_width = 0;
+    #[cfg(feature = "bench-internals")]
+    let mut intermediate_code_seconds = 0.0;
+    #[cfg(feature = "bench-internals")]
+    let mut intermediate_rescore_seconds = 0.0;
+    #[cfg(feature = "bench-internals")]
+    let mut intermediate_bytes = 0;
     let t_init;
     let mut neighbor_graph = if let Some(codes) = codes {
-        // Leaf join and early iterations on 8-bit codes, with wider heaps.
-        let width = progressive::approximate_width(params.n_neighbors, n_points);
+        // Leaf join and early iterations on codes, with wider heaps.
+        let width = progressive::approximate_width(params.n_neighbors, n_points, sq4);
+        #[cfg(feature = "bench-internals")]
+        let width = experiment.heap_width(width, params.n_neighbors, n_points);
+        approximate_width = width;
         if params.verbose {
             println!(
-                "Progressive build: {:.1} MB of 8-bit codes in {:.2}s; heaps {} wide",
-                codes.storage_bytes() as f64 / 1e6,
+                "Progressive build: {:.1} MB of {progressive_bits}-bit codes in {:.2}s; heaps {} wide",
+                progressive_bytes as f64 / 1e6,
                 code_seconds,
                 width,
             );
-            println!("Initializing graph from {} leaves (sq8)...", leaf_array.len());
+            println!("Initializing graph from {} leaves (sq{progressive_bits})...", leaf_array.len());
         }
         let mut approximate = NeighborHeap::new(n_points, width);
         let t_init_start = Instant::now();
         initialize_from_leaves_source(
             &mut approximate, &leaf_array, params.leaf_size, &codes, params.one_sided_updates,
         );
+        // Rescoring only needs the first visit to each vertex. Keep that
+        // permutation instead of all trees throughout the code iterations.
+        let rescore_order = progressive::leaf_order(&leaf_array, n_points);
+        drop(leaf_array);
         t_init = t_init_start.elapsed();
         // Updates on the codes do not measure exact convergence: converging
         // on them only switches to exact distances.
-        while actual_iters < params.n_iters {
+        // On short rows exact joins are cheap enough to switch while there
+        // are still many new edges. Both SQ4 and single-pass sampling can
+        // otherwise leave too few opportunities for exact refinement.
+        let switch_early = dim < progressive::MIN_DIMENSION
+            && (sq4 || params.single_pass_candidates);
+        let limit = if switch_early {
+            params.n_iters.min(2)
+        } else {
+            params.n_iters
+        };
+        #[cfg(feature = "bench-internals")]
+        let limit = limit.min(experiment.code_iters);
+        let label = if sq4 { " (sq4)" } else { " (sq8)" };
+        while actual_iters < limit {
             approximate_iterations += 1;
-            if iterate!(&mut approximate, &codes, " (sq8)") <= threshold {
+            if iterate!(&mut approximate, &codes, label) <= threshold && replay.is_none() {
                 break;
             }
+            if adaptive_handoff && !sq4 && approximate_iterations == 2 {
+                let started = Instant::now();
+                handoff_promoted_fraction =
+                    handoff::promotions(&approximate, &exact, params.n_neighbors);
+                handoff_early_sq8 = handoff::switch_sq8(&updates, slots, handoff_promoted_fraction);
+                handoff_probe_seconds = started.elapsed().as_secs_f64();
+                if handoff_early_sq8 && replay.is_none() {
+                    break;
+                }
+            }
         }
+        #[cfg(not(feature = "bench-internals"))]
         drop(codes);
+        #[cfg(feature = "bench-internals")]
+        {
+            let rounds = experiment.intermediate_rounds(actual_iters, params.n_iters);
+            if sq4 && rounds > 0 {
+                let started = Instant::now();
+                let middle = codes.into_sq8(data, dim);
+                intermediate_code_seconds = started.elapsed().as_secs_f64();
+                intermediate_bytes = middle.storage_bytes();
+                let started = Instant::now();
+                let k = params.n_neighbors;
+                intermediate_width = experiment.intermediate_width(
+                    progressive::approximate_width(k, n_points, false), k, width,
+                );
+                progressive::rescore_in_place(
+                    &mut approximate, &middle, intermediate_width, experiment.sq8_refresh,
+                );
+                intermediate_rescore_seconds = started.elapsed().as_secs_f64();
+                // Sampling width is unchanged. Recycle the candidate arrays
+                // as for any other iteration, retaining the new/old flags.
+                for _ in 0..rounds {
+                    approximate_iterations += 1;
+                    intermediate_iterations += 1;
+                    if iterate!(&mut approximate, &middle, " (sq8)") <= threshold {
+                        break;
+                    }
+                }
+            } else {
+                drop(codes);
+            }
+        }
+        // The exact phase starts with a fresh workspace. Free the old one
+        // before allocating the exact heap alongside the approximate heap.
+        #[cfg(feature = "candidate-workspace")]
+        {
+            candidate_workspace = candidates::CandidateWorkspace::default();
+        }
+        if switch_early && !sq4 {
+            // With single-pass sampling the early SQ8 handoff leaves many
+            // new edges. Refine them against a half-width sample on floats.
+            // SQ4 needs the full sample to recover from coarser scores.
+            let full_width = cfg!(feature = "bench-internals")
+                && std::env::var("RINND_FULL_SQ8_REFINEMENT").is_ok_and(|v| v == "1");
+            if !full_width {
+                effective_max_candidates = effective_max_candidates.div_ceil(2);
+            }
+        }
         let started = Instant::now();
+        // Single-pass sampling retires all old edges. If adaptive SQ8
+        // switches during that window with fewer insertions than rows,
+        // many heaps have no new edges to start the first float join.
+        // Reuse the short SQ4 refresh in that case.
+        let refresh_sq4 = sq4 && switch_early && (params.single_pass_candidates || initial_rounds > 0);
+        let sparse_sq8 = adaptive_handoff && !sq4 && actual_iters <= initial_rounds
+            && updates.last().is_some_and(|&count| count < n_points);
+        let refresh_count = if (refresh_sq4 || sparse_sq8) && actual_iters < params.n_iters {
+            3.min(params.n_neighbors)
+        } else {
+            0
+        };
+        #[cfg(feature = "bench-internals")]
+        let refresh_count = experiment.refresh.unwrap_or(refresh_count);
+        rescore_refresh = refresh_count;
+        #[cfg(feature = "bench-internals")]
+        let refresh_count = if refinement.redistribute(rescore_refresh) { 0 } else { refresh_count };
         let graph = progressive::rescore(
             &approximate,
             &exact,
             params.n_neighbors,
-            &progressive::leaf_order(&leaf_array, n_points),
+            &rescore_order,
+            refresh_count,
         );
+        #[cfg(feature = "bench-internals")]
+        let graph = {
+            let mut graph = graph;
+            refinement.refresh(&mut graph, rescore_refresh);
+            first_exact = Some(actual_iters + 1);
+            refinement::audit(&approximate, &graph);
+            graph
+        };
         rescore_seconds = started.elapsed().as_secs_f64();
         if params.verbose {
             println!("Re-scored with exact distances in {:.2}s", rescore_seconds);
-        }
-        // The exact graph is new: start the candidate workspace afresh.
-        #[cfg(feature = "candidate-workspace")]
-        {
-            candidate_workspace = candidates::CandidateWorkspace::default();
         }
         graph
     } else {
@@ -396,6 +689,7 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         initialize_from_leaves(
             &mut graph, &leaf_array, data, dim, distance, params.leaf_size, params.one_sided_updates,
         );
+        drop(leaf_array);
         t_init = t_init_start.elapsed();
         graph
     };
@@ -407,15 +701,30 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         );
     }
 
-    while actual_iters < params.n_iters {
-        if iterate!(&mut neighbor_graph, &exact, "") <= threshold {
+    #[cfg(feature = "bench-internals")]
+    if let Some(trace) = &mut partners {
+        trace.start_exact();
+    }
+    while actual_iters < replay.unwrap_or(params.n_iters) {
+        if iterate!(&mut neighbor_graph, &exact, "") <= threshold && replay.is_none() {
             if params.verbose {
                 println!("Converged after {} iterations", actual_iters);
             }
             break;
         }
+        if adaptive_handoff && replay.is_none()
+            && actual_iters < params.n_iters
+            && handoff::finish(&updates, approximate_iterations, slots, sq4, handoff_early_sq8)
+        {
+            handoff_stopped = true;
+            break;
+        }
     }
 
+    #[cfg(feature = "bench-internals")]
+    if let Some(trace) = partners {
+        trace.report();
+    }
     #[cfg(feature = "candidate-workspace")]
     {
         let started = Instant::now();
@@ -454,6 +763,12 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         println!("Total measured:     {:>8.3}ms", total * 1000.0);
     }
 
+    #[cfg(feature = "bench-internals")]
+    let (progressive_bytes, code_seconds, rescore_seconds) = (
+        progressive_bytes.max(intermediate_bytes),
+        code_seconds + intermediate_code_seconds,
+        rescore_seconds + intermediate_rescore_seconds,
+    );
     let stats = NNDescentStats {
         forest_seconds: t_forest.as_secs_f64(),
         leaf_initialization_seconds: t_init.as_secs_f64(),
@@ -467,9 +782,30 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         emitted_updates,
         apply_imbalance,
         distinct_join_pairs,
+        progressive_bits,
+        join_tile_rows,
+        join_tile_kernel,
+        progressive_bytes,
+        approximate_width,
         code_seconds,
         approximate_iterations,
         rescore_seconds,
+        #[cfg(feature = "bench-internals")]
+        intermediate_iterations,
+        #[cfg(feature = "bench-internals")]
+        intermediate_width,
+        #[cfg(feature = "bench-internals")]
+        intermediate_code_seconds,
+        #[cfg(feature = "bench-internals")]
+        intermediate_rescore_seconds,
+        rescore_refresh,
+        degree_weighting: params.degree_weighting,
+        initial_single_pass_rounds: initial_rounds,
+        adaptive_handoff,
+        handoff_probe_seconds,
+        handoff_promoted_fraction,
+        handoff_early_sq8,
+        handoff_stopped,
     };
 
     (neighbor_graph, stats)
@@ -626,12 +962,8 @@ fn leaf_chunks(leaves: &[Vec<i32>], leaf_size: usize) -> Vec<&[i32]> {
 /// One producer thread's leaf-join updates, bucketed by the owner of their
 /// destination vertices, so each owner reads only its own updates.
 ///
-/// A two-sided update `(p, q, d)` goes to both heaps and is written to both
-/// owners' buckets (once if they share an owner). With `one_sided`, an update
-/// only goes to the heaps whose threshold it beats, and one that can enter a
-/// single heap is written `(target, !other, d)` to the target's owner only.
-/// Thresholds only fall before the updates are applied and heaps reject
-/// `d >= threshold`, so this does not change the graph.
+/// The first endpoint is always local. A negative second endpoint encodes
+/// a single push, as in [`Ownership::route`].
 struct LeafBuckets {
     buckets: Vec<Vec<(i32, i32, f32)>>,
 }
@@ -655,19 +987,9 @@ impl LeafBuckets {
             let any = d < threshold_p.max(threshold_q);
             (any, any)
         };
-        match (to_p, to_q) {
-            (true, true) => {
-                let owner_p = ownership.owner(p as usize);
-                self.buckets[owner_p].push((p, q, d));
-                let owner_q = ownership.owner(q as usize);
-                if owner_q != owner_p {
-                    self.buckets[owner_q].push((p, q, d));
-                }
-            }
-            (true, false) => self.buckets[ownership.owner(p as usize)].push((p, !q, d)),
-            (false, true) => self.buckets[ownership.owner(q as usize)].push((q, !p, d)),
-            (false, false) => {}
-        }
+        ownership.route(p, q, to_p, to_q, |owner, target, other| {
+            self.buckets[owner].push((target, other, d));
+        });
     }
 }
 
@@ -678,17 +1000,8 @@ fn apply_leaf_updates(graph: &mut NeighborHeap, updates: &[LeafBuckets], ownersh
     (0..ownership.n_owners).into_par_iter().for_each(|owner| {
         for producer in updates {
             for &(p, q, d) in &producer.buckets[owner] {
-                // SAFETY: only this thread writes rows it owns.
-                if q < 0 {
-                    unsafe { rows.push(p as usize, !q, d) };
-                    continue;
-                }
-                if ownership.owns(owner, p as usize) {
-                    unsafe { rows.push(p as usize, q, d) };
-                }
-                if ownership.owns(owner, q as usize) {
-                    unsafe { rows.push(q as usize, p, d) };
-                }
+                // SAFETY: route only sends local destinations to this owner.
+                unsafe { rows.push_owned(p, q, d) };
             }
         }
     });
@@ -696,14 +1009,30 @@ fn apply_leaf_updates(graph: &mut NeighborHeap, updates: &[LeafBuckets], ownersh
 
 /// Initialize the neighbor graph from RP tree leaves with the distances of
 /// `source` (all pairs of each leaf, as [`initialize_from_leaves`] does).
-pub(crate) fn initialize_from_leaves_source<S: PairSource>(
+fn initialize_from_leaves_source(
     graph: &mut NeighborHeap,
     leaves: &[Vec<i32>],
     leaf_size: usize,
-    source: &S,
+    source: &progressive::CodePairs,
     one_sided: bool,
 ) {
     let leaves = leaf_chunks(leaves, leaf_size);
+    if graph.k == 0 || graph.n_points == 0 {
+        return;
+    }
+    let (tile, direct) = (cfg!(feature = "tiled-leaves"), true);
+    #[cfg(feature = "bench-internals")]
+    let (tile, direct) = match std::env::var("RINND_CODE_LEAVES").as_deref() {
+        Ok("tile") => (true, false),
+        Ok("direct") => (false, true),
+        Ok("both") => (true, true),
+        Ok("off") => (false, false),
+        Err(_) => (tile, direct),
+        Ok(name) => panic!("unknown leaf policy {name}"),
+    };
+    if direct && leaves::direct(graph, &leaves, source, tile) {
+        return;
+    }
     let n_points = graph.n_points;
     let n_threads = rayon::current_num_threads();
     let block_size = (n_threads * 64).max(128);
@@ -731,15 +1060,12 @@ pub(crate) fn initialize_from_leaves_source<S: PairSource>(
                     if let Some(next) = mine.get(position + 1) {
                         source.prefetch_points(next);
                     }
-                    for (offset, &point) in leaf.iter().enumerate() {
-                        let point_threshold = graph_ref.max_distance(point as usize);
-                        source.distances(point, &leaf[offset + 1..], false, |_, neighbor, value| {
-                            thread_updates.emit(
-                                point, neighbor, value, point_threshold,
-                                graph_ref.max_distance(neighbor as usize), one_sided, &ownership,
-                            );
-                        });
-                    }
+                    source.leaf_pairs(leaf, tile, |point, neighbor, value| {
+                        thread_updates.emit(
+                            point, neighbor, value, graph_ref.max_distance(point as usize),
+                            graph_ref.max_distance(neighbor as usize), one_sided, &ownership,
+                        );
+                    });
                 }
             });
         apply_leaf_updates(graph, &updates, ownership);
@@ -789,6 +1115,28 @@ impl Ownership {
         }
     }
 
+    /// Write only to the owners of eligible endpoints. Each owner receives
+    /// its own target first, so application needs no ownership test. If both
+    /// heaps are local, share a record. Otherwise !other marks a single push.
+    #[inline(always)]
+    fn route(self, p: i32, q: i32, to_p: bool, to_q: bool, mut emit: impl FnMut(usize, i32, i32)) {
+        match (to_p, to_q) {
+            (true, true) => {
+                let first = self.owner(p as usize);
+                let second = self.owner(q as usize);
+                if first == second {
+                    emit(first, p, q);
+                } else {
+                    emit(first, p, !q);
+                    emit(second, q, !p);
+                }
+            }
+            (true, false) => emit(self.owner(p as usize), p, !q),
+            (false, true) => emit(self.owner(q as usize), q, !p),
+            (false, false) => {}
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn owns(&self, owner: usize, v: usize) -> bool {
         if self.striped {
@@ -821,6 +1169,18 @@ impl RawRows {
         }
     }
 
+    /// SAFETY: the record must come from [`Ownership::route`] for the
+    /// current owner, and each owner must have exclusive access to its rows.
+    #[inline(always)]
+    unsafe fn push_owned(self, target: i32, other: i32, distance: f32) -> usize {
+        let neighbor = if other < 0 { !other } else { other };
+        let mut changes = self.push(target as usize, neighbor, distance) as usize;
+        if other >= 0 {
+            changes += self.push(other as usize, target, distance) as usize;
+        }
+        changes
+    }
+
     /// SAFETY: `row` must be in bounds and written by no other thread meanwhile.
     #[inline(always)]
     unsafe fn push(self, row: usize, neighbor: i32, distance: f32) -> bool {
@@ -847,10 +1207,10 @@ struct PotentialUpdate {
 
 const UPDATE_BLOCK_SIZE: usize = 16384;
 
-// Above this, whole-vector prefetch (49 lines at d = 784) slowed generation; the hardware prefetcher suffices.
+// On x86, whole-vector prefetch above this dimension slowed generation.
 const GENERATION_PREFETCH_MAX_DIM: usize = 256;
 
-/// Prefetch every cache line of a hub's candidate vectors and their heap roots.
+/// Prefetch a hub's candidate vectors and their heap roots.
 #[inline(always)]
 fn prefetch_hub(candidates: &CandidateSets, hub: usize, data: &[f32], dim: usize, graph: &NeighborHeap) {
     #[cfg(target_arch = "x86_64")]
@@ -868,7 +1228,28 @@ fn prefetch_hub(candidates: &CandidateSets, hub: usize, data: &[f32], dim: usize
             _mm_prefetch(graph.distances.as_ptr().add(candidate as usize * graph.k) as *const i8, _MM_HINT_T0);
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    for &candidate in candidates.get_new(hub).iter().chain(candidates.get_old(hub)) {
+        if candidate < 0 {
+            continue;
+        }
+        let start = candidate as usize * dim;
+        let row = &data[start..start + dim];
+        let root = &graph.distances[candidate as usize * graph.k];
+        // Stage the next hub in L2. A hint per 128 bytes bounds the
+        // prefetch work even when a row spans many cache lines.
+        // SAFETY: PRFM is a read hint. Every address is inside the row
+        // or points to the actual heap root.
+        unsafe {
+            for offset in (0..dim).step_by(32) {
+                core::arch::asm!("prfm pldl2keep, [{addr}]",
+                    addr = in(reg) row.as_ptr().add(offset), options(nostack, preserves_flags, readonly));
+            }
+            core::arch::asm!("prfm pldl2keep, [{addr}]",
+                addr = in(reg) root, options(nostack, preserves_flags, readonly));
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = (candidates, hub, data, dim, graph);
 }
 
@@ -916,12 +1297,9 @@ fn bucket_update<Record: UpdateRecord>(
         update, row_offset, point_slot, neighbor_slot, neighbor_is_old,
     );
     buckets[point_block].push(record);
-    // A one-sided update (negative `neighbor`) only goes to `point`'s heap.
-    if update.neighbor >= 0 {
-        let neighbor_block = ownership.owner(update.neighbor as usize);
-        if point_block != neighbor_block {
-            buckets[neighbor_block].push(record);
-        }
+    let neighbor_block = ownership.owner(update.neighbor as usize);
+    if point_block != neighbor_block {
+        buckets[neighbor_block].push(record);
     }
 }
 
@@ -1007,6 +1385,17 @@ pub(crate) trait PairSource: Sync {
     /// candidate's position.
     fn distances(&self, point: i32, candidates: &[i32], skip_self: bool, apply: impl FnMut(usize, i32, f32));
 
+    /// Score a prefix of the new rows. Report original query and neighbor
+    /// slots in replay order, including whether the neighbor belongs to old
+    /// and both immutable roots. A scorer can gather roots once per hub.
+    #[inline(always)]
+    fn tiled_prefix(
+        &self, _new: &[i32], _old: &[i32], _root: impl Fn(i32) -> f32,
+        _apply: impl FnMut(usize, usize, i32, bool, f32, f32, f32),
+    ) -> usize {
+        0
+    }
+
     /// Hint that `hub`'s candidates are joined next.
     #[inline(always)]
     fn prefetch_hub(&self, _candidates: &CandidateSets, _hub: usize, _graph: &NeighborHeap) {}
@@ -1024,6 +1413,65 @@ pub(crate) struct FloatPairs<'a, D> {
 }
 
 impl<D: Distance<f32> + Sync> PairSource for FloatPairs<'_, D> {
+    fn tiled_prefix(
+        &self, new: &[i32], old: &[i32], root: impl Fn(i32) -> f32,
+        mut apply: impl FnMut(usize, usize, i32, bool, f32, f32, f32),
+    ) -> usize {
+        let Some(score) = D::JOIN_STRIP else { return 0 };
+        const WIDTH: usize = 60;
+        if !(64..=512).contains(&self.dim) || new.len() < 4 || new.len() > WIDTH || old.len() > WIDTH {
+            return 0;
+        }
+        // Compact holes once per hub, retaining the original slot numbers
+        // required by packed updates. The new-new triangle always precedes
+        // the new-old rectangle for a given query.
+        let mut slots = [0u8; 2 * WIDTH];
+        let mut rows: [&[f32]; 2 * WIDTH] = [&[]; 2 * WIDTH];
+        let mut count = 0;
+        let mut n_new = 0;
+        for (is_old, ids) in [(false, new), (true, old)] {
+            if is_old {
+                n_new = count;
+                if n_new < 2 {
+                    return 0;
+                }
+            }
+            for (slot, &id) in ids.iter().enumerate() {
+                if id >= 0 {
+                    let offset = id as usize * self.dim;
+                    slots[count] = slot as u8;
+                    rows[count] = &self.data[offset..offset + self.dim];
+                    count += 1;
+                }
+            }
+        }
+
+        let mut scores = [[0.0; 4]; 2 * WIDTH];
+        // Two or three residual rows still benefit from sharing the target
+        // loads. Leave singletons for the ordinary one-query path.
+        let end = n_new - usize::from(n_new % 4 == 1);
+        for base in (0..end).step_by(4) {
+            let queries = std::array::from_fn(|i| rows[(base + i).min(end - 1)]);
+            score(queries, &rows[base + 1..count], &mut scores[base + 1..count]);
+            // Replay in the same order as candidate_distances. Ignore
+            // scores below the diagonal and self-pairs across new and old.
+            for lane in 0..(end - base).min(4) {
+                let j = base + lane;
+                let query_slot = slots[j] as usize;
+                for col in j + 1..count {
+                    let slot = slots[col] as usize;
+                    let is_old = col >= n_new;
+                    let id = if is_old { old[slot] } else { new[slot] };
+                    if !is_old || id != new[query_slot] {
+                        apply(query_slot, slot, id, is_old, scores[col][lane], root(new[query_slot]), root(id));
+                    }
+                }
+            }
+        }
+        // The caller scores any remaining new rows using the ordinary path.
+        slots[end - 1] as usize + 1
+    }
+
     #[inline(always)]
     fn distances(&self, point: i32, candidates: &[i32], skip_self: bool, apply: impl FnMut(usize, i32, f32)) {
         candidate_distances(point, candidates, skip_self, self.data, self.dim, self.distance, apply);
@@ -1031,7 +1479,12 @@ impl<D: Distance<f32> + Sync> PairSource for FloatPairs<'_, D> {
 
     #[inline(always)]
     fn prefetch_hub(&self, candidates: &CandidateSets, hub: usize, graph: &NeighborHeap) {
-        if cfg!(feature = "generation-prefetch") && self.dim <= GENERATION_PREFETCH_MAX_DIM {
+        let supported = if cfg!(target_arch = "aarch64") {
+            D::JOIN_STRIP.is_some() && (64..=512).contains(&self.dim)
+        } else {
+            self.dim <= GENERATION_PREFETCH_MAX_DIM
+        };
+        if cfg!(feature = "generation-prefetch") && supported {
             prefetch_hub(candidates, hub, self.data, self.dim, graph);
         }
     }
@@ -1109,31 +1562,40 @@ pub(crate) fn update_iteration_source<S: PairSource>(
 ) -> (usize, f64, f64) {
     #[cfg(feature = "packed-updates")]
     if CandidateRefUpdate::supports(UPDATE_BLOCK_SIZE, candidates.max_candidates) {
-        return update_iteration_observed_source::<S, CandidateRefUpdate>(graph, candidates, source, false, |_, _| {});
+        return update_iteration_observed_source::<S, CandidateRefUpdate>(graph, candidates, source, false, |_, _, _| {});
     }
-    update_iteration_observed_source::<S, PotentialUpdate>(graph, candidates, source, false, |_, _| {})
+    update_iteration_observed_source::<S, PotentialUpdate>(graph, candidates, source, false, |_, _, _| {})
 }
 
-/// [`update_iteration_source`] that also returns the number of update records
+#[derive(Default)]
+struct UpdateLoad {
+    pairs: usize,
+    emitted: usize,
+    max_sum: usize,
+    mean_sum: f64,
+}
+
+impl UpdateLoad {
+    fn imbalance(&self) -> f64 {
+        if self.mean_sum > 0.0 { self.max_sum as f64 / self.mean_sum } else { 1.0 }
+    }
+}
+
+/// [`update_iteration_source`] that also returns pair counts, the number of update records
 /// written to destination buckets and the application load imbalance (summed
 /// over rounds, the largest owner's records over the mean owner's: 1 is
 /// perfectly balanced, the thread count fully serial), optionally sending updates only to the
 /// endpoints whose heaps can take them (`one_sided`; ignored by the packed
 /// record format).
-pub(crate) fn update_iteration_counted<S: PairSource>(
+fn update_iteration_counted<S: PairSource>(
     graph: &mut NeighborHeap,
     candidates: &CandidateSets,
     source: &S,
     one_sided: bool,
-) -> (usize, f64, f64, usize, f64) {
-    #[derive(Default)]
-    struct Load {
-        emitted: usize,
-        max_sum: usize,
-        mean_sum: f64,
-    }
-    fn count<Record>(load: &mut Load) -> impl FnMut(&[Vec<Vec<Record>>], usize) + '_ {
-        move |buckets, _| {
+) -> (usize, f64, f64, UpdateLoad) {
+    fn count<Record>(load: &mut UpdateLoad) -> impl FnMut(&[Vec<Vec<Record>>], usize, usize) + '_ {
+        move |buckets, _, pairs| {
+            load.pairs += pairs;
             let n_owners = buckets.first().map_or(0, Vec::len);
             let per_owner = (0..n_owners).map(|owner| buckets.iter().map(|producer| producer[owner].len()).sum::<usize>());
             let (total, max) = per_owner.fold((0, 0), |(total, max), records| (total + records, max.max(records)));
@@ -1142,19 +1604,18 @@ pub(crate) fn update_iteration_counted<S: PairSource>(
             load.mean_sum += total as f64 / n_owners.max(1) as f64;
         }
     }
-    let mut load = Load::default();
-    let imbalance = |load: &Load| if load.mean_sum > 0.0 { load.max_sum as f64 / load.mean_sum } else { 1.0 };
+    let mut load = UpdateLoad::default();
     #[cfg(feature = "packed-updates")]
     if CandidateRefUpdate::supports(UPDATE_BLOCK_SIZE, candidates.max_candidates) {
         let (changes, generation, application) = update_iteration_observed_source::<S, CandidateRefUpdate>(
             graph, candidates, source, one_sided, count(&mut load),
         );
-        return (changes, generation, application, load.emitted, imbalance(&load));
+        return (changes, generation, application, load);
     }
     let (changes, generation, application) = update_iteration_observed_source::<S, PotentialUpdate>(
         graph, candidates, source, one_sided, count(&mut load),
     );
-    (changes, generation, application, load.emitted, imbalance(&load))
+    (changes, generation, application, load)
 }
 
 #[allow(dead_code)]
@@ -1175,9 +1636,12 @@ fn update_iteration_observed<D: Distance<f32> + Sync, Record: UpdateRecord>(
     data: &[f32],
     dim: usize,
     distance: &D,
-    observe: impl FnMut(&[Vec<Vec<Record>>], usize),
+    mut observe: impl FnMut(&[Vec<Vec<Record>>], usize),
 ) -> (usize, f64, f64) {
-    update_iteration_observed_source::<_, Record>(graph, candidates, &FloatPairs { data, dim, distance }, false, observe)
+    update_iteration_observed_source::<_, Record>(
+        graph, candidates, &FloatPairs { data, dim, distance }, false,
+        |buckets, start, _| observe(buckets, start),
+    )
 }
 
 fn update_iteration_observed_source<S: PairSource, Record: UpdateRecord>(
@@ -1185,10 +1649,22 @@ fn update_iteration_observed_source<S: PairSource, Record: UpdateRecord>(
     candidates: &CandidateSets,
     source: &S,
     one_sided: bool,
-    mut observe: impl FnMut(&[Vec<Vec<Record>>], usize),
+    observe: impl FnMut(&[Vec<Vec<Record>>], usize, usize),
 ) -> (usize, f64, f64) {
-    let one_sided = one_sided && Record::ONE_SIDED;
     let ownership = Ownership::from_env(graph.n_points, rayon::current_num_threads());
+    #[cfg(feature = "bench-internals")]
+    if let Some(mut audit) = exposure::Audit::start(graph, candidates) {
+        priority::audit(candidates);
+        let mut observe = observe;
+        let stats = update_iteration_owned::<S, Record>(
+            graph, candidates, source, one_sided, ownership, |buckets, start, pairs| {
+                observe(buckets, start, pairs);
+                audit.observe(buckets, start, candidates, ownership);
+            },
+        );
+        audit.finish();
+        return stats;
+    }
     update_iteration_owned::<S, Record>(graph, candidates, source, one_sided, ownership, observe)
 }
 
@@ -1198,10 +1674,13 @@ fn update_iteration_owned<S: PairSource, Record: UpdateRecord>(
     source: &S,
     one_sided: bool,
     ownership: Ownership,
-    mut observe: impl FnMut(&[Vec<Vec<Record>>], usize),
+    mut observe: impl FnMut(&[Vec<Vec<Record>>], usize, usize),
 ) -> (usize, f64, f64) {
     use std::time::Instant;
 
+    // CandidateRefUpdate reconstructs the original order from slot IDs.
+    // Only the explicit format can encode a directed, owner-local record.
+    let one_sided = one_sided && Record::ONE_SIDED;
     let mut generation_seconds = 0.0;
     let mut application_seconds = 0.0;
     let n_points = graph.n_points;
@@ -1213,7 +1692,8 @@ fn update_iteration_owned<S: PairSource, Record: UpdateRecord>(
     }
 
     let rows_per_block = UPDATE_BLOCK_SIZE.min(n_points);
-    let max_updates_per_thread = ((max_candidates * max_candidates
+    let old_width = if candidates.old_indices.is_empty() { 0 } else { max_candidates };
+    let max_updates_per_thread = ((max_candidates * old_width
         + max_candidates * (max_candidates - 1) / 2)
         * rows_per_block
         / n_threads)
@@ -1260,18 +1740,53 @@ fn update_iteration_owned<S: PairSource, Record: UpdateRecord>(
 
         // Generate updates and bucket by destination vertex block
         let generation_started = Instant::now();
-        thread_buckets.par_iter_mut().enumerate().for_each(|(t, local_buckets)| {
+        let pairs = thread_buckets.par_iter_mut().enumerate().map(|(t, local_buckets)| {
             let row_start = block_start + t * rows_per_thread;
             let row_end = (row_start + rows_per_thread).min(block_end);
+            let mut pairs = 0usize;
 
             for i in row_start..row_end {
+                // Count while these lists are hot. Heaps can have holes.
+                // In sparse rounds most hubs have no work, including some
+                // with one new entry but no old partners.
+                let new_cands = candidates.get_new(i);
+                let new = new_cands.iter().filter(|&&id| id >= 0).count();
+                if new == 0 {
+                    continue;
+                }
+                let old_cands = candidates.get_old(i);
+                let old = old_cands.iter().filter(|&&id| id >= 0).count();
+                if new == 1 && old == 0 {
+                    continue;
+                }
+                pairs += new * (new - 1) / 2 + new * old;
                 if i + 1 < row_end {
                     source.prefetch_hub(candidates, i + 1, graph);
                 }
-                let new_cands = candidates.get_new(i);
-                let old_cands = candidates.get_old(i);
 
-                for j in 0..max_candidates {
+                let mut emit = |j: usize, p: i32, thresh_p: f32, slot: usize, neighbor: i32,
+                                is_old: bool, value: f32, thresh_q: f32| {
+                    if one_sided {
+                        // Roots only fall while this block is applied. An offer that
+                        // fails the strict heap test now can never pass it later.
+                        ownership.route(p, neighbor, value < thresh_p, value < thresh_q, |owner, point, neighbor| {
+                            let update = PotentialUpdate { point, neighbor, distance: value };
+                            local_buckets[owner].push(Record::encode(
+                                update, i - block_start, j, slot, is_old,
+                            ));
+                        });
+                    } else if value <= thresh_p.max(thresh_q) {
+                        let update = PotentialUpdate { point: p, neighbor, distance: value };
+                        bucket_update(local_buckets, update, i - block_start, j, slot, is_old, &ownership);
+                    }
+                };
+                let root = |id: i32| graph.max_distance(id as usize);
+                let start = source.tiled_prefix(
+                    new_cands, old_cands, root, |j, slot, neighbor, is_old, value, p_root, q_root| {
+                        emit(j, new_cands[j], p_root, slot, neighbor, is_old, value, q_root);
+                    },
+                );
+                for j in start..max_candidates {
                     let p = new_cands[j];
                     if p < 0 {
                         continue;
@@ -1280,34 +1795,20 @@ fn update_iteration_owned<S: PairSource, Record: UpdateRecord>(
                     for (neighbors, slot_base, skip_self) in
                         [(&new_cands[j + 1..], j + 1, false), (old_cands, 0, true)]
                     {
+                        if neighbors.is_empty() {
+                            continue;
+                        }
                         source.distances(p, neighbors, skip_self, |slot, neighbor, value| {
-                            let thresh_q = graph.max_distance(neighbor as usize);
-                            let update = if one_sided {
-                                // Heap thresholds only fall until the update is
-                                // applied, and heaps reject d >= threshold, so a
-                                // side failing `<` now is certain to be rejected.
-                                let to_p = value < thresh_p;
-                                let to_q = value < thresh_q;
-                                match (to_p, to_q) {
-                                    (true, true) => PotentialUpdate { point: p, neighbor, distance: value },
-                                    (true, false) => PotentialUpdate { point: p, neighbor: !neighbor, distance: value },
-                                    (false, true) => PotentialUpdate { point: neighbor, neighbor: !p, distance: value },
-                                    (false, false) => return,
-                                }
-                            } else if value <= thresh_p.max(thresh_q) {
-                                PotentialUpdate { point: p, neighbor, distance: value }
-                            } else {
-                                return;
-                            };
-                            bucket_update(local_buckets, update, i - block_start, j, slot_base + slot, skip_self, &ownership);
+                            emit(j, p, thresh_p, slot_base + slot, neighbor, skip_self, value, root(neighbor));
                         });
                     }
                 }
             }
-        });
+            pairs
+        }).sum::<usize>();
 
         generation_seconds += generation_started.elapsed().as_secs_f64();
-        observe(&thread_buckets, block_start);
+        observe(&thread_buckets, block_start, pairs);
 
         // Apply updates - each thread only reads buckets destined for the vertices it owns
         let thread_buckets_apply = &thread_buckets;
@@ -1319,15 +1820,21 @@ fn update_iteration_owned<S: PairSource, Record: UpdateRecord>(
             .map(|owner| {
                 let mut local_changes = 0usize;
                 for producer in thread_buckets_apply {
-                    for update in &producer[owner] {
-                        let update = update.decode(candidates, block_start);
-                        let two_sided = update.neighbor >= 0;
-                        let other = if two_sided { update.neighbor } else { !update.neighbor };
-                        let sides = [(update.point as usize, other), (other as usize, update.point)];
-                        for &(point, neighbor) in &sides[..1 + two_sided as usize] {
-                            // SAFETY: only this thread writes rows it owns.
-                            if ownership.owns(owner, point) && unsafe { rows.push(point, neighbor, update.distance) } {
-                                local_changes += 1;
+                    for record in &producer[owner] {
+                        let update = record.decode(candidates, block_start);
+                        let (p, q, d) = (update.point, update.neighbor, update.distance);
+                        if one_sided {
+                            // SAFETY: only explicit records from route reach this path.
+                            // Each owner writes its own rows in original producer order.
+                            local_changes += unsafe { rows.push_owned(p, q, d) };
+                        } else {
+                            // A two-sided record may also name a different owner's row.
+                            // SAFETY: only this thread writes the rows it owns.
+                            if ownership.owns(owner, p as usize) {
+                                local_changes += unsafe { rows.push(p as usize, q, d) } as usize;
+                            }
+                            if ownership.owns(owner, q as usize) {
+                                local_changes += unsafe { rows.push(q as usize, p, d) } as usize;
                             }
                         }
                     }
@@ -1428,6 +1935,64 @@ pub mod benchmark {
 mod tests {
     use super::*;
     use crate::distance::SquaredEuclidean;
+
+    #[test]
+    fn exact_join_preserves_distances_and_slot_order() {
+        use crate::distance::{AlternativeDot, DirectNormalizedCosine};
+
+        fn check<D: Distance<f32>>(metric: D) {
+            for dim in [63, 64, 65, 127, 129, 200, 384, 511, 512, 513] {
+                let data: Vec<f32> = (0..67 * dim)
+                    .map(|i| ((i * 37 % 997) as f32 - 498.0) * 0.0007)
+                    .collect();
+                let pairs = FloatPairs { data: &data, dim, distance: &metric };
+                for (width, filled) in [
+                    (3, 3), (4, 4), (12, 0), (15, 1), (16, 2), (16, 3), (23, 4),
+                    (30, 5), (30, 6), (30, 7), (30, 30), (60, 55), (60, 60), (61, 61),
+                ] {
+                    let mut new = vec![-1; width];
+                    for i in 0..filled {
+                        new[(i * 7 + 3) % width] = i as i32;
+                    }
+                    // Include holes as well as entries already in the new list.
+                    let old: Vec<i32> = (0..width)
+                        .map(|i| if i % 5 == 3 { -1 } else { (i * 13 % 67) as i32 })
+                        .collect();
+                    for old in [old.as_slice(), &[]] {
+                        let mut got = Vec::new();
+                        let start = pairs.tiled_prefix(&new, old, |id| id as f32, |j, slot, id, is_old, score, a, b| {
+                            assert_eq!((a, b), (new[j] as f32, id as f32));
+                            got.push((j, slot, id, is_old, score.to_bits()));
+                        });
+                        if D::JOIN_STRIP.is_some() && (64..=512).contains(&dim)
+                            && (4..=60).contains(&width) && filled >= 4
+                        {
+                            assert!(start > 0);
+                        }
+                        let mut expected = Vec::new();
+                        for (j, &p) in new.iter().enumerate().take(start) {
+                            if p < 0 {
+                                continue;
+                            }
+                            let row = |id: i32| &data[id as usize * dim..(id as usize + 1) * dim];
+                            for (is_old, ids, first) in [(false, new.as_slice(), j + 1), (true, old, 0)] {
+                                for (slot, &q) in ids.iter().enumerate().skip(first) {
+                                    if q >= 0 && !(is_old && p == q) {
+                                        let score = metric.distance(row(p), row(q));
+                                        expected.push((j, slot, q, is_old, score.to_bits()));
+                                    }
+                                }
+                            }
+                        }
+                        assert_eq!(got, expected, "{} d={dim} n={filled}", metric.name());
+                    }
+                }
+            }
+        }
+        check(SquaredEuclidean);
+        check(DirectNormalizedCosine);
+        check(AlternativeDot);
+    }
 
     #[test]
     fn packed_update_layout_and_limits() {
@@ -1583,6 +2148,16 @@ mod tests {
                     ).0;
                     assert_eq!(changes, expected_changes);
                     assert_same_heap(&wide, &expected);
+                    let mut directed = initial.clone();
+                    let mut pairs = 0;
+                    let changes = update_iteration_observed_source::<_, PotentialUpdate>(
+                        &mut directed, &candidates,
+                        &FloatPairs { data: &data, dim: dimension, distance: &SquaredEuclidean },
+                        true, |_, _, count| pairs += count,
+                    ).0;
+                    assert_eq!(pairs, candidates.join_pairs());
+                    assert_eq!(changes, expected_changes);
+                    assert_same_heap(&directed, &expected);
                     if CandidateRefUpdate::supports(UPDATE_BLOCK_SIZE, width) {
                         let mut packed = initial.clone();
                         let changes = update_iteration_with::<_, CandidateRefUpdate>(
@@ -1730,8 +2305,37 @@ mod tests {
             .collect()
     }
 
-    // Packed update records are always two-sided.
-    #[cfg(not(feature = "packed-updates"))]
+    #[test]
+    fn directed_records_reach_each_eligible_row_once() {
+        for striped in [false, true] {
+            for threads in [1, 3, 8] {
+                let owners = Ownership::new(257, threads, striped);
+                for (p, q) in [(0, 1), (1, 0), (0, 256), (256, 0), (63, 64)] {
+                    for (to_p, to_q) in [(false, false), (true, false), (false, true), (true, true)] {
+                        let mut graph = NeighborHeap::new(257, 1);
+                        let rows = RawRows::new(&mut graph);
+                        let mut records = 0;
+                        let mut changes = 0;
+                        owners.route(p, q, to_p, to_q, |owner, target, other| {
+                            records += 1;
+                            assert!(owners.owns(owner, target as usize));
+                            if other >= 0 {
+                                assert!(owners.owns(owner, other as usize));
+                            }
+                            // SAFETY: this is the only writer and route uses valid point IDs.
+                            changes += unsafe { rows.push_owned(target, other, 1.0) };
+                        });
+                        let shared = owners.owner(p as usize) == owners.owner(q as usize);
+                        assert_eq!(changes, to_p as usize + to_q as usize);
+                        assert_eq!(records, changes - (shared && to_p && to_q) as usize);
+                        assert_eq!(graph.indices[p as usize], if to_p { q } else { -1 });
+                        assert_eq!(graph.indices[q as usize], if to_q { p } else { -1 });
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn one_sided_updates_preserve_graph() {
         let (n, dim, k) = (1500, 8, 12);
@@ -1756,15 +2360,20 @@ mod tests {
                     let candidates = CandidateSets::build_from_graph(&mut two_sided, k, &mut FastRng::new(seed));
                     let same = CandidateSets::build_from_graph(&mut one_sided, k, &mut FastRng::new(seed));
                     assert_eq!(candidates.new_indices, same.new_indices);
-                    let (changes, _, _, emitted, _) = update_iteration_counted(&mut two_sided, &candidates, &pairs, false);
-                    let (one_changes, _, _, one_emitted, _) = update_iteration_counted(&mut one_sided, &candidates, &pairs, true);
+                    let (changes, _, _, load) = update_iteration_counted(&mut two_sided, &candidates, &pairs, false);
+                    let (one_changes, _, _, directed) = update_iteration_counted(&mut one_sided, &candidates, &pairs, true);
+                    assert_eq!(load.pairs, candidates.join_pairs());
+                    assert_eq!(load.pairs, directed.pairs);
                     assert_eq!(two_sided.indices, one_sided.indices);
                     assert_eq!(two_sided.distances, one_sided.distances);
                     assert_eq!(two_sided.flags, one_sided.flags);
                     assert_eq!(changes, one_changes);
-                    assert!(one_emitted <= emitted);
-                    if changes > 0 {
-                        assert!(one_emitted < emitted);
+                    assert!(directed.emitted <= load.emitted);
+                    // Packed records reconstruct both endpoints from candidate slots.
+                    if cfg!(feature = "packed-updates") {
+                        assert_eq!(directed.emitted, load.emitted);
+                    } else if changes > 0 {
+                        assert!(directed.emitted < load.emitted);
                     }
                 }
             });
@@ -1775,7 +2384,7 @@ mod tests {
     fn one_sided_updates_preserve_built_graphs() {
         let (n, dim, k) = (1500, 48, 10);
         let data = random_data(n, dim, 31);
-        for progressive in [ProgressiveBuild::Never, ProgressiveBuild::Always] {
+        for progressive in [ProgressiveBuild::Never, ProgressiveBuild::Always, ProgressiveBuild::Sq4] {
             for threads in [1, 4] {
                 rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
                     let build = |one_sided_updates| {
@@ -1787,7 +2396,7 @@ mod tests {
                         (graph, stats.approximate_iterations)
                     };
                     let ((two, approx), (one, _)) = (build(false), build(true));
-                    assert_eq!(approx > 0, matches!(progressive, ProgressiveBuild::Always));
+                    assert_eq!(approx > 0, progressive != ProgressiveBuild::Never);
                     assert_eq!(two.indices, one.indices);
                     assert_eq!(two.distances, one.distances);
                     assert_eq!(two.flags, one.flags);
@@ -1867,7 +2476,7 @@ mod tests {
                     for ((graph, ownership), changes) in graphs.iter_mut().zip(owners).zip(&mut changes) {
                         let candidates = CandidateSets::build_from_graph(graph, k, &mut FastRng::new(seed));
                         *changes = update_iteration_owned::<_, PotentialUpdate>(
-                            graph, &candidates, &pairs, true, ownership, |_, _| {},
+                            graph, &candidates, &pairs, true, ownership, |_, _, _| {},
                         ).0;
                     }
                     assert_eq!(changes[0], changes[1]);

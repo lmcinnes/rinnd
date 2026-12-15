@@ -337,8 +337,12 @@ These modes support Euclidean distances, normalized cosine and the augmented
 Euclidean space of MIPS indexes. The breadth-first forest of a progressive
 build reuses its codes for splits, as pynndescent's does; float32 builds split
 the data. No build runs progressively above 65,793 features, where the codes'
-integer dot products could overflow (pynndescent's `MAX_CODE_BYTES`). For
-datasets with at most `k + 1` points, construction skips the progressive stage.
+integer dot products could overflow (pynndescent's `MAX_CODE_BYTES`). As in
+pynndescent, a forest that splits no codes is built from 1024 features up
+(Euclidean metrics and normalized cosine, unless `progressive_build=False`) on
+a 128-feature Gaussian projection of the data, with 1.5 times the trees; by
+default that is data wider than 65,793 features. For datasets with at most
+`k + 1` points, construction skips the progressive stage.
 
 For **graph-only** progressive builds below 512 features with at least
 three iterations, the sampler gives new candidates one chance in each

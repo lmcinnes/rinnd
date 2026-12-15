@@ -32,6 +32,7 @@ use crate::distance::Distance;
 use crate::heap::NeighborHeap;
 use crate::rng::FastRng;
 use crate::tree::build_rp_leaf_forest;
+use crate::tree::projection;
 #[cfg(not(feature = "hybrid-forest"))]
 use crate::tree::build_breadth_first_leaf_forest;
 #[cfg(feature = "hybrid-forest")]
@@ -290,9 +291,21 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
     #[cfg(feature = "bench-internals")]
     let rp_trees = rp_trees.checked_sub(emeans::option("RINND_EMEANS_TREES", 0))
         .expect("more e-means partitions than trees");
+    // pynndescent builds the forest of wide data on a random projection, with
+    // more trees, unless the forest splits a progressive build's codes.
+    let splits_codes = params.code_trees && codes.is_some();
+    let projected = projection::projects(params.progressive, distance.build_code_kind().is_some(), dim, splits_codes)
+        .then(|| projection::project_for_trees(data, n_points, dim, rng.next_u64()));
+    let (tree_data, tree_dim, n_trees) = match &projected {
+        Some(projected) => (&projected[..], projection::TREE_DIMENSION, projection::projected_trees(rp_trees)),
+        None => (data, dim, rp_trees),
+    };
 
     if params.verbose {
-        println!("Building RP forest with {} trees...", params.n_trees);
+        match projected {
+            Some(_) => println!("Building RP forest with {n_trees} trees on a {tree_dim}-feature projection..."),
+            None => println!("Building RP forest with {n_trees} trees..."),
+        }
     }
 
     // A progressive build's forest splits its codes, as pynndescent's
@@ -328,23 +341,23 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
     } else if let Some(batch_width) = breadth_first_batch_width {
         #[cfg(feature = "hybrid-forest")]
         let leaves = build_hybrid_leaf_forest(
-            data,
+            tree_data,
             n_points,
-            dim,
-            rp_trees,
+            tree_dim,
+            n_trees,
             params.leaf_size,
             rng,
             params.angular,
             params.max_depth,
             batch_width,
-            local_points_for(dim),
+            local_points_for(tree_dim),
         );
         #[cfg(not(feature = "hybrid-forest"))]
         let leaves = build_breadth_first_leaf_forest(
-            data,
+            tree_data,
             n_points,
-            dim,
-            rp_trees,
+            tree_dim,
+            n_trees,
             params.leaf_size,
             rng,
             params.angular,
@@ -354,10 +367,10 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         leaves
     } else {
         build_rp_leaf_forest(
-            data,
+            tree_data,
             n_points,
-            dim,
-            rp_trees,
+            tree_dim,
+            n_trees,
             params.leaf_size,
             rng,
             params.angular,
@@ -378,6 +391,7 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         leaves
     };
 
+    drop(projected);
     let t_forest = t_forest_start.elapsed();
 
     let mut candidate_seconds = Vec::with_capacity(params.n_iters);

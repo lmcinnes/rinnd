@@ -1682,6 +1682,36 @@ mod tests {
     }
 
     #[test]
+    fn projected_forest_builds_an_accurate_graph() {
+        // From TREE_PROJECTION_MIN_DIMENSION features, a forest that does not
+        // split codes is built on a 128-feature projection, as pynndescent's.
+        let (n, dim, k) = (1500, crate::tree::projection::TREE_PROJECTION_MIN_DIMENSION, 10);
+        let mut rng = FastRng::new(43);
+        let centres: Vec<f32> = (0..15 * dim).map(|_| rng.next_float() * 4.0 - 2.0).collect();
+        let mut data = Vec::with_capacity(n * dim);
+        for _ in 0..n {
+            let centre = rng.next_index(15);
+            data.extend((0..dim).map(|t| centres[centre * dim + t] + rng.next_float() - 0.5));
+        }
+        let graph = NNDescentBuilder::new(&data, n, dim)
+            .n_neighbors(k)
+            .random_seed(3)
+            .code_trees(false)
+            .build_graph_with_distance(SquaredEuclidean, None)
+            .graph;
+        let row = |i: usize| &data[i * dim..(i + 1) * dim];
+        let mut hits = 0;
+        for point in (0..n).step_by(15) {
+            let mut exact: Vec<(f32, usize)> =
+                (0..n).filter(|&q| q != point).map(|q| (SquaredEuclidean.distance(row(point), row(q)), q)).collect();
+            exact.sort_by(|a, b| a.0.total_cmp(&b.0));
+            hits += exact[..k].iter().filter(|&&(_, q)| graph.indices[point * k..(point + 1) * k].contains(&(q as i32))).count();
+        }
+        let recall = hits as f64 / (n.div_ceil(15) * k) as f64;
+        assert!(recall > 0.95, "{recall}");
+    }
+
+    #[test]
     fn only_progressive_builds_split_codes() {
         // As pynndescent's tree_codes="auto": a build without a progressive
         // phase splits the data whatever code_trees says.

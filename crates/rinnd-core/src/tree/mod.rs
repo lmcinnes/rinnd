@@ -8,6 +8,7 @@ mod hybrid_forest;
 mod builder;
 mod flat_tree;
 mod hub_tree;
+pub(crate) mod projection;
 
 #[cfg(not(feature = "hybrid-forest"))]
 pub(crate) use breadth_first::build_breadth_first_leaf_forest;

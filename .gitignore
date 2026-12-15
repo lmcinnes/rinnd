@@ -29,3 +29,4 @@ ann-benchmarks/
 /benchmarks/results/
 # Sphinx docs
 docs/_build/
+docs/_data/

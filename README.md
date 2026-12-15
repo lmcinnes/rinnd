@@ -4,419 +4,190 @@
 
 # RINND
 
-A high-performance Rust implementation of the [NN-Descent](https://dl.acm.org/doi/10.1145/1963405.1963487) algorithm for approximate k-nearest neighbor graph construction and search.
-This is an AI enabled port and optimization of [PyNNDescent](https://github.com/lmcinnes/pynndescent) designed to take advantage of the benefits that a rust compiled backend can offer.
+RINND (Rust Implementation of Nearest Neighbor Descent) is a library for fast
+approximate nearest neighbor search, written in Rust with a Python interface. It
+provides an implementation of Nearest Neighbor Descent for k-neighbor-graph
+construction and approximate nearest neighbor search, as per the paper:
 
-## Crate Structure
+Dong, Wei, Charikar Moses, and Kai Li.
+*"Efficient k-nearest neighbor graph construction for generic similarity
+measures."*
+Proceedings of the 20th international conference on World wide web. ACM, 2011.
 
-```
-rinnd/
-├── crates/
-│   ├── rinnd-core/         # Core algorithm library
-│   │   ├── src/
-│   │   │   ├── distance/   # 30+ distance metrics with SIMD acceleration
-│   │   │   ├── heap/       # Neighbor and candidate heaps
-│   │   │   ├── graph/      # k-NN graph and CSR search graph
-│   │   │   ├── tree/       # Random projection trees
-│   │   │   ├── nndescent/  # NN-Descent algorithm
-│   │   │   └── search/     # Greedy graph search
-│   │   └── benches/        # Criterion benchmarks
-│   ├── rinnd-simd/         # SIMD distance kernels (AVX2, AVX-512)
-│   └── rinnd/              # Python bindings (PyO3 + maturin)
-```
+RINND is an AI enabled port and optimization of
+[PyNNDescent](https://github.com/lmcinnes/pynndescent), designed to take
+advantage of the benefits that a compiled Rust backend can offer. Like
+PyNNDescent it initializes the graph with random projection trees, and
+diversifies it for searching, pruning the longest edges of triangles in the
+graph. It adds quantized searches with 8-bit and 4-bit codes, progressive builds
+that use 8-bit codes for the early stages of high dimensional builds, and
+indexes that adapt to a sample of the queries they will see.
 
-## Features
+## Why use RINND?
 
-- **Fast k-NN graph construction** via NN-Descent with random projection tree initialization
-- **30+ distance metrics**: Euclidean, Cosine, Inner Product, Manhattan, Chebyshev, Minkowski, Canberra, Bray-Curtis, Hamming, Jaccard, Dice, Correlation, Hellinger, Jensen-Shannon, and many more
-- **SIMD acceleration**: AVX2+FMA for Euclidean, Cosine, Inner Product, and Manhattan distances
-- **Parallel execution**: Multi-threaded via Rayon
-- **Python bindings**: Drop-in use from Python via PyO3/maturin
-- **Graph diversification and pruning** for improved recall
+RINND provides fast approximate nearest neighbor queries. On modern embedding
+datasets from the [VIBE](https://github.com/vector-index-bench/vibe) benchmark it
+answers several times as many queries per second as PyNNDescent at the same
+accuracy, and builds indexes in about the same time:
 
-## Building
+<p align="center">
+  <img src="docs/images/performance_queries.png" width="800" alt="Queries per second against recall for RINND and PyNNDescent on four VIBE datasets">
+</p>
 
-```bash
-# Build all crates (release mode recommended)
-cargo build --release
+It is compiled ahead of time, with hand-tuned SIMD distance computations (AVX2
+and AVX-512, chosen at run time), so there is no waiting for code to compile. It
+supports a wide variety of distance metrics:
 
-# Run tests
-cargo test --release
+**Minkowski style metrics**
 
-# Run benchmarks
-cargo bench --release
+- euclidean
+- sqeuclidean
+- manhattan
+- chebyshev
 
-# Time single-query search on a raw dataset dump (see the example's documentation)
-cargo run --release -p rinnd-core --example search_bench -- <dump dir> nn=30 quant=sq8 cpu=2
-```
+**Miscellaneous spatial metrics**
 
-### Default Optimizations
+- canberra
+- braycurtis
 
-Default Rust and Python builds enable `batched-euclidean`, `batched-angular`,
-`compact-candidates`, `batched-leaves`, `candidate-membership`,
-`candidate-workspace`, `active-candidates`, `hybrid-forest`, `tiled-leaves`, and `generation-prefetch`. These enable distance batching, compact reverse-candidate
-storage, batched leaf initialization, vectorizable duplicate checks, candidate
-array reuse with worker-side update-bucket allocation, old-candidate lists built
-only for vertices with new candidates, a cache-local finish for graph-only RP
-forests, register-tiled leaf initialization, and candidate-vector prefetch during
-update generation. Unsupported SIMD platforms
-retain the existing distance fallbacks. The minimum supported Rust version is 1.89
-(stable AVX-512 target features).
+**Angular and correlation metrics**
 
-To disable all ten optimizations for a core-only build:
+- cosine
+- dot
+- inner_product
+- mips (maximum inner product search on unnormalized data)
+- correlation
+- tsss
+- true_angular
 
-```bash
-cargo build -p rinnd-core --release --no-default-features --features std,rayon
-```
+**Probability metrics**
 
-Rust dependencies can use `default-features = false, features = ["std", "rayon"]`
-and add individual optimization features as needed. Cargo features are additive;
-another dependency enabling core defaults will re-enable the optimizations.
-For Python:
+- hellinger
+- jensen_shannon
+- symmetric_kl
 
-```bash
-maturin build --release -m crates/rinnd/Cargo.toml --no-default-features
-```
+**Metrics for binary data**
 
-The installed wheel determines the features; there is no runtime toggle.
-See [benchmark notes](benchmarks/README.md)
-for the measurements and remaining confirmation limitations.
+- hamming
+- jaccard
+- dice
+- matching
+- russellrao
+- kulsinski
+- rogerstanimoto
+- sokalmichener
+- sokalsneath
+- yule
 
-### Experimental Packed Updates
+## How to use RINND
 
-The opt-in `packed-updates` feature stores NN-descent iteration updates in eight
-bytes instead of twelve. It encodes a 14-bit source-row offset, two 6-bit candidate
-slots, a new/old-list bit, and the original 32-bit distance. Global IDs and public
-distances are unchanged; candidate widths above 64 use the unpacked fallback.
-Leaf initialization is unchanged. This reduces update-buffer payload by one third,
-not total index memory, and the extra candidate lookups can make updates slower.
-It is not enabled by default.
+RINND aims to have a very simple interface. In practice there are only two
+operations: index construction, and querying an index for nearest neighbors.
 
-```bash
-cargo build -p rinnd-core --release --features packed-updates
-maturin build --release -m crates/rinnd/Cargo.toml --features packed-updates
-```
-
-The existing heap benchmark can compare both formats in the same binary:
-
-```bash
-cargo bench -p rinnd-core --bench heap --features bench-internals -- update_replay
-```
-
-Direct packing and its buffer-tuning experiment were removed on 2026-10-02:
-the roughly 1% best-case gain was inconsistent and sometimes increased memory use.
-All builds use fixed 16,384-row source blocks. Candidate-reference packing above
-remains opt-in. Historical
-[direct-packing results](benchmarks/README.md#direct-packing-and-buffer-size-2026-10-01)
-are retained.
-
-### FP16 Experiments (Removed)
-
-The experimental FP16 update and vector-storage features were removed on 2026-10-02.
-Full-corpus screening found no delivery speedup and recall losses above the 0.001
-allowance at some endpoints. The historical
-[FP16 results](benchmarks/README.md#fp16-construction-screen-2026-10-01) are retained.
-
-### Candidate Membership
-
-The default-enabled `candidate-membership` feature uses a vectorizable integer equality
-reduction for candidate-heap duplicate checks at widths of 16 or more, retaining
-the scalar early-exit scan below that. Candidate insertion order, heap priorities,
-RNG consumption and FP32 distances are unchanged. No update packing is enabled.
-
-Independent full-corpus paired screening found 1.030x graph-delivery speedup for GloVe k30 and
-1.017x for NYTimes k30, with exact graph outputs. Degree-15 and image delivery were
-near neutral. All builds expose
-per-iteration candidate subphase timings in `build_stats["candidate_phases"]`;
-these are components of `candidate_seconds`, not additional build time.
-See the [candidate results](benchmarks/README.md#candidate-profiling-and-membership-2026-10-01)
-for phase attribution, variability and reproduction commands.
-
-### Candidate Workspace
-
-The default-enabled `candidate-workspace` feature reuses the four candidate
-index/priority arrays across NN-descent iterations. Arrays are reset before each
-build; reverse-edge buckets are still released each iteration. Candidate order,
-flags, RNG state and FP32 graph distances are unchanged.
-
-Initial independent screening found roughly 1-2% delivery improvements on GloVe and
-NYTimes, but mixed image results, including a 2% slowdown on Fashion-MNIST k15.
-Priority arrays remain live during updates, so lower allocation cost does not imply
-lower memory use. Final workspace destruction is included in the last candidate
-release phase and in complete delivery time.
-See the [workspace results](benchmarks/README.md#candidate-workspace-reuse-2026-10-01).
-
-The initial combination of `candidate-membership,candidate-workspace` gave 1.046x paired
-graph-delivery speedup on GloVe k30 and 1.037x on NYTimes k30 in the combined
-full-corpus screen, with exact graph outputs. That initial screen found a
-Fashion-MNIST k15 regression (0.972x median paired ratio).
-See the [combined results](benchmarks/README.md#combined-candidate-features-2026-10-02)
-for timing ranges, memory costs and reproduction commands. `candidate-combined`
-is only a benchmark-runner option, not a Cargo feature.
-
-The subsequent [Fashion-MNIST investigation](benchmarks/README.md#fashion-mnist-allocation-regression-2026-10-02)
-localized the extra time to update-bucket allocation. With `candidate-workspace`,
-these buckets are now allocated on Rayon workers, preserving producer order.
-Direct before/after k15 delivery improved from 0.928 to 0.903 seconds with exact
-outputs; peak RSS fell from 391 to 372 MB on this host. Both features, including
-this fix, were promoted to defaults on 2026-10-02. Full graph indices and distance
-bits remained identical in the tested builds, so graph quality was unchanged.
-Timing varies and some workloads use slightly more peak memory; this is not a
-universal speed or memory guarantee. Candidate-reference packing remains opt-in.
-
-### Active Candidates
-
-The default-enabled `active-candidates` feature builds new-candidate lists first, then
-replays each worker's RNG stream to build old-candidate lists only for vertices that
-have at least one new candidate. The local join never reads the old list of a vertex
-without new candidates, and every active vertex receives the same push sequence as
-before, so graph indices, distance bits, flags and RNG state are unchanged. It applies
-to the parallel candidate build (at least 256 points and more than one thread).
-`build_stats["candidate_active_vertices"]` reports the active count per iteration
-(zero when the feature is disabled or the sequential build is used). With
-`candidate-workspace`, each iteration resets only the rows that were active in the
-previous one, since no other rows are written.
-
-The full-corpus paired profile (four datasets, k15/k30, three seeds, three repeats)
-found identical graphs and update counts in all 72 measured pairs, with median
-graph-delivery speedups of 1.07-1.08x on GloVe, 1.065-1.067x on NYTimes and
-1.01-1.02x on the image datasets, and lower peak RSS at every endpoint. See the
-[active-candidate results](benchmarks/README.md#active-set-candidates-2026-10-14).
-
-### Hybrid Forest
-
-The default-enabled `hybrid-forest` feature replaces the breadth-first RP forest used
-by graph-only builds. It runs breadth-first levels while nodes are large, then
-gathers each node of at most 4 MiB of vectors into a contiguous buffer and finishes
-its subtree locally. Seeds, splits, the dot-product kernel, tie rule and partition
-match the breadth-first builder, and leaves are emitted in the same order, so leaves
-and graphs are identical. Index builds use the same forest (it only provides leaves).
-
-The full-corpus paired profile found identical graphs in all measured pairs and
-forest time 10-35% lower; see the
-[hybrid forest results](benchmarks/README.md#hybrid-forest-2026-10-15). The opt-in
-`blocked-candidates` feature (hash-priority, cache-blocked candidate construction)
-is experimental: it changes the sampled candidates and replaces the active-set build.
-
-### Tiled Leaves
-
-The default-enabled `tiled-leaves` feature computes each leaf's pairwise distances
-with register-tiled kernels: 6x4 tiles on CPUs with AVX-512F/VL (for the extra
-vector registers; arithmetic stays 256-bit) and 2x4 AVX2 tiles otherwise. Each pair
-keeps the accumulator layout, reduction order and scalar tail of the single-pair
-kernel, and updates are emitted in the original pair order, so graphs are identical.
-It covers squared Euclidean (all dimensions) and the normalized-dot cosine
-distances at dimension 128 or more; other cases use the previous path.
-
-The full-corpus paired profile found identical graphs in all measured pairs, leaf
-initialization 1.15-1.36x faster, and graph delivery 1.06-1.07x faster on the image
-datasets and 1.02-1.03x on NYTimes; GloVe (d = 100, below the cosine threshold)
-was unchanged. See the
-[tiled leaf results](benchmarks/README.md#tiled-leaf-initialization-2026-10-15).
-
-### Generation Prefetch
-
-The default-enabled `generation-prefetch` feature prefetches every cache line of the
-next hub's candidate vectors, plus their heap-root distances, while update
-generation processes the current hub. It applies only to vectors of at most 256
-dimensions: at 784 dimensions the prefetch traffic slowed generation by about 3%,
-and the hardware prefetcher already handles long vectors. Outputs are unchanged.
-
-The full-corpus paired profile found identical graphs in all measured pairs and
-graph delivery 1.05-1.08x faster on GloVe and about 1.01x on NYTimes; the image
-datasets are unaffected. See the
-[generation prefetch results](benchmarks/README.md#generation-prefetch-2026-10-16).
-
-Query seeding from RP-tree leaves uses the same batched 1x4 distance kernels as
-graph traversal when the batched distance features are enabled, with unchanged
-results (query QPS 1.00-1.04x on GloVe and Fashion-MNIST, neutral on NYTimes).
-
-## Python Bindings
-
-### Install
-
-```bash
-# Requires maturin: pip install maturin
-maturin develop --release -m crates/rinnd/Cargo.toml
-```
-
-### Usage
+To build a new search index on some training data `data` (a numpy array of
+`float32`) you can do something like
 
 ```python
-import numpy as np
-import rinnd
-
-# Check whether a named distance is supported
-assert "euclidean" in rinnd.named_distances
-
-# Build index
-data = np.random.rand(10000, 128).astype(np.float32)
-index = rinnd.RINND(data, metric="euclidean", n_neighbors=15)
-
-# Get the k-NN graph
-indices, distances = index.neighbor_graph
-
-# Query new points
-query = np.random.rand(100, 128).astype(np.float32)
-indices, distances = index.query(query, k=10)
-
-# Check SIMD support
-print(rinnd.simd_info())
+from rinnd import RINND
+index = RINND(data)
 ```
 
-Pass `n_jobs=-1` to use all logical cores available to the process, or a
-positive integer to give an index its own pool with exactly that many worker
-threads:
+To search the index for the 15 nearest neighbors of a test data set
+`query_data` you can do something like
 
 ```python
-index = rinnd.RINND(data, n_neighbors=15, n_jobs=4)
+indices, distances = index.query(query_data, k=15)
 ```
 
-An explicit `n_jobs` setting applies to index construction, lazy preparation,
-and queries. Omitting `n_jobs`, or passing `None`, preserves the existing Rayon
-global-pool behavior, including `RAYON_NUM_THREADS`. Values of `0` and values
-less than `-1` are rejected.
+and that is pretty much all there is to it. If all you need is the approximate
+k-nearest neighbor graph of the data itself, it is available as
+`index.neighbor_graph`, and `RINND(data, graph_only=True)` builds just the graph.
 
-Construction produces the k-NN graph without building query-only structures.
-Accessing `neighbor_graph` does not trigger that extra work. Call
-`index.prepare()` explicitly when query latency must not include preparation;
-otherwise the first query prepares the index automatically. Quantized index
-modes currently prepare eagerly because encoding depends on the final physical
-layout.
-
-For cosine data that is already row-normalized, set `input_normalized=True` to
-avoid repeating normalization:
+For faster searches, build the index with quantization:
 
 ```python
-index = rinnd.RINND(
-    normalized_data,
-    metric="cosine",
-    normalize=True,
-    input_normalized=True,
-    n_neighbors=15,
-)
+index = RINND(data, quantization="sq4")
+indices, distances = index.query_quantized(query_data, k=15, candidate_width=60, rerank_width=60)
 ```
 
-RINND still normalizes query vectors when `normalize=True`. The input array is
-copied into Rust-owned memory because retaining borrowed NumPy memory after the
-constructor returns would be unsafe.
-
-To construct and retain only the k-NN graph, use `graph_only=True`:
+If the queries come from a different distribution than the data (text queries
+against image embeddings, for example) and you have a sample of them, along with
+the indices of their nearest neighbors in `data`, the index can adapt to them:
 
 ```python
-index = rinnd.RINND(data, n_neighbors=15, graph_only=True)
-indices, distances = index.neighbor_graph
+index = RINND(data, query_sample=sample_queries, query_neighbors=sample_neighbors)
 ```
 
-Graph-only construction borrows a C-contiguous input array synchronously when
-no normalization is needed, then retains only the graph arrays. It does not
-retain the input data or query structures, so `query()`, `prepare()`,
-`search_graph`, and search-tree export are disabled. `storage_info()` reports
-`graph_only=True`, graph allocation bytes, and zero retained FP32 data bytes.
-Graph-only indexes use breadth-first RP forest construction with a tree batch
-width of 6 by default. Set `tree_build_strategy="depth_first"` to use the
-legacy builder, or set `tree_batch_width` to tune breadth-first batching.
-Search-capable indexes use the same breadth-first forest by default, so their
-k-NN graph matches the graph-only build for the same parameters; searches start
-from a tree built from that graph (see [Search trees](#search-trees)).
+You can find much more in the [documentation](docs/), including tutorials on
+distances, building k-nearest neighbor graphs, quantization and
+out-of-distribution queries, and a guide for those coming from PyNNDescent.
 
-### Progressive builds
+## Installing
 
-On wide data most of a build goes into distances in the RP-tree leaf join and
-the first NN-descent iterations, which only need to find roughly the right
-neighbours. From 512 features up (euclidean metrics, and `metric="cosine"` with
-`normalize=True`), those phases run on 8-bit codes scored with integer dot
-products (AVX-512 VNNI where available), with heaps 1.25 times wider; then
-every candidate is re-scored exactly and NN-descent finishes with float32
-distances, so the graph holds exact distances. `progressive_build=False`
-keeps every distance exact, and `True` applies it at any width. From 128
-features up, the breadth-first forest also splits 8-bit codes (only its
-leaves are needed), in every build with such a metric. `build_stats` reports
-`code_seconds`, `approximate_iterations` and `rescore_seconds`.
+RINND requires Python 3.11 or later and numpy. The easiest way to install it is
+via pip:
 
-### Quantized search
-
-With `quantization="sq8"` or `"sq4"` (euclidean metrics, and `metric="cosine"`
-with `normalize=True`), searches run over per-feature affine 8-bit or 4-bit
-codes, scored with integer dot products (AVX-512 VNNI where available), and
-the best candidates are reranked with exact distances. `rerank_precision="float16"`
-reranks from a float16 copy of the data. Each 4-bit feature's codes span its
-0.3%-99.7% quantiles by default (`quantization_clip`), and `quantization_dims`
-codes a PCA projection instead. Set the candidate and rerank widths per query:
-
-```python
-index = rinnd.RINND(data, n_neighbors=30, quantization="sq4", rerank_precision="float16")
-ids = index.query_one_indices_quantized(q, k=10, epsilon=0.01, candidate_width=150, rerank_width=150)
+```bash
+pip install rinnd
 ```
 
-### Adapting to a sample of the queries
+Wheels are available for Linux and Windows; on other platforms pip builds RINND
+from source, which needs a Rust toolchain (from [rustup](https://rustup.rs)). To
+compile RINND for your own CPU, so that the compiler can use every instruction it
+supports:
 
-When the queries come from a different distribution than the data, pass a
-sample of them and the indices of their nearest data points:
-
-```python
-index = rinnd.RINND(data, n_neighbors=30, query_sample=learn, query_neighbors=learn_neighbors)
+```bash
+RUSTFLAGS="-C target-cpu=native" pip install --no-binary rinnd rinnd
 ```
 
-The search graph gains edges among each sample query's nearest data points,
-and searches start from a tree over the sample queries.
-`query_sample_options` (a dict of `edges`, `pivots`, `candidates`,
-`tree_leaf_size`, `tree_entries`, `tree_ranks`) tunes both.
+To build and install from a checkout of this repository:
 
-### Maximum inner product search
+```bash
+git clone https://github.com/lmcinnes/rinnd
+cd rinnd
+pip install ./crates/rinnd
+```
 
-`metric="mips"` appends `sqrt(M^2 - |x|^2)` to each point (`M` the largest
-norm) and pads queries with a zero, so that euclidean order is inner-product
-order; distances are returned as negative inner products. It supports
-quantization (the codes hold the original features) and query samples, but
-not `quantization_dims`, `graph_only` or `neighbor_graph`.
+## Using RINND from Rust
 
-### Search graph options
-
-`diversify_alpha` (default 1.0) relaxes the search graph's diversification:
-an edge is dropped only when a retained neighbour is closer to its end by that
-factor, so values above 1 keep more long edges (a denser graph that can help
-out-of-distribution queries). `vertex_order="rcm"` numbers the points by
-reverse Cuthill-McKee on the search graph instead of by search-tree leaf
-order, placing graph neighbours close together in memory.
-
-### Search trees
-
-Searches start from the points in their query's leaf of a search tree, which
-`prepare()` builds from the k-NN graph, as pynndescent does: each node splits
-on the hyperplane between two of its three highest in-degree points ("hubs"),
-taking the most balanced pair, or moving it to the median margin when no pair
-puts 10% of the points on its smaller side. Its leaf size,
-`search_tree_leaf_size` (default 48), is the number of points a search starts
-from, and `search_tree_leaf_budget` (default 1) visits more leaves. The tree
-also sets the default (`vertex_order="tree"`) layout. The construction forest
-only provides the graph's initial neighbours, so the build keeps just its
-leaves.
-
-## Rust Usage
-
-Add `rinnd-core` as a dependency in your `Cargo.toml`:
+The core library is available as the `rinnd-core` crate:
 
 ```toml
 [dependencies]
-rinnd-core = { path = "crates/rinnd-core" }
+rinnd-core = "0.5.2-alpha.2"
 ```
 
 ```rust
 use rinnd_core::index::NNDescentBuilder;
-use rinnd_core::distance::SquaredEuclidean;
 
-let data: Vec<f32> = /* your data */;
-let n_points = 10000;
-let dim = 128;
-
+let data: Vec<f32> = /* your data, n_points * dim values */;
 let index = NNDescentBuilder::new(&data, n_points, dim)
     .n_neighbors(15)
-    .build::<SquaredEuclidean>();
+    .build_euclidean();
 
 let (indices, distances) = index.query(&query_data, n_queries, k, epsilon);
 ```
 
+## Help and Support
+
+This project is still young. Please
+[open an issue](https://github.com/lmcinnes/rinnd/issues/new) and I will try to
+provide any help and guidance that I can. Please also check the docstrings,
+which describe the parameters.
+
+Notes on building and testing RINND, the Cargo features behind its default
+optimizations, and the details of its options are in [NOTES.md](NOTES.md); the
+benchmarks behind its design decisions are in
+[benchmarks/README.md](benchmarks/README.md).
+
 ## License
 
-BSD-2-Clause. See [LICENSE](LICENSE) for details.
+The rinnd package is 2-clause BSD licensed. See [LICENSE](LICENSE) for details.
+
+## Contributing
+
+Contributions are more than welcome! Everything from code to examples and
+documentation is *equally valuable*, so please don't feel you can't contribute.
+To contribute please fork the project, make your changes, and submit a pull
+request. We will do our best to work through any issues with you and get your
+code merged into the main branch.

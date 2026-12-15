@@ -1,5 +1,5 @@
 diff --git a/vibe/algorithms/rinnd/config.yml b/vibe/algorithms/rinnd/config.yml
-index 6f1bd8e..ec67c19 100644
+index 6f1bd8e..e9f4ec7 100644
 --- a/vibe/algorithms/rinnd/config.yml
 +++ b/vibe/algorithms/rinnd/config.yml
 @@ -133,7 +133,6 @@ float:
@@ -10,12 +10,14 @@ index 6f1bd8e..ec67c19 100644
          args:
            n_neighbors: [20, 30, 50]
            pruning_degree_multiplier: [1.5]
-@@ -142,41 +141,43 @@ float:
+@@ -142,41 +141,49 @@ float:
            diversify_alpha: [1.0]
            rerank_precision: [float16]
          query_args: &mips-sq-queries
 +        # Radius controls and fixed expansions use explicit pairs of work and
-+        # rerank width. Avoid taking the product of the two axes.
++        # rerank width. Avoid taking the product of the two axes. The wide
++        # epsilon 0.005 settings and epsilon 0.0075 keep recall above 0.97
++        # reachable (cqadupstack needs widths of 600 to 1200 there).
          - - {epsilon: 0.0, candidate_width: 120}
 -          - {epsilon: 0.0, candidate_width: 150}
 -          - {epsilon: 0.002, candidate_width: 100}
@@ -32,11 +34,11 @@ index 6f1bd8e..ec67c19 100644
 -          - {epsilon: 0.005, candidate_width: 200}
 -          - {epsilon: 0.005, candidate_width: 300}
            - {epsilon: 0.005, candidate_width: 400}
--          - {epsilon: 0.005, candidate_width: 600}
--          - {epsilon: 0.005, candidate_width: 800}
--          - {epsilon: 0.005, candidate_width: 1200}
+           - {epsilon: 0.005, candidate_width: 600}
+           - {epsilon: 0.005, candidate_width: 800}
+           - {epsilon: 0.005, candidate_width: 1200}
 -          - {epsilon: 0.0075, candidate_width: 120}
--          - {epsilon: 0.0075, candidate_width: 150}
+           - {epsilon: 0.0075, candidate_width: 150}
 -          - {epsilon: 0.01, candidate_width: 150}
            - {epsilon: 0.01, candidate_width: 200}
 -          - {epsilon: 0.01, candidate_width: 300}
@@ -82,7 +84,7 @@ index 839aa25..0f3a854 100644
 +++ b/vibe/algorithms/rinnd/image.def
 @@ -2,4 +2,4 @@ Bootstrap: localimage
  From: base.sif
-
+ 
  %post
 -  RUSTFLAGS="-C target-cpu=native" pip install --no-binary rinnd --no-cache-dir rinnd==0.5.2
 +  RUSTFLAGS="-C target-cpu=native" pip install --no-cache-dir "git+https://github.com/lmcinnes/rinnd.git@a182a22beddd1b70e37b9e8bd918425d69efcbae#subdirectory=crates/rinnd"
@@ -105,7 +107,7 @@ index 1c4961e..467df29 100644
          self.epsilon = 0.0
          self.candidate_width = None
 +        self.expansion_budget = None
-
+ 
      def _index_kwargs(self):
          if self.metric in ("cosine", "normalized"):
 @@ -92,25 +94,32 @@ class RINND(BaseANN):
@@ -118,7 +120,7 @@ index 1c4961e..467df29 100644
          )
          self.index.prepare()
          self._query_sample = True
-
+ 
 -    def set_query_arguments(self, epsilon, candidate_width=None):
 -        """``candidate_width`` applies to quantized searches only (None: twice the number of neighbours).
 -        Configurations listing explicit settings pass ``[epsilon, candidate_width]`` as one argument."""
@@ -132,7 +134,7 @@ index 1c4961e..467df29 100644
          self.epsilon = float(epsilon)
          self.candidate_width = None if candidate_width is None else int(candidate_width)
 +        self.expansion_budget = None if expansion_budget is None else int(expansion_budget)
-
+ 
      def query(self, v, n):
          v = np.ascontiguousarray(v, dtype=np.float32)
          if self.quantization is None:

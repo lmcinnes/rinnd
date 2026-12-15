@@ -42,8 +42,12 @@ done
 ## Configuration
 
 The IP matrix has the same six builds (20, 30 and 50 neighbors, each
-with SQ8 or SQ4) and 28 explicit query settings per build. Eight
-retain epsilon stopping and 20 pair a budget with a width. Both
+with SQ8 or SQ4) and 32 explicit query settings per build. Twelve
+retain epsilon stopping and 20 pair a budget with a width. Four of the
+epsilon settings (ε .005 with widths 600, 800 and 1,200, and ε .0075
+with width 150) keep recall above 97% reachable: without them the
+measured throughput there fell by up to 40% on LeMUR and 16% on Yi on
+an Ice Lake Xeon. Both
 precisions use the same YAML list. The adapter sees positional pairs for
 epsilon searches and triples for expansion budgets. The width sets both
 candidate and rerank widths, so every finalist is rescored from the FP16

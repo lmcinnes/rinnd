@@ -334,10 +334,11 @@ use the original metric. The choice of neighbours remains approximate.
 | `False` | Float32 distances throughout |
 
 These modes support Euclidean distances, normalized cosine and the augmented
-Euclidean space of MIPS indexes. The breadth-first forest reuses the build
-codes for splits. With float32 construction it can still use SQ8 for splits
-from 128 features up. For datasets with at most `k + 1` points, construction
-skips the progressive stage.
+Euclidean space of MIPS indexes. The breadth-first forest of a progressive
+build reuses its codes for splits, as pynndescent's does; float32 builds split
+the data. No build runs progressively above 65,793 features, where the codes'
+integer dot products could overflow (pynndescent's `MAX_CODE_BYTES`). For
+datasets with at most `k + 1` points, construction skips the progressive stage.
 
 For **graph-only** progressive builds below 512 features with at least
 three iterations, the sampler gives new candidates one chance in each

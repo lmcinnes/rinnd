@@ -1081,9 +1081,9 @@ impl<'a> NNDescentBuilder<'a> {
         self
     }
 
-    /// Whether the breadth-first forest splits affine codes rather than the
-    /// data, in progressive builds and from
-    /// [`crate::nndescent::CODE_TREE_MIN_DIM`] features (default true).
+    /// Whether a progressive build's breadth-first forest splits its
+    /// codes rather than the data (default true, as pynndescent's
+    /// `tree_codes="auto"`). Other builds always split the data.
     #[doc(hidden)]
     pub fn code_trees(mut self, enabled: bool) -> Self {
         self.code_trees = enabled;
@@ -1645,9 +1645,8 @@ mod tests {
 
     #[test]
     fn code_tree_forest_matches_float_forest_quality() {
-        // From CODE_TREE_MIN_DIM features the forest splits 8-bit codes, also
-        // without a progressive build.
-        let (n, dim, k) = (1500, crate::nndescent::CODE_TREE_MIN_DIM, 10);
+        // A progressive build's forest splits its 8-bit codes.
+        let (n, dim, k) = (1500, crate::nndescent::progressive::MIN_DIMENSION, 10);
         let mut rng = FastRng::new(37);
         let centres: Vec<f32> = (0..15 * dim).map(|_| rng.next_float() * 4.0 - 2.0).collect();
         let mut data = Vec::with_capacity(n * dim);
@@ -1660,7 +1659,7 @@ mod tests {
                 .n_neighbors(k)
                 .random_seed(3)
                 .code_trees(code_trees)
-                .progressive_build(ProgressiveBuild::Never)
+                .progressive_build(ProgressiveBuild::Always)
                 .build_graph_with_distance(SquaredEuclidean, None)
         };
         let row = |i: usize| &data[i * dim..(i + 1) * dim];
@@ -1676,9 +1675,31 @@ mod tests {
             hits as f64 / (n.div_ceil(15) * k) as f64
         };
         let (code, float) = (build(true), build(false));
-        assert_eq!(code.stats.nn_descent.approximate_iterations, 0);
+        assert!(code.stats.nn_descent.approximate_iterations > 0);
         let (code_recall, float_recall) = (recall(&code.graph), recall(&float.graph));
-        assert!(code_recall > 0.97 && code_recall >= float_recall - 0.01, "{code_recall} vs {float_recall}");
+        // Both builds are progressive; the forests should match within 0.01.
+        assert!(code_recall > 0.95 && code_recall >= float_recall - 0.01, "{code_recall} vs {float_recall}");
+    }
+
+    #[test]
+    fn only_progressive_builds_split_codes() {
+        // As pynndescent's tree_codes="auto": a build without a progressive
+        // phase splits the data whatever code_trees says.
+        let (n, dim) = (600, 128);
+        let mut rng = FastRng::new(41);
+        let data: Vec<f32> = (0..n * dim).map(|_| rng.next_float()).collect();
+        let build = |code_trees: bool| {
+            NNDescentBuilder::new(&data, n, dim)
+                .n_neighbors(8)
+                .random_seed(5)
+                .code_trees(code_trees)
+                .progressive_build(ProgressiveBuild::Never)
+                .build_graph_with_distance(SquaredEuclidean, None)
+                .graph
+        };
+        let (with, without) = (build(true), build(false));
+        assert_eq!(with.indices, without.indices);
+        assert_eq!(with.distances, without.distances);
     }
 
     #[test]

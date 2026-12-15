@@ -117,6 +117,8 @@ fn install_in_pool<R: Send>(
 ///     NN-descent finishes with float32 distances. ``None`` or 'auto' uses
 ///     SQ8 for Euclidean metrics and normalized cosine at all dimensions.
 ///     MIPS uses SQ8 from 512 dimensions including the extra coordinate.
+///     Neither 'auto' nor True applies above 65,793 features, as in
+///     pynndescent.
 ///     True or 'sq8' forces SQ8 on supported metrics. 'sq4' is opt-in
 ///     and independent of the search-time quantization setting.
 /// single_pass_candidates : bool, default=False

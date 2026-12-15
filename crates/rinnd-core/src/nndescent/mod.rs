@@ -31,7 +31,6 @@ pub use update::{apply_updates, UpdateArray};
 use crate::distance::Distance;
 use crate::heap::NeighborHeap;
 use crate::rng::FastRng;
-use crate::distance::affine::AffineCodes;
 use crate::tree::build_rp_leaf_forest;
 #[cfg(not(feature = "hybrid-forest"))]
 use crate::tree::build_breadth_first_leaf_forest;
@@ -167,8 +166,9 @@ pub struct NNDescentParams {
     pub verbose: bool,
     /// Precision of the early phases (see [`progressive`]).
     pub progressive: ProgressiveBuild,
-    /// Whether the (breadth-first) forest splits codes (see
-    /// [`CODE_TREE_MIN_DIM`]).
+    /// Whether a progressive build's (breadth-first) forest splits its
+    /// codes, as pynndescent's does with `tree_codes="auto"`. Builds without
+    /// a progressive phase always split the data.
     pub code_trees: bool,
     /// Keep each point in about `candidate_cap_multiplier * max_candidates`
     /// new-candidate lists per iteration at most (see
@@ -222,12 +222,6 @@ impl NNDescentParams {
         }
     }
 }
-
-/// From this many features up, the breadth-first forest of a distance with a
-/// code form splits 8-bit codes even without a progressive build: encoding
-/// costs less than it saves (at 128-384 features the forest took 37-53% less
-/// time, with unchanged graph recall).
-pub const CODE_TREE_MIN_DIM: usize = 128;
 
 /// Run the NN-Descent algorithm to build a k-NN graph, initialized from the
 /// leaves of a depth-first RP forest.
@@ -301,23 +295,13 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         println!("Building RP forest with {} trees...", params.n_trees);
     }
 
-    // The forest reuses the progressive build's codes. From CODE_TREE_MIN_DIM
-    // features even an exact build can use SQ8 for splits. Only leaves are
-    // kept, so their splits need no data-space form.
+    // A progressive build's forest splits its codes, as pynndescent's
+    // does (tree_codes="auto": only alongside a progressive build). Only
+    // leaves are kept, so their splits need no data-space form.
     #[cfg(feature = "hybrid-forest")]
     let code_forest = match breadth_first_batch_width.filter(|_| params.code_trees && rp_trees > 0) {
         Some(batch_width) => {
-            let tree_codes;
-            let forest_codes = match &codes {
-                Some(codes) => Some(codes.codes()),
-                None => match distance.build_code_kind().filter(|_| dim >= CODE_TREE_MIN_DIM) {
-                    Some(kind) => {
-                        tree_codes = AffineCodes::encode_for_build(data, dim, kind);
-                        Some(&tree_codes)
-                    }
-                    None => None,
-                },
-            };
+            let forest_codes = codes.as_ref().map(|codes| codes.codes());
             forest_codes.map(|forest_codes| {
                 let space = CodeSpace { data, dim, angular: params.angular, codes: forest_codes };
                 build_space_forest(

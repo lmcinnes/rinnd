@@ -590,7 +590,9 @@ QPS at 0.95 recall@100, 5000 queries, two replicates):
 - **SQ8 forests.** The breadth-first forest splits 8-bit codes (one code row
   against four trees' int8 weights) in progressive builds and from 128 features in
   any build. Forest time fell 37-53% at 128-384 features and 66-76% at 768-4096,
-  with graph recall within +-0.002.
+  with graph recall within +-0.002. Since 2026-12-15 only progressive builds
+  split codes, as pynndescent's do, so builds at 128-511 features no longer get
+  the faster forest.
 - **Hub search trees.** Searches start from a single tree that `prepare()` builds
   from the k-NN graph (pynndescent's hub tree, 48-point leaves); the build keeps
   only forest leaves, and `search_tree`/`n_search_trees` are gone (API break).

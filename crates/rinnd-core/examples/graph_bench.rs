@@ -5,8 +5,8 @@
 //! Candidate construction follows the build's features; with `blocked-candidates`,
 //! RINND_BLOCKED_CANDIDATES=0 selects the original algorithm at runtime.
 //! RINND_PROGRESSIVE=auto|sq4|sq8|1|0 selects early build precision
-//! (default auto); RINND_CODE_TREES=1|0 whether the forest splits codes
-//! (default 1); RINND_N_TREES the forest size (default the builder's);
+//! (default auto); RINND_CODE_TREES=1|0 whether a progressive build's
+//! forest splits its codes (default 1); RINND_N_TREES the forest size (default the builder's);
 //! RINND_CANDIDATE_CAP the candidate cap multiplier (default: the builder's, 1.5; 0 disables it);
 //! RINND_N_ITERS sets the overall iteration limit across both precisions.
 //! RINND_SINGLE_PASS=1 enables single-pass candidate sampling (default 0);

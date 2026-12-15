@@ -881,7 +881,7 @@ impl<'a> NNDescentBuilder<'a> {
             search_tree_leaf_size: None,
             progressive: ProgressiveBuild::Auto,
             code_trees: true,
-            candidate_cap_multiplier: 0.0,
+            candidate_cap_multiplier: 1.5,
             degree_weighting: false,
             single_pass_candidates: false,
             initial_single_pass_rounds: 0,
@@ -916,7 +916,7 @@ impl<'a> NNDescentBuilder<'a> {
             search_tree_leaf_size: None,
             progressive: ProgressiveBuild::Auto,
             code_trees: true,
-            candidate_cap_multiplier: 0.0,
+            candidate_cap_multiplier: 1.5,
             degree_weighting: false,
             single_pass_candidates: false,
             initial_single_pass_rounds: 0,
@@ -1058,7 +1058,7 @@ impl<'a> NNDescentBuilder<'a> {
     }
 
     /// Keep each point in about `multiplier * max_candidates` new-candidate
-    /// lists per NN-descent iteration at most (default 0: no cap). Points that
+    /// lists per NN-descent iteration at most (default 1.5; 0: no cap). Points that
     /// many vertices would sample (hubs, dense clusters) otherwise repeat much
     /// the same pairs across many local joins. Not applied by the opt-in
     /// `blocked-candidates` builder.

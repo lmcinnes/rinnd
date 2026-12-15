@@ -395,7 +395,7 @@ def test_sq_quantization_rejects_unsupported_settings():
     with pytest.raises(ValueError):
         rinnd.RINND(data, metric="manhattan", n_neighbors=10, quantization="sq8")
     with pytest.raises(ValueError):
-        rinnd.RINND(data, metric="cosine", n_neighbors=10, quantization="sq8")
+        rinnd.RINND(data, metric="cosine", normalize=False, n_neighbors=10, quantization="sq8")
     with pytest.raises(ValueError):
         rinnd.RINND(data, n_neighbors=10, quantization="sq2")
     with pytest.raises(ValueError):
@@ -770,8 +770,10 @@ def test_single_pass_candidates(mode, graph_only):
         n_neighbors=16, progressive_build=mode, graph_only=graph_only, n_jobs=2, random_state=42,
     )
     default = rinnd.RINND(data, **options)
-    explicit = rinnd.RINND(data, single_pass_candidates=False, candidate_cap_multiplier=0, **options)
-    pruned = rinnd.RINND(data, single_pass_candidates=True, **options)
+    explicit = rinnd.RINND(data, single_pass_candidates=False, candidate_cap_multiplier=1.5, **options)
+    # Compare single-pass lists with uncapped ones, so the cap doesn't mask them.
+    uncapped = rinnd.RINND(data, single_pass_candidates=False, candidate_cap_multiplier=0, **options)
+    pruned = rinnd.RINND(data, single_pass_candidates=True, candidate_cap_multiplier=0, **options)
     ids, distances = pruned.neighbor_graph
     switch = pruned.build_stats["approximate_iterations"]
     assert 0 < switch <= 2
@@ -779,7 +781,7 @@ def test_single_pass_candidates(mode, graph_only):
         # Half-width lists in the float pass allow at most 8*7/2 + 8*8 pairs per row.
         assert all(pairs <= len(data) * 92 for pairs in pruned.build_stats["join_pairs"][switch:])
     np.testing.assert_array_equal(default.neighbor_graph[0], explicit.neighbor_graph[0])
-    assert sum(pruned.build_stats["join_pairs"]) < sum(default.build_stats["join_pairs"])
+    assert sum(pruned.build_stats["join_pairs"]) < sum(uncapped.build_stats["join_pairs"])
     assert np.all(ids >= 0)
     assert np.all(ids != np.arange(len(data))[:, None])
     x = data.astype(np.float64)
@@ -874,9 +876,9 @@ def test_sq4_construction_is_independent_of_search_precision():
         ids, distances = index.query(queries[:4], k=6)
         expected = np.linalg.norm(data[ids] - queries[:4, None], axis=2)
         np.testing.assert_allclose(distances, expected, rtol=1e-5)
-    for metric in ("manhattan", "cosine"):
+    for metric, normalize in (("manhattan", None), ("cosine", False)):
         with pytest.raises(ValueError, match="progressive_build"):
-            rinnd.RINND(data, metric=metric, progressive_build="sq4")
+            rinnd.RINND(data, metric=metric, normalize=normalize, progressive_build="sq4")
 
 
 def test_normalize_copies_any_layout_in_parallel():
@@ -1117,3 +1119,59 @@ def test_intermediate_sq8_rescores_exactly(monkeypatch, metric):
         control = rinnd.RINND(data, progressive_build=mode, **dict(options, n_iters=budget))
         assert control.build_stats["intermediate_iterations"] == 0
         assert control.build_stats["intermediate_width"] == 0
+
+
+def test_cosine_normalizes_by_default():
+    data, queries = clustered_data(n_points=600, dimension=32)
+    data = data * np.linspace(0.5, 3.0, len(data), dtype=np.float32)[:, None]
+    default = rinnd.RINND(data, metric="cosine", n_neighbors=10, random_state=3)
+    unnormalized = rinnd.RINND(data, metric="cosine", normalize=False, n_neighbors=10, random_state=3)
+    ids, distances = default.query(queries[:20], k=5)
+    unit = data / np.linalg.norm(data, axis=1, keepdims=True)
+    unit_queries = queries[:20] / np.linalg.norm(queries[:20], axis=1, keepdims=True)
+    expected = 1.0 - np.einsum("qkd,qd->qk", unit[ids], unit_queries)
+    np.testing.assert_allclose(distances, expected, atol=1e-5)
+    _, unnormalized_distances = unnormalized.query(queries[:20], k=5)
+    np.testing.assert_allclose(np.sort(distances, axis=1), np.sort(unnormalized_distances, axis=1), atol=1e-4)
+    # cosine quantization no longer needs normalize=True to be spelled out
+    rinnd.RINND(data, metric="cosine", n_neighbors=10, quantization="sq8")
+
+
+@pytest.mark.parametrize("quantization", ["sq8", "sq4"])
+def test_quantized_batches_match_single_queries(quantization):
+    data, queries = clustered_data(n_points=1500, dimension=48)
+    index = rinnd.RINND(data, n_neighbors=12, random_state=4, quantization=quantization, n_jobs=4)
+    batch_ids, batch_distances = index.query_quantized(
+        queries, k=8, epsilon=0.05, candidate_width=24, rerank_width=16
+    )
+    for row, query in enumerate(queries):
+        ids, distances = index.query_one_quantized(query, k=8, epsilon=0.05, candidate_width=24, rerank_width=16)
+        np.testing.assert_array_equal(batch_ids[row], ids)
+        np.testing.assert_array_equal(batch_distances[row], distances)
+    ids, distances = index.query(queries, k=8)
+    for row, query in enumerate(queries):
+        one_ids, one_distances = index.query_one(query, k=8)
+        np.testing.assert_array_equal(ids[row], one_ids)
+        np.testing.assert_array_equal(distances[row], one_distances)
+
+
+def test_quantized_width_defaults_rerank():
+    data, queries = clustered_data(n_points=1500, dimension=48)
+    index = rinnd.RINND(data, n_neighbors=12, random_state=5, quantization="sq4")
+
+    def exact(ids):
+        return np.linalg.norm(data[ids] - queries[:, None], axis=2)
+
+    # no widths: the same search as query()
+    ids, distances = index.query_quantized(queries, k=6)
+    query_ids, query_distances = index.query(queries, k=6)
+    np.testing.assert_array_equal(ids, query_ids)
+    np.testing.assert_array_equal(distances, query_distances)
+    # a candidate width alone reranks every candidate: exact distances
+    ids, distances = index.query_quantized(queries, k=6, candidate_width=30)
+    np.testing.assert_allclose(distances, exact(ids), rtol=1e-4, atol=1e-4)
+    single = index.query_one_indices_quantized(queries[0], k=6, candidate_width=30)
+    np.testing.assert_array_equal(single, ids[0])
+    # an explicit rerank_width=0 still skips reranking (squared-scale code distances)
+    ids, distances = index.query_quantized(queries, k=6, candidate_width=30, rerank_width=0)
+    assert not np.allclose(distances, exact(ids), rtol=1e-3)

@@ -333,64 +333,106 @@ neighbours (perplexity 30).
   `max_candidates = 60`.
 - Query: every point for 91 neighbours, at epsilon 0.1 unless stated.
 - Recall@90 counts a returned neighbour when its exact distance is at most the
-  exact 90th-neighbour distance. It is measured on 2000 sampled points.
-- Machine: M1 Pro, 8 threads, rinnd 0.5.2 (this branch), pynndescent 0.8.
-- Repeats: two interleaved repeats, shown as ranges. The recalls were identical
-  across repeats.
-- pynndescent's numba warm-up (a first call on 2000 rows) took 10–15 s with a
-  warm cache and 60 s cold. It is excluded from the timings.
-- Load averages before each run were 2.5–13, with these exceptions: the first
-  newsgroups repeat at epsilon ≥ 0.15 (16–23), and the second powerlaw-cosine
-  repeat at rinnd epsilon 0.2 and pynndescent (16–22, falling to 2 during the
-  pynndescent run). For each of these the other repeat ran at load ≤ 11, and
-  both repeats appear in the ranges. The load average counts the benchmark's own
-  threads.
+  exact 90th-neighbour distance. Graph recall@14 does the same for the build's
+  graph against the exact 14th neighbour, excluding the point itself. Both are
+  measured on 2000 sampled points.
+- Machine: M1 Pro, 8 threads, rinnd 0.5.2 at 4411fe4, pynndescent 0.8.0.
+- Repeats: two interleaved repeats, shown as ranges. Both libraries are
+  deterministic for a fixed seed and thread count, and the recalls were
+  identical across repeats.
+- pynndescent's numba warm-up (a first call on 2000 rows) took 9.7–10.1 s. It is
+  excluded from the timings.
+- Load: the 1-minute load average before and after each run was 2.9–12.3. It
+  counts the benchmark's own threads. The 5-minute average reached 18.4 during
+  the second power-law cosine repeat at epsilon 0.15. That run's time is within
+  1% of the first repeat's.
+- pynndescent was not rerun on the power-law matrix, where one query takes about
+  an hour. Its rows come from an earlier run on this machine the same day, with
+  the same data, settings and pynndescent install. Its recalls are deterministic.
+  Its timings are from that run, at load 2.5–22.
 
-| data | method | build s | query s | recall@90 |
-|---|---|---|---|---|
-| 20 Newsgroups TF-IDF, 18,846 × 130,107, 2.9M nnz, cosine | rinnd sparse | 3.7 | 7.6 | 0.840 |
-| | rinnd sparse, eps 0.15 / 0.2 / 0.3 | 3.7 | 10.4 / 13.4 / 19.0 | 0.871 / 0.891 / 0.913 |
-| | pynndescent | 9.0 | 80.7–80.9 | 0.858 |
-| MNIST 70,000 × 784 as CSR, 10.5M nnz, euclidean | rinnd sparse | 5.6 | 4.7–4.8 | 0.994 |
-| | rinnd sparse, eps 0.15 / 0.2 | 5.6 | 6.2 / 8.0 | 0.998 / 0.9995 |
-| | rinnd dense | 1.2–1.7 | 3.7–3.8 | 0.994 |
-| | pynndescent | 9.0 | 47.5 | 0.995 |
-| power-law counts, 200,000 × 20,000, 24.4M nnz, cosine | rinnd sparse | 31–38 | 115–132 | 0.827 |
-| | rinnd sparse, eps 0.15 / 0.2 | 31–38 | 224–265 / 418–494 | 0.894 / 0.936 |
-| | pynndescent | 67–83 | 3379–3841 | 0.950 |
-| same, euclidean | rinnd sparse | 31–32 | 101–103 | 0.434 |
-| | rinnd sparse, eps 0.15 / 0.2 | 31–32 | 195–196 / 290–291 | 0.469 / 0.487 |
-| | pynndescent | 76–77 | 1209–1231 | 0.466 |
+| data | method | build s | query s | recall@90 | graph recall@14 |
+|---|---|---|---|---|---|
+| 20 Newsgroups TF-IDF, 18,846 × 130,107, 2.9M nnz, cosine | rinnd sparse | 4.54–4.80 | 6.25–6.92 | 0.8457 | 0.8693 |
+| | rinnd sparse, eps 0.05 / 0.15 / 0.2 | 4.54–4.80 | 4.19–4.37 / 8.67–9.00 / 11.15–11.32 | 0.7954 / 0.8776 / 0.8983 | |
+| | pynndescent | 7.32–7.37 | 62.47–62.83 | 0.8578 | 0.8816 |
+| MNIST 70,000 × 784 as CSR, 10.5M nnz, euclidean | rinnd sparse | 4.77–4.83 | 4.02–4.03 | 0.9940 | 0.9928 |
+| | rinnd sparse, eps 0.15 | 4.77–4.83 | 5.25–5.26 | 0.9983 | |
+| | rinnd dense | 1.15–1.17 | 3.52–3.68 | 0.9944 | 0.9972 |
+| | rinnd dense, eps 0.15 | 1.15–1.17 | 4.52–4.54 | 0.9983 | |
+| | pynndescent | 7.33 | 38.23–39.26 | 0.9948 | 0.9953 |
+| power-law counts, 200,000 × 20,000, 24.4M nnz, cosine | rinnd sparse | 49.0–50.3 | 424–433 | 0.9416 | 0.6748 |
+| | rinnd sparse, eps 0.05 / 0.15 | 49.0–50.3 | 112–117 / 1078–1085 | 0.8342 / 0.9768 | |
+| | pynndescent (earlier run) | 67–83 | 3379–3841 | 0.950 | not measured |
+| same, euclidean | rinnd sparse | 43.8–43.9 | 132 | 0.4520 | 0.4669 |
+| | rinnd sparse, eps 0.15 | 43.8–43.9 | 245 | 0.4809 | |
+| | pynndescent (earlier run) | 76–77 | 1209–1231 | 0.466 | not measured |
 
-At epsilon 0.1, rinnd's sparse queries take 10–33× less time than pynndescent's,
-and its builds 1.6–2.7× less.
+At epsilon 0.1, rinnd's sparse queries take 7.8–10.1× less time than
+pynndescent's, and its builds 1.3–1.8× less.
 
-At openTSNE's epsilon of 0.1, rinnd's recall is lower on the cosine data: 1.8
-points on newsgroups and 12 points on power-law.
-- On newsgroups, epsilon 0.15 gives 0.871 (above pynndescent's 0.858) in 14 s
-  in total, against pynndescent's 90 s.
-- On power-law, epsilon 0.2 gives 0.936 (below pynndescent's 0.950) in
-  450–530 s, against 3450–3920 s.
+Recall@90 at epsilon 0.1 is 0.1–1.4 points below pynndescent's:
+
+| data | rinnd | pynndescent |
+|---|---|---|
+| newsgroups | 0.846 | 0.858 |
+| power-law cosine | 0.942 | 0.950 |
+| power-law euclidean | 0.452 | 0.466 |
+| MNIST | 0.994 | 0.995 |
+
+Epsilon 0.15 passes pynndescent's recall:
+- on newsgroups (0.878), in 13.2–13.8 s in total against 69.8–70.2 s;
+- on power-law cosine (0.977), in 1127–1136 s against 3450–3920 s.
+
+The sparse path follows pynndescent 0.8 in:
+- NN-descent candidates (`max_candidates` as given);
+- the search bound `(1 + epsilon) · top`;
+- seeding (tree-leaf points, topped up with random points to
+  `min(k, n_neighbors + 1)`);
+- the hub search tree.
+
+The same epsilon therefore searches as far as in pynndescent. On power-law
+cosine, epsilon 0.1 now takes 424–433 s for 0.942 recall. Before these changes
+it took 115–132 s for 0.827.
+
+The remaining recall gap follows the graphs. On newsgroups, rinnd's graph recall
+is 0.869 against pynndescent's 0.882; the cause has not been isolated. The sparse
+MNIST graph (0.993) is also below the dense one (0.997). This was not
+investigated.
 
 The power-law matrix is synthetic (`powerlaw_counts`: 60 cell types, power-law
 gene popularity, log-normal library sizes, log1p counts). Euclidean distance on
 it is near-uniform, so both libraries have low recall there.
 
-The graphs explain part of the gap. rinnd caps NN-descent candidates at
-`min(max_candidates, 60, n_neighbors)` (`nndescent/mod.rs`), dense and sparse
-alike. pynndescent uses `max_candidates` itself. At k = 14 this matters on
-hub-heavy data:
+### Dense regression
 
-| data | rinnd graph recall@14 | rinnd, cap lifted to 60 | pynndescent |
-|---|---|---|---|
-| newsgroups | 0.754 (build 3.6 s) | 0.869 (5.2 s) | 0.924 (15 s) |
-| newsgroups, densified top 3000 columns | 0.790 sparse, 0.790 dense | | 0.906 |
-| power-law cosine | 0.511 (31 s) | 0.675 (50 s) | 0.693 (71 s) |
+The dense changes on this branch follow pynndescent 0.8 in:
+- seeding;
+- hub-tree planes;
+- which metrics get angular trees;
+- default `n_iters`;
+- `max_candidates` as given;
+- a search-tree leaf size of 30.
 
-Lifting the cap moved query recall@90 only from 0.840 to 0.846 (newsgroups) and
-from 0.827 to 0.840 (power-law). The rest of the gap is the search budget at a
-given epsilon. The cap was left as it is. It is a dense design decision, and
-sparse matches dense.
+They were checked against the base commit 49d948e on two datasets:
+- MNIST: 60,000 × 784 with 10,000 held-out queries;
+- mouse250k: 240,000 × 50 with 10,000 queries.
+
+The runs built a 14-NN graph and queried for 91 neighbours at epsilon 0.1. Each
+cell gives the median of 4 ABBA rounds (8 threads, load 3.3–9.1). Recalls and
+output hashes were identical across rounds.
+
+| settings | data | graph s, base → branch | query s | graph recall@14 | query recall@90 |
+|---|---|---|---|---|---|
+| defaults | MNIST | 0.724 → 0.641 | 0.524 → 0.528 | 0.9922 → 0.9922 | 0.9886 → 0.9885 |
+| defaults | mouse250k | 1.674 → 1.583 | 0.263 → 0.267 | 0.9432 → 0.9432 | 0.9761 → 0.9760 |
+| openTSNE's (`max_candidates=60`) | MNIST | 0.671 → 0.762 | 0.517 → 0.513 | 0.9942 → 0.9971 | 0.9889 → 0.9890 |
+| openTSNE's (`max_candidates=60`) | mouse250k | 2.444 → 2.684 | 0.280 → 0.279 | 0.9705 → 0.9858 | 0.9782 → 0.9786 |
+
+Query time and recall are unchanged within noise. With an explicit
+`max_candidates=60`, builds take 10–14% longer and graph recall@14 rises by
+0.3–1.5 points. Before this branch, candidates were capped at `n_neighbors`
+(14).
 
 ## Leaf-join update routing (2026-12-01)
 

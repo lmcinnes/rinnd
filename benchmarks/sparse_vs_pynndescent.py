@@ -137,6 +137,16 @@ def recall(data, indices, sample, exact, metric):
     return hits / (len(sample) * K)
 
 
+def graph_recall(data, graph, sample, exact, metric, k=14):
+    """Recall@k of the k-NN graph (each point itself excluded) on the sample."""
+    hits = 0
+    for row, i in enumerate(sample):
+        js = graph[i][(graph[i] >= 0) & (graph[i] != i)][:k]
+        d = exact_distance_to(data, i, js, metric)
+        hits += np.sum(d <= exact[row, k - 1] * (1 + 1e-5) + 1e-6)
+    return hits / (len(sample) * k)
+
+
 def openTSNE_params(n):
     return dict(
         n_trees=5 + int(round(n**0.5 / 20)),
@@ -155,10 +165,11 @@ def run_rinnd(data, metric, dense, epsilons):
     index = rinnd.RINND(x, metric=metric, n_neighbors=14, random_state=42, n_jobs=THREADS, **openTSNE_params(data.shape[0]))
     index.prepare()
     build = time.perf_counter() - started
+    graph = index.neighbor_graph[0]
     for epsilon in epsilons:
         started = time.perf_counter()
         indices, _ = index.query(x, k=K + 1, epsilon=epsilon)
-        yield epsilon, indices, build, time.perf_counter() - started
+        yield epsilon, indices, graph, build, time.perf_counter() - started
 
 
 def run_pynndescent(data, metric, epsilons):
@@ -168,12 +179,12 @@ def run_pynndescent(data, metric, epsilons):
     index = pynndescent.NNDescent(
         data, metric=metric, n_neighbors=15, random_state=42, n_jobs=THREADS, **openTSNE_params(data.shape[0])
     )
-    _ = index.neighbor_graph
+    graph = index.neighbor_graph[0]
     build = time.perf_counter() - started
     for epsilon in epsilons:
         started = time.perf_counter()
         indices, _ = index.query(data, k=K + 1, epsilon=epsilon)
-        yield epsilon, indices, build, time.perf_counter() - started
+        yield epsilon, indices, graph, build, time.perf_counter() - started
 
 
 def main():
@@ -208,7 +219,7 @@ def main():
                 runs = run_pynndescent(data, metric, args.pynndescent_epsilons)
             else:
                 runs = run_rinnd(data, metric, method == "rinnd-dense", args.epsilons)
-            for epsilon, indices, build, query in runs:
+            for epsilon, indices, graph, build, query in runs:
                 result = dict(
                     dataset=args.dataset,
                     method=method,
@@ -218,6 +229,7 @@ def main():
                     query_seconds=round(query, 2),
                     total_seconds=round(build + query, 2),
                     recall_at_90=round(float(recall(data, indices, sample, exact, metric)), 4),
+                    graph_recall_at_14=round(float(graph_recall(data, graph, sample, exact, metric)), 4),
                     missing=int(np.sum(indices < 0)),
                     load_before=load_before,
                     load_after=load_average(),

@@ -328,6 +328,8 @@ pub struct SparseNNDescentIndex<D: SparseDistance> {
     pub search_tree_leaf_budget: usize,
     /// `vertex_order[internal] = original` id.
     pub vertex_order: Vec<usize>,
+    /// The smallest construction distance in the graph, as pynndescent
+    /// records; its sparse search, like this one, does not use it.
     pub min_distance: f32,
     rng_seed: u64,
     pub build_stats: BuildStats,
@@ -436,8 +438,13 @@ impl<D: SparseDistance> SparseNNDescentIndex<D> {
             },
             &self.search_graph,
             k,
+            // pynndescent's graph counts each point itself among its
+            // neighbours; rinnd's does not.
+            k.min(self.n_neighbors + 1),
             epsilon,
-            self.min_distance,
+            // pynndescent's sparse search bound, (1 + epsilon) times the k-th
+            // distance (its dense search, like rinnd's, uses min_distance).
+            0.0,
             &mut rng,
             workspace,
             |idx| {

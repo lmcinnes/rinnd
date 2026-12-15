@@ -694,14 +694,17 @@ pub fn greedy_search_quantized_custom_with_workspace_initialized<F: Fn(i32) -> f
 ///
 /// `find_leaves(rng, frontier, leaves)` writes the `(start, end)` ranges of
 /// `tree_indices` the search starts from into `leaves` (`frontier` is
-/// scratch); their points are scored with `distance_to`, random points are
-/// added when the leaves give none, and the graph is traversed as by
+/// scratch); their points are scored with `distance_to`. When they hold fewer
+/// than `n_seeds` points, `n_seeds` minus that many random points are drawn
+/// (skipping ones already scored), as pynndescent's sparse search does with
+/// `n_seeds = min(k, n_neighbors)`. The graph is then traversed as by
 /// [`greedy_search_with_workspace_initialized`]. Returns the sorted results.
 pub fn greedy_search_from_leaves<L, F>(
     tree_indices: &[i32],
     find_leaves: L,
     graph: &SearchGraph,
     k: usize,
+    n_seeds: usize,
     epsilon: f32,
     min_distance: f32,
     rng: &mut FastRng,
@@ -715,18 +718,25 @@ where
     workspace.reset(graph.n_vertices, k);
     let mut leaves = std::mem::take(&mut workspace.tree_leaves);
     find_leaves(rng, &mut workspace.tree_frontier, &mut leaves);
+    let mut n_leaf_points = 0;
     for &(start, end) in &leaves {
         for &idx in &tree_indices[start..end] {
             if idx >= 0 && !workspace.visited.check_and_mark(idx) {
                 let d = distance_to(idx);
                 workspace.result_heap.push(d, idx);
                 workspace.seed_set.push(d, idx);
+                n_leaf_points += 1;
             }
         }
     }
     workspace.tree_leaves = leaves;
-    if workspace.seed_set.is_empty() {
-        fill_random(graph.n_vertices, k, &distance_to, rng, workspace);
+    for _ in 0..n_seeds.saturating_sub(n_leaf_points) {
+        let idx = rng.next_index(graph.n_vertices) as i32;
+        if !workspace.visited.check_and_mark(idx) {
+            let d = distance_to(idx);
+            workspace.result_heap.push(d, idx);
+            workspace.seed_set.push(d, idx);
+        }
     }
     traverse::<f32, _>(None, 0, graph, epsilon, min_distance, &distance_to, workspace, usize::MAX);
     workspace.result_heap.clone().into_sorted()
@@ -1031,6 +1041,37 @@ pub fn batch_search<D: Distance<f32> + Sync>(
 mod tests {
     use super::*;
     use crate::distance::SquaredEuclidean;
+
+    #[test]
+    fn search_from_leaves_tops_up_seeds_to_n_seeds() {
+        // No edges: the result holds exactly the seeds.
+        let graph = SearchGraph::new(1000);
+        let tree_indices: Vec<i32> = (0..1000).collect();
+        let count = |leaf: usize, n_seeds: usize| {
+            let mut workspace = SearchWorkspace::new(1000, 50);
+            let (indices, _) = greedy_search_from_leaves(
+                &tree_indices,
+                |_, _, leaves| {
+                    if leaf > 0 {
+                        leaves.push((0, leaf));
+                    }
+                },
+                &graph,
+                50,
+                n_seeds,
+                0.1,
+                0.0,
+                &mut FastRng::new(7),
+                &mut workspace,
+                |idx| idx as f32,
+            );
+            indices.iter().filter(|&&i| i >= 0).count()
+        };
+        assert_eq!(count(0, 15), 15);
+        assert_eq!(count(4, 15), 15); // 4 leaf points and 11 random draws (distinct here)
+        assert_eq!(count(20, 15), 20); // a full leaf: no random draws
+        assert_eq!(count(0, 0), 0);
+    }
 
     #[test]
     fn mips_seeds_deduplicate_against_leaves_and_keep_losers_reachable() {

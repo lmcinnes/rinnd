@@ -7,7 +7,7 @@
 //! RINND_PROGRESSIVE=auto|sq4|sq8|1|0 selects early build precision
 //! (default auto); RINND_CODE_TREES=1|0 whether the forest splits codes
 //! (default 1); RINND_N_TREES the forest size (default the builder's);
-//! RINND_CANDIDATE_CAP the candidate cap multiplier (default 0: no cap);
+//! RINND_CANDIDATE_CAP the candidate cap multiplier (default: the builder's, 1.5; 0 disables it);
 //! RINND_N_ITERS sets the overall iteration limit across both precisions.
 //! RINND_SINGLE_PASS=1 enables single-pass candidate sampling (default 0);
 //! RINND_ONE_SIDED=0 disables per-endpoint threshold checks (default 1);
@@ -20,7 +20,7 @@
 //! application (default 0: contiguous blocks).
 
 use rinnd_core::distance::SquaredEuclidean;
-use rinnd_core::index::NNDescentBuilder;
+use rinnd_core::index::{NNDescentBuilder, DEFAULT_CANDIDATE_CAP_MULTIPLIER};
 use rinnd_core::ProgressiveBuild;
 use std::time::Instant;
 
@@ -52,7 +52,8 @@ fn main() {
         .random_seed(seed)
         .progressive_build(progressive)
         .code_trees(code_trees);
-    let cap: f32 = std::env::var("RINND_CANDIDATE_CAP").map_or(0.0, |v| v.parse().expect("RINND_CANDIDATE_CAP must be a number"));
+    let cap: f32 = std::env::var("RINND_CANDIDATE_CAP")
+        .map_or(DEFAULT_CANDIDATE_CAP_MULTIPLIER, |v| v.parse().expect("RINND_CANDIDATE_CAP must be a number"));
     let one_sided = std::env::var("RINND_ONE_SIDED").map_or(true, |v| v != "0");
     let single_pass = std::env::var("RINND_SINGLE_PASS").is_ok_and(|v| v == "1");
     builder = builder.candidate_cap_multiplier(cap).single_pass_candidates(single_pass).one_sided_updates(one_sided);

@@ -518,6 +518,11 @@ together with the candidate cap and one-sided updates.
 
 ## Candidate cap and one-sided updates (2026-12-01)
 
+Since 2026-12-15 dense builds default to a cap of 1.5, as pynndescent's do
+(`DEFAULT_CANDIDATE_CAP_MULTIPLIER`); sparse builds stay uncapped, as in
+pynndescent. `graph_bench` follows the builder default unless
+`RINND_CANDIDATE_CAP` is set.
+
 This earlier experiment ported two build changes from lmcinnes/pynndescent#309.
 Both were off by default at the time. The current default enables one-sided
 updates as described in [the newer measurements](#candidate-sampling-and-update-routing).

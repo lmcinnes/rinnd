@@ -109,6 +109,12 @@ pub struct NNDescentIndex<D: Distance<f32>> {
 /// starts from (pynndescent's `DEFAULT_SEARCH_TREE_LEAF_SIZE`).
 pub const DEFAULT_HUB_LEAF_SIZE: usize = 30;
 
+/// Dense builds cap how many new-candidate lists a point enters per
+/// iteration at this many times `max_candidates`: pynndescent's
+/// `CANDIDATE_CAP_MULTIPLIER`, which it applies to dense builds only (its
+/// sparse builds, like rinnd's, are uncapped).
+pub const DEFAULT_CANDIDATE_CAP_MULTIPLIER: f32 = 1.5;
+
 /// How [`NNDescentIndex::prepare`] numbers the points (and lays out their rows).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -900,7 +906,7 @@ impl<'a> NNDescentBuilder<'a> {
             search_tree_leaf_size: None,
             progressive: ProgressiveBuild::Auto,
             code_trees: true,
-            candidate_cap_multiplier: 0.0,
+            candidate_cap_multiplier: DEFAULT_CANDIDATE_CAP_MULTIPLIER,
             degree_weighting: false,
             single_pass_candidates: false,
             initial_single_pass_rounds: 0,
@@ -935,7 +941,7 @@ impl<'a> NNDescentBuilder<'a> {
             search_tree_leaf_size: None,
             progressive: ProgressiveBuild::Auto,
             code_trees: true,
-            candidate_cap_multiplier: 0.0,
+            candidate_cap_multiplier: DEFAULT_CANDIDATE_CAP_MULTIPLIER,
             degree_weighting: false,
             single_pass_candidates: false,
             initial_single_pass_rounds: 0,
@@ -1085,10 +1091,11 @@ impl<'a> NNDescentBuilder<'a> {
     }
 
     /// Keep each point in about `multiplier * max_candidates` new-candidate
-    /// lists per NN-descent iteration at most (default 0: no cap). Points that
-    /// many vertices would sample (hubs, dense clusters) otherwise repeat much
-    /// the same pairs across many local joins. Not applied by the opt-in
-    /// `blocked-candidates` builder.
+    /// lists per NN-descent iteration at most (default
+    /// [`DEFAULT_CANDIDATE_CAP_MULTIPLIER`], as in pynndescent's dense builds;
+    /// 0 disables the cap). Points that many vertices would sample (hubs,
+    /// dense clusters) otherwise repeat much the same pairs across many local
+    /// joins. Not applied by the opt-in `blocked-candidates` builder.
     pub fn candidate_cap_multiplier(mut self, multiplier: f32) -> Self {
         self.candidate_cap_multiplier = multiplier;
         self
@@ -1428,6 +1435,13 @@ mod tests {
             }
         }
         data
+    }
+
+    #[test]
+    fn dense_builders_cap_candidates_as_pynndescent() {
+        let data = create_test_data(10, 2);
+        assert_eq!(NNDescentBuilder::new(&data, 10, 2).candidate_cap_multiplier, 1.5);
+        assert_eq!(NNDescentBuilder::from_vec(data, 10, 2).candidate_cap_multiplier, 1.5);
     }
 
     #[test]

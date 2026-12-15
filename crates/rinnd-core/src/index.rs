@@ -106,8 +106,8 @@ pub struct NNDescentIndex<D: Distance<f32>> {
 }
 
 /// Leaf size of the hub search tree unless set: the number of points a search
-/// starts from (32-64 searched fastest on VIBE's datasets).
-pub const DEFAULT_HUB_LEAF_SIZE: usize = 48;
+/// starts from (pynndescent's `DEFAULT_SEARCH_TREE_LEAF_SIZE`).
+pub const DEFAULT_HUB_LEAF_SIZE: usize = 30;
 
 /// How [`NNDescentIndex::prepare`] numbers the points (and lays out their rows).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1015,9 +1015,9 @@ impl<'a> NNDescentBuilder<'a> {
     }
 
     /// The number of NN-descent iterations a build of `n_points` points uses
-    /// when none is set.
+    /// when none is set: `max(5, round(log2(n)))`, as in pynndescent.
     pub fn default_n_iters(n_points: usize) -> usize {
-        ((n_points as f64).log2().ceil() as usize).max(5)
+        ((n_points.max(1) as f64).log2().round() as usize).max(5)
     }
 
     /// Set the convergence delta.
@@ -1200,15 +1200,7 @@ impl<'a> NNDescentBuilder<'a> {
         correction: Option<fn(f32) -> f32>,
     ) -> GraphBuildResult {
         let build_start = Instant::now();
-        let angular = matches!(
-            self.metric,
-            Metric::Cosine
-                | Metric::InnerProduct
-                | Metric::Dot
-                | Metric::Correlation
-                | Metric::TrueAngular
-                | Metric::TSSS
-        );
+        let angular = self.metric.angular_trees();
         let leaf_size = self
             .leaf_size
             .unwrap_or_else(|| (5 * self.n_neighbors).min(256).max(60));
@@ -1317,15 +1309,7 @@ impl<'a> NNDescentBuilder<'a> {
         correction: Option<fn(f32) -> f32>,
     ) -> NNDescentIndex<D> {
         let build_start = Instant::now();
-        let angular = matches!(
-            self.metric,
-            Metric::Cosine
-                | Metric::InnerProduct
-                | Metric::Dot
-                | Metric::Correlation
-                | Metric::TrueAngular
-                | Metric::TSSS
-        );
+        let angular = self.metric.angular_trees();
 
         // Compute default parameters based on data size
         let leaf_size = self

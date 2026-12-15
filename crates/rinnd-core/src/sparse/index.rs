@@ -14,7 +14,7 @@ use super::tree::{build_sparse_forest, SparseFlatTree};
 use crate::distance::Metric;
 use crate::graph::{NeighborGraph, SearchGraph};
 use crate::heap::NeighborHeap;
-use crate::index::{BuildStats, GraphBuildResult, VertexOrder};
+use crate::index::{BuildStats, GraphBuildResult, VertexOrder, DEFAULT_HUB_LEAF_SIZE};
 use crate::nndescent::{nn_descent_from_leaves, NNDescentParams, NNDescentStats, PairSource};
 use crate::rng::FastRng;
 use crate::search::{greedy_search_from_leaves, SearchWorkspace};
@@ -46,28 +46,6 @@ fn row_aux(data: &CsrMatrix) -> Vec<RowAux> {
     (0..data.n_rows()).into_par_iter().map(|i| RowAux::of(data.row(i))).collect()
 }
 
-/// Whether trees for `metric` split by angle: pynndescent's angular metrics
-/// (which add dice, jaccard, hellinger and hamming to the dense ones), and
-/// inner_product, which pynndescent has for dense data only, as for dense.
-fn angular_trees(metric: Metric) -> bool {
-    matches!(
-        metric,
-        Metric::Cosine
-            | Metric::InnerProduct
-            | Metric::Dot
-            | Metric::Correlation
-            | Metric::TrueAngular
-            | Metric::TSSS
-            | Metric::Dice
-            | Metric::Jaccard
-            | Metric::Hellinger
-            | Metric::Hamming
-    )
-}
-
-/// Leaf size of the sparse hub search tree: pynndescent's
-/// `DEFAULT_SEARCH_TREE_LEAF_SIZE`.
-pub const DEFAULT_SPARSE_HUB_LEAF_SIZE: usize = 30;
 
 /// Builder for [`SparseNNDescentIndex`]; options and defaults as
 /// [`crate::NNDescentBuilder`].
@@ -192,7 +170,7 @@ impl SparseNNDescentBuilder {
                 .n_iters
                 .unwrap_or_else(|| crate::index::NNDescentBuilder::default_n_iters(n_points)),
             delta: self.delta,
-            angular: angular_trees(self.metric),
+            angular: self.metric.angular_trees(),
             max_depth: 200,
             verbose: self.verbose,
             ..NNDescentParams::default()
@@ -300,8 +278,8 @@ impl SparseNNDescentBuilder {
             reverse_diversify: self.reverse_diversify,
             pruning_degree_multiplier: self.pruning_degree_multiplier,
             vertex_order_method: self.vertex_order,
-            search_tree_leaf_size: self.search_tree_leaf_size.unwrap_or(DEFAULT_SPARSE_HUB_LEAF_SIZE),
-            angular_trees: angular_trees(self.metric),
+            search_tree_leaf_size: self.search_tree_leaf_size.unwrap_or(DEFAULT_HUB_LEAF_SIZE),
+            angular_trees: self.metric.angular_trees(),
             prepared: false,
             data: self.data,
             aux,

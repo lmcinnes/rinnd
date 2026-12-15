@@ -582,8 +582,10 @@ Searches start from the points in their query's leaf of a search tree, which
 on the hyperplane between two of its three highest in-degree points ("hubs"),
 taking the most balanced pair, or moving it to the median margin when no pair
 puts 10% of the points on its smaller side. Its leaf size,
-`search_tree_leaf_size` (default 48), is the number of points a search starts
-from, and `search_tree_leaf_budget` (default 1) visits more leaves. The tree
+`search_tree_leaf_size` (default 30, as in pynndescent), is the number of
+points a search starts from, and `search_tree_leaf_budget` (default 1) visits
+more leaves. When the leaves hold fewer than `min(k, n_neighbors + 1)` points,
+the search adds random points up to that many, as pynndescent's does. The tree
 also sets the default (`vertex_order="tree"`) layout. The construction forest
 only provides the graph's initial neighbours, so the build keeps just its
 leaves.
@@ -616,9 +618,8 @@ The sparse path follows pynndescent's handling of sparse data:
 - The build uses sparse random projection trees (hyperplanes between two
   points). They are angular for pynndescent's angular metrics, which include
   dice, jaccard, hellinger and hamming.
-- Searches start from a hub search tree built over the k-NN graph. Its
-  `search_tree_leaf_size` defaults to 30, pynndescent's default, where dense
-  indexes default to 48.
+- Searches start from a hub search tree built over the k-NN graph, as for
+  dense data.
 - Searches expand while a candidate is within `(1 + epsilon)` times the
   current k-th distance, as pynndescent's sparse search does. Dense searches
   use `kth + epsilon * (kth - min_distance)`.

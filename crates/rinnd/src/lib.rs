@@ -92,7 +92,8 @@ fn install_in_pool<R: Send>(
 ///     Candidates sampled per point in each NN-descent iteration, used as
 ///     given; defaults to ``min(60, n_neighbors)``, as in pynndescent.
 /// n_iters : int, optional
-///     Number of NN-descent iterations.
+///     Number of NN-descent iterations; defaults to
+///     ``max(5, round(log2(n_samples)))``, as in pynndescent.
 /// delta : float, default=0.001
 ///     Convergence threshold (early stopping if fewer than delta*n*k updates).
 /// random_state : int, optional
@@ -148,7 +149,7 @@ fn install_in_pool<R: Send>(
 ///     order of the first search tree, or by reverse Cuthill-McKee on the
 ///     search graph, which places graph neighbours close together in memory.
 /// search_tree_leaf_size : int, optional
-///     Leaf size of the search tree (default 48, or 30 for sparse data):
+///     Leaf size of the search tree (default 30, as in pynndescent):
 ///     the number of points a search starts from. ``prepare()`` builds the tree from the k-NN graph,
 ///     splitting each node between two of its highest in-degree points
 ///     ("hubs"), as pynndescent does; it also sets the 'tree' vertex order. A
@@ -191,8 +192,7 @@ fn install_in_pool<R: Send>(
 /// and ``search_tree_leaf_budget``. Quantization, normalization, query
 /// samples, progressive builds and breadth-first tree builds raise
 /// ``ValueError``. As in pynndescent, searches start from a hub search tree
-/// (``search_tree_leaf_size`` defaults to 30 for sparse data) and expand
-/// while candidates are within ``(1 + epsilon)`` times the current k-th
+/// and expand while candidates are within ``(1 + epsilon)`` times the current k-th
 /// distance. ``export_search_tree`` raises ``ValueError``. A sparse index takes sparse or dense
 /// queries (dense ones are converted); a dense index raises ``TypeError``
 /// for sparse queries.

@@ -326,6 +326,15 @@ For squared-L2 raw dumps, the Rust `graph_bench` example accepts
 
 ## Sparse input vs pynndescent (2026-12-15)
 
+**These results are invalid and await a rerun.** rinnd was built with
+`n_neighbors=14` against pynndescent's 15. pynndescent keeps 15 neighbours
+internally, so it had a wider NN-descent heap, a larger forest leaf size and
+a search graph built from 15 neighbours. The script now builds rinnd with 15
+and keeps the first 14. In a newsgroups probe at that setting, rinnd's graph
+recall@14 was 0.8859 (pynndescent 0.8816) and its recall@90 was 0.8578
+(pynndescent 0.8578). The timings and recalls below are from the old
+setting.
+
 `sparse_vs_pynndescent.py` times scipy sparse input at openTSNE's settings for 90
 neighbours (perplexity 30).
 - Build settings: a 15-NN graph (14 for rinnd, which excludes the point itself),

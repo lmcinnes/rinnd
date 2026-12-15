@@ -1,10 +1,13 @@
 """Sparse k-NN at openTSNE's parameters: rinnd (sparse and dense) vs pynndescent.
 
 openTSNE at perplexity 30 needs 90 neighbours: it builds a 15-neighbour graph
-(pynndescent's includes each point itself; rinnd's excludes it, so rinnd
-builds 14) with ``n_trees = 5 + round(sqrt(n) / 20)``, ``n_iters =
-max(5, round(log2 n))`` and ``max_candidates = 60``, then queries every point
-for 91 neighbours at epsilon 0.1 and drops each point itself.
+with ``n_trees = 5 + round(sqrt(n) / 20)``, ``n_iters = max(5, round(log2 n))``
+and ``max_candidates = 60``, then queries every point for 91 neighbours at
+epsilon 0.1 and drops each point itself. pynndescent keeps 15 neighbours
+internally and reports the point itself in place of the furthest; rinnd's
+graph excludes the point itself, so rinnd also builds 15 and the first 14 are
+kept, which gives both libraries the same heap width, forest leaf size and
+search graph.
 
 Recall@90 is measured on a sample of points against exact neighbours,
 computed in blocks of at most ~200 MB: a returned neighbour is a hit when its
@@ -162,10 +165,10 @@ def run_rinnd(data, metric, dense, epsilons):
 
     x = data.toarray() if dense else data
     started = time.perf_counter()
-    index = rinnd.RINND(x, metric=metric, n_neighbors=14, random_state=42, n_jobs=THREADS, **openTSNE_params(data.shape[0]))
+    index = rinnd.RINND(x, metric=metric, n_neighbors=15, random_state=42, n_jobs=THREADS, **openTSNE_params(data.shape[0]))
     index.prepare()
     build = time.perf_counter() - started
-    graph = index.neighbor_graph[0]
+    graph = index.neighbor_graph[0][:, :14]
     for epsilon in epsilons:
         started = time.perf_counter()
         indices, _ = index.query(x, k=K + 1, epsilon=epsilon)

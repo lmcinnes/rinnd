@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/rinnd_logo.png" width="600" alt="RINND Logo">
+</p>
+
 # RINND
 
 A high-performance Rust implementation of the [NN-Descent](https://dl.acm.org/doi/10.1145/1963405.1963487) algorithm for approximate k-nearest neighbor graph construction and search.

@@ -27,3 +27,5 @@ dist/
 # Benchmarking
 ann-benchmarks/
 /benchmarks/results/
+# Sphinx docs
+docs/_build/

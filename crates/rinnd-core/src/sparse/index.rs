@@ -4,15 +4,17 @@
 //! forest initializes NN-descent, whose local joins and updates are the dense
 //! path's (through [`PairSource`]); the search graph is diversified as for
 //! dense data, and queries run the same greedy graph search, started from a
-//! sparse random projection tree.
+//! leaf of a hub search tree with pynndescent's sparse search radius and
+//! seeding.
 
 use super::csr::{CsrMatrix, SparseRow};
 use super::distance::{RowAux, SparseDistance};
-use super::tree::{build_sparse_forest, build_sparse_tree, SparseFlatTree};
+use super::hub_tree::build_sparse_hub_tree;
+use super::tree::{build_sparse_forest, SparseFlatTree};
 use crate::distance::Metric;
 use crate::graph::{NeighborGraph, SearchGraph};
 use crate::heap::NeighborHeap;
-use crate::index::{BuildStats, GraphBuildResult, VertexOrder, DEFAULT_HUB_LEAF_SIZE};
+use crate::index::{BuildStats, GraphBuildResult, VertexOrder};
 use crate::nndescent::{nn_descent_from_leaves, NNDescentParams, NNDescentStats, PairSource};
 use crate::rng::FastRng;
 use crate::search::{greedy_search_from_leaves, SearchWorkspace};
@@ -44,13 +46,28 @@ fn row_aux(data: &CsrMatrix) -> Vec<RowAux> {
     (0..data.n_rows()).into_par_iter().map(|i| RowAux::of(data.row(i))).collect()
 }
 
-/// Whether trees for `metric` split by angle (as for dense data).
+/// Whether trees for `metric` split by angle: pynndescent's angular metrics
+/// (which add dice, jaccard, hellinger and hamming to the dense ones), and
+/// inner_product, which pynndescent has for dense data only, as for dense.
 fn angular_trees(metric: Metric) -> bool {
     matches!(
         metric,
-        Metric::Cosine | Metric::InnerProduct | Metric::Dot | Metric::Correlation | Metric::TrueAngular | Metric::TSSS
+        Metric::Cosine
+            | Metric::InnerProduct
+            | Metric::Dot
+            | Metric::Correlation
+            | Metric::TrueAngular
+            | Metric::TSSS
+            | Metric::Dice
+            | Metric::Jaccard
+            | Metric::Hellinger
+            | Metric::Hamming
     )
 }
+
+/// Leaf size of the sparse hub search tree: pynndescent's
+/// `DEFAULT_SEARCH_TREE_LEAF_SIZE`.
+pub const DEFAULT_SPARSE_HUB_LEAF_SIZE: usize = 30;
 
 /// Builder for [`SparseNNDescentIndex`]; options and defaults as
 /// [`crate::NNDescentBuilder`].
@@ -283,7 +300,7 @@ impl SparseNNDescentBuilder {
             reverse_diversify: self.reverse_diversify,
             pruning_degree_multiplier: self.pruning_degree_multiplier,
             vertex_order_method: self.vertex_order,
-            search_tree_leaf_size: self.search_tree_leaf_size.unwrap_or(DEFAULT_HUB_LEAF_SIZE),
+            search_tree_leaf_size: self.search_tree_leaf_size.unwrap_or(DEFAULT_SPARSE_HUB_LEAF_SIZE),
             angular_trees: angular_trees(self.metric),
             prepared: false,
             data: self.data,
@@ -381,9 +398,9 @@ impl<D: SparseDistance> SparseNNDescentIndex<D> {
         self.build_stats.search_graph_seconds = started.elapsed().as_secs_f64();
 
         let started = Instant::now();
-        let mut rng = FastRng::new(self.rng_seed ^ 0x5eed_5eed_5eed_5eed);
-        let mut tree = build_sparse_tree(
-            &self.data, &self.aux, self.search_tree_leaf_size, &mut rng, self.angular_trees, 200,
+        // The hub tree over the k-NN graph, as pynndescent's prepare() builds.
+        let mut tree = build_sparse_hub_tree(
+            &self.data, &self.aux, &self.neighbor_indices, self.search_tree_leaf_size, 200, self.angular_trees,
         );
         self.build_stats.search_tree_seconds = started.elapsed().as_secs_f64();
 
@@ -628,8 +645,12 @@ mod tests {
                 assert_eq!(distances[q * 5 + slot], expected, "row {q}: {:?}", &found[q * 5..q * 5 + 5]);
             }
         }
-        // Non-empty rows find themselves.
+        // Non-empty rows find themselves, except some whose search starts in
+        // another cluster: clusters use their own columns, so the graph has a
+        // component per cluster, and a row sharing no column with a tree
+        // node's hubs has a zero margin there, which sends it to a random
+        // side (as in pynndescent).
         let hits = (20..500).filter(|&q| found[q * 5] == q as i32 || distances[q * 5] == 0.0).count();
-        assert!(hits >= 470, "{hits} of 480 rows found themselves");
+        assert!(hits >= 456, "{hits} of 480 rows found themselves");
     }
 }

@@ -610,11 +610,24 @@ the metrics `euclidean`/`l2`, `sqeuclidean`, `manhattan`, `chebyshev`,
 `hamming`, `jaccard`, `matching`, `dice`, `kulsinski`, `rogerstanimoto`,
 `russellrao`, `sokalmichener`, `sokalsneath` and `yule`, plus
 `graph_only=True` and pickling. Quantization, normalization, query samples
-and progressive or breadth-first builds raise `ValueError`. The build uses
-sparse random projection trees (hyperplanes between two points, as
-pynndescent's sparse trees) and searches start from a sparse random
-projection tree rather than a hub tree. A sparse index converts dense
-queries; a dense index rejects sparse queries with `TypeError`.
+and progressive or breadth-first builds raise `ValueError`.
+
+The sparse path follows pynndescent's handling of sparse data:
+- The build uses sparse random projection trees (hyperplanes between two
+  points). They are angular for pynndescent's angular metrics, which include
+  dice, jaccard, hellinger and hamming.
+- Searches start from a hub search tree built over the k-NN graph. Its
+  `search_tree_leaf_size` defaults to 30, pynndescent's default, where dense
+  indexes default to 48.
+- Searches expand while a candidate is within `(1 + epsilon)` times the
+  current k-th distance, as pynndescent's sparse search does. Dense searches
+  use `kth + epsilon * (kth - min_distance)`.
+- A row sharing no column with a tree node's hubs has a zero margin there, and
+  a search takes a random side at such a node. On data whose clusters share no
+  columns, this can start a query in another cluster, as it does in pynndescent.
+
+A sparse index converts dense queries; a dense index rejects sparse queries
+with `TypeError`.
 
 ### Pickling
 

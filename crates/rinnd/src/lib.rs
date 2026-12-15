@@ -147,8 +147,8 @@ fn install_in_pool<R: Send>(
 ///     order of the first search tree, or by reverse Cuthill-McKee on the
 ///     search graph, which places graph neighbours close together in memory.
 /// search_tree_leaf_size : int, optional
-///     Leaf size of the search tree (default 48): the number of points a
-///     search starts from. ``prepare()`` builds the tree from the k-NN graph,
+///     Leaf size of the search tree (default 48, or 30 for sparse data):
+///     the number of points a search starts from. ``prepare()`` builds the tree from the k-NN graph,
 ///     splitting each node between two of its highest in-degree points
 ///     ("hubs"), as pynndescent does; it also sets the 'tree' vertex order. A
 ///     query sample's tree (``query_sample``) replaces it for searches.
@@ -189,8 +189,10 @@ fn install_in_pool<R: Send>(
 /// ``pruning_degree_multiplier``, ``vertex_order``, ``search_tree_leaf_size``
 /// and ``search_tree_leaf_budget``. Quantization, normalization, query
 /// samples, progressive builds and breadth-first tree builds raise
-/// ``ValueError``. The search tree is a sparse random projection tree, and
-/// ``export_search_tree`` returns None. A sparse index takes sparse or dense
+/// ``ValueError``. As in pynndescent, searches start from a hub search tree
+/// (``search_tree_leaf_size`` defaults to 30 for sparse data) and expand
+/// while candidates are within ``(1 + epsilon)`` times the current k-th
+/// distance. ``export_search_tree`` raises ``ValueError``. A sparse index takes sparse or dense
 /// queries (dense ones are converted); a dense index raises ``TypeError``
 /// for sparse queries.
 ///

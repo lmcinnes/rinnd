@@ -21,7 +21,7 @@ pub use builder::{build_rp_forest, build_rp_tree, rptree_leaf_array};
 pub(crate) use builder::{build_rp_leaf_forest, build_rp_leaf_tree};
 pub use flat_tree::{FlatTree, QuantizedFlatTree};
 pub use hub_tree::build_hub_tree;
-pub(crate) use hub_tree::MIN_SPLIT_BALANCE;
+pub(crate) use hub_tree::accepts_split;
 
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]

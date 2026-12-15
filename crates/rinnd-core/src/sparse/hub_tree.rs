@@ -4,7 +4,7 @@
 //!
 //! Each node considers the hyperplanes between all pairs of its three highest
 //! in-degree points ("hubs", ties to the earlier point) and takes the most
-//! balanced; when none puts at least [`MIN_SPLIT_BALANCE`] of the points on
+//! balanced; when none puts at least `MIN_SPLIT_BALANCE` (10%) of the points on
 //! its smaller side, the most balanced direction is moved to the median
 //! margin, and a node that still cannot be split becomes a leaf. Planes and
 //! margins follow pynndescent's sparse ones: euclidean planes are the
@@ -19,7 +19,7 @@
 use super::csr::{CsrMatrix, SparseRow};
 use super::distance::RowAux;
 use super::tree::SparseFlatTree;
-use crate::tree::MIN_SPLIT_BALANCE;
+use crate::tree::accepts_split;
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -281,8 +281,7 @@ impl Builder<'_> {
             let right = sides.iter().map(|&s| s as usize).sum::<usize>();
             right.min(n - right)
         };
-        let balance = |small: usize| (small as f32 / n as f32) as f64;
-        let accept = |small: usize| small > 0 && balance(small) >= MIN_SPLIT_BALANCE as f64;
+        let accept = |small: usize| accepts_split(small, n);
         // The most balanced candidate, the first on ties.
         let (mut best, mut best_sides, mut best_small) = (0, Vec::new(), 0);
         for candidate in 0..planes.len() {

@@ -324,6 +324,74 @@ python benchmarks/progressive_vibe.py .data/vibe/yi-128-ip.hdf5 --learn --modes 
 For squared-L2 raw dumps, the Rust `graph_bench` example accepts
 `RINND_PROGRESSIVE=sq4` or `sq8` in addition to `auto`, `1` and `0`.
 
+## Sparse input vs pynndescent (2026-12-15)
+
+`sparse_vs_pynndescent.py` times scipy sparse input at openTSNE's settings for 90
+neighbours (perplexity 30).
+- Build settings: a 15-NN graph (14 for rinnd, which excludes the point itself),
+  `n_trees = 5 + round(sqrt(n)/20)`, `n_iters = max(5, round(log2 n))`,
+  `max_candidates = 60`.
+- Query: every point for 91 neighbours, at epsilon 0.1 unless stated.
+- Recall@90 counts a returned neighbour when its exact distance is at most the
+  exact 90th-neighbour distance. It is measured on 2000 sampled points.
+- Machine: M1 Pro, 8 threads, rinnd 0.5.2 (this branch), pynndescent 0.8.
+- Repeats: two interleaved repeats, shown as ranges. The recalls were identical
+  across repeats.
+- pynndescent's numba warm-up (a first call on 2000 rows) took 10–15 s with a
+  warm cache and 60 s cold. It is excluded from the timings.
+- Load averages before each run were 2.5–13, with these exceptions: the first
+  newsgroups repeat at epsilon ≥ 0.15 (16–23), and the second powerlaw-cosine
+  repeat at rinnd epsilon 0.2 and pynndescent (16–22, falling to 2 during the
+  pynndescent run). For each of these the other repeat ran at load ≤ 11, and
+  both repeats appear in the ranges. The load average counts the benchmark's own
+  threads.
+
+| data | method | build s | query s | recall@90 |
+|---|---|---|---|---|
+| 20 Newsgroups TF-IDF, 18,846 × 130,107, 2.9M nnz, cosine | rinnd sparse | 3.7 | 7.6 | 0.840 |
+| | rinnd sparse, eps 0.15 / 0.2 / 0.3 | 3.7 | 10.4 / 13.4 / 19.0 | 0.871 / 0.891 / 0.913 |
+| | pynndescent | 9.0 | 80.7–80.9 | 0.858 |
+| MNIST 70,000 × 784 as CSR, 10.5M nnz, euclidean | rinnd sparse | 5.6 | 4.7–4.8 | 0.994 |
+| | rinnd sparse, eps 0.15 / 0.2 | 5.6 | 6.2 / 8.0 | 0.998 / 0.9995 |
+| | rinnd dense | 1.2–1.7 | 3.7–3.8 | 0.994 |
+| | pynndescent | 9.0 | 47.5 | 0.995 |
+| power-law counts, 200,000 × 20,000, 24.4M nnz, cosine | rinnd sparse | 31–38 | 115–132 | 0.827 |
+| | rinnd sparse, eps 0.15 / 0.2 | 31–38 | 224–265 / 418–494 | 0.894 / 0.936 |
+| | pynndescent | 67–83 | 3379–3841 | 0.950 |
+| same, euclidean | rinnd sparse | 31–32 | 101–103 | 0.434 |
+| | rinnd sparse, eps 0.15 / 0.2 | 31–32 | 195–196 / 290–291 | 0.469 / 0.487 |
+| | pynndescent | 76–77 | 1209–1231 | 0.466 |
+
+At epsilon 0.1, rinnd's sparse queries take 10–33× less time than pynndescent's,
+and its builds 1.6–2.7× less.
+
+At openTSNE's epsilon of 0.1, rinnd's recall is lower on the cosine data: 1.8
+points on newsgroups and 12 points on power-law.
+- On newsgroups, epsilon 0.15 gives 0.871 (above pynndescent's 0.858) in 14 s
+  in total, against pynndescent's 90 s.
+- On power-law, epsilon 0.2 gives 0.936 (below pynndescent's 0.950) in
+  450–530 s, against 3450–3920 s.
+
+The power-law matrix is synthetic (`powerlaw_counts`: 60 cell types, power-law
+gene popularity, log-normal library sizes, log1p counts). Euclidean distance on
+it is near-uniform, so both libraries have low recall there.
+
+The graphs explain part of the gap. rinnd caps NN-descent candidates at
+`min(max_candidates, 60, n_neighbors)` (`nndescent/mod.rs`), dense and sparse
+alike. pynndescent uses `max_candidates` itself. At k = 14 this matters on
+hub-heavy data:
+
+| data | rinnd graph recall@14 | rinnd, cap lifted to 60 | pynndescent |
+|---|---|---|---|
+| newsgroups | 0.754 (build 3.6 s) | 0.869 (5.2 s) | 0.924 (15 s) |
+| newsgroups, densified top 3000 columns | 0.790 sparse, 0.790 dense | | 0.906 |
+| power-law cosine | 0.511 (31 s) | 0.675 (50 s) | 0.693 (71 s) |
+
+Lifting the cap moved query recall@90 only from 0.840 to 0.846 (newsgroups) and
+from 0.827 to 0.840 (power-law). The rest of the gap is the search budget at a
+given epsilon. The cap was left as it is. It is a dense design decision, and
+sparse matches dense.
+
 ## Leaf-join update routing (2026-12-01)
 
 The last part of lmcinnes/pynndescent#309, for the RP-forest leaf join, which

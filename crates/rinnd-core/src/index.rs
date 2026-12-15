@@ -996,7 +996,9 @@ impl<'a> NNDescentBuilder<'a> {
         self
     }
 
-    /// Set the maximum candidates per iteration.
+    /// Set the candidates sampled per point each iteration (default
+    /// `min(60, n_neighbors)`); values above `n_neighbors` admit more reverse
+    /// neighbours, as in pynndescent.
     pub fn max_candidates(mut self, n: usize) -> Self {
         self.max_candidates = Some(n);
         self

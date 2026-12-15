@@ -89,7 +89,8 @@ fn install_in_pool<R: Send>(
 /// leaf_size : int, optional
 ///     Maximum leaf size for RP trees.
 /// max_candidates : int, optional
-///     Maximum number of candidates per iteration.
+///     Candidates sampled per point in each NN-descent iteration, used as
+///     given; defaults to ``min(60, n_neighbors)``, as in pynndescent.
 /// n_iters : int, optional
 ///     Number of NN-descent iterations.
 /// delta : float, default=0.001

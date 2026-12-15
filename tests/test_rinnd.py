@@ -1731,3 +1731,19 @@ def test_sparse_query_errors():
     # Dense input errors are unchanged.
     with pytest.raises(TypeError, match="type mismatch"):
         rinnd.RINND(data.toarray().astype(np.float64))
+
+
+@pytest.mark.parametrize("sparse_input", [False, True])
+def test_max_candidates_is_used_as_given(sparse_input):
+    """As in pynndescent, max_candidates above n_neighbors samples more
+    candidates (it is not capped at n_neighbors), and the default is
+    min(60, n_neighbors)."""
+    data, _ = clustered_data(n_points=2000, n_queries=1, dimension=24)
+    if sparse_input:
+        data = pytest.importorskip("scipy.sparse").csr_matrix(data)
+    options = dict(n_neighbors=5, random_state=3, n_jobs=1, graph_only=True)
+    default = rinnd.RINND(data, **options).neighbor_graph[0]
+    explicit_default = rinnd.RINND(data, max_candidates=5, **options).neighbor_graph[0]
+    wider = rinnd.RINND(data, max_candidates=40, **options).neighbor_graph[0]
+    np.testing.assert_array_equal(default, explicit_default)
+    assert not np.array_equal(default, wider)

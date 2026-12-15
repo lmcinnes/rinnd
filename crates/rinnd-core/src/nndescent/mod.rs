@@ -152,7 +152,8 @@ pub struct NNDescentParams {
     pub n_trees: usize,
     /// Maximum leaf size in RP trees
     pub leaf_size: usize,
-    /// Maximum candidates per iteration
+    /// New and old candidates sampled per point each iteration, used as given
+    /// (as pynndescent does; builders default to `min(60, n_neighbors)`)
     pub max_candidates: usize,
     /// Maximum iterations
     pub n_iters: usize,
@@ -280,7 +281,7 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
 
     #[cfg(feature = "bench-internals")]
     let experiment = join_experiment::Schedule::from_env();
-    let mut effective_max_candidates = params.max_candidates.min(60).min(params.n_neighbors);
+    let mut effective_max_candidates = params.max_candidates;
 
     // A progressive build encodes first: its forest can split the codes.
     let code_started = Instant::now();
@@ -853,7 +854,7 @@ pub(crate) fn nn_descent_from_leaves<S: PairSource>(
 ) -> (NeighborHeap, NNDescentStats) {
     use std::time::Instant;
 
-    let effective_max_candidates = params.max_candidates.min(60).min(params.n_neighbors);
+    let effective_max_candidates = params.max_candidates;
     let threshold = (params.delta * params.n_neighbors as f32 * n_points as f32) as usize;
     let mut stats = NNDescentStats { forest_seconds, ..Default::default() };
 

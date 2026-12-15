@@ -1,47 +1,35 @@
-"""Sanity checks for the paired MIPS study and its aggregate comparisons."""
-
-import json
-from types import SimpleNamespace
+"""Check the VIBE inner-product reader shared by the public benchmarks."""
 
 import h5py
 import numpy as np
 import pytest
 
-rinnd = pytest.importorskip("rinnd")
-from progressive_vibe import fingerprint
-from summarize_mips import compare
-from vibe_mips import run
+pytest.importorskip("rinnd")
+from mips_public import read_split
 
 
-@pytest.mark.skipif(not hasattr(rinnd.RINND, "_replay_mips_search"), reason="needs bench-internals")
-def test_entry_sweep_matches_constructor_and_preserves_pairs(tmp_path, capsys):
-    rng = np.random.default_rng(101)
-    data = rng.standard_normal((401, 24), dtype=np.float32)
-    queries = rng.standard_normal((1000, 24), dtype=np.float32)
+@pytest.mark.parametrize("chunked", [False, True])
+def test_read_split(tmp_path, chunked):
     path = tmp_path / "tiny-ip.hdf5"
+    train = np.arange(60, dtype=np.float32).reshape(15, 4)
+    queries = train[:2].copy()
+    distances = np.sort(-(queries @ train.T), axis=1)
     with h5py.File(path, "w") as f:
         f.attrs["distance"] = "ip"
-        f["train"], f["test"] = data, queries
-        f["distances"] = np.sort(-(queries @ data.T), axis=1)[:, :100]
-    args = SimpleNamespace(dataset=path, sample=64, sample_seed=98, truth_cache=None, learn=False,
-                           seeds=[47], jobs=2, runs=2, k=[10], entries=[0, 64])
-    run(args)
-    records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    assert len(records) == 2
-    fresh = rinnd.RINND(data, metric="mips", progressive_build="sq4", quantization="sq8",
-                        mips_entry_points=64, n_jobs=2, random_state=47, n_neighbors=30)
-    ids, _ = fresh.query_quantized(queries, k=10, candidate_width=20, rerank_width=20, epsilon=.01)
-    replay = next(r for s in records[0]["searches"] if s["bits"] == 8
-                  for r in s["records"] if r["entries"] == 64)
-    assert replay["query_sha256"] == fingerprint(ids)
-    table = list(compare(records))
-    assert len(table) == 4
-    assert all(row["entry_ms"] >= 0 and row["entries"] == 64 for row in table)
-    assert {row["build_bits"] for row in table} == {4, 8}
-    assert {row["search_bits"] for row in table} == {4, 8}
-    with pytest.raises(ValueError, match="duplicate build"):
-        list(compare(records * 2))
-    with pytest.raises(ValueError, match="unpaired"):
-        list(compare(records[:1]))
-    with pytest.raises(ValueError, match="unmatched"):
-        list(compare([dict(records[0], reference_sha256="other"), records[1]]))
+        f.create_dataset("train", data=train, chunks=True if chunked else None)
+        f["test"] = queries
+        f["distances"] = distances
+
+    x, q, d = read_split(path)
+    assert isinstance(x, np.memmap) == (not chunked)
+    np.testing.assert_array_equal(x, train)
+    np.testing.assert_array_equal(q, queries)
+    np.testing.assert_array_equal(d, distances)
+
+
+def test_reject_other_metrics(tmp_path):
+    path = tmp_path / "other.hdf5"
+    with h5py.File(path, "w") as f:
+        f.attrs["distance"] = "cosine"
+    with pytest.raises(ValueError, match="inner product"):
+        read_split(path)

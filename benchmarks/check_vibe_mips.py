@@ -12,9 +12,8 @@ import numpy as np
 import rinnd
 
 from build_comparison import peak_bytes
-from mips_public import learn_split, log
+from mips_public import learn_split, log, read_split
 from progressive_vibe import fingerprint
-from vibe_mips import read_split
 
 
 def definitions(root, dim):

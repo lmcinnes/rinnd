@@ -63,7 +63,7 @@ The adapter reads `{epsilon: 0.0, candidate_width: 120, expansion_budget: 264}`
 as a limit of 264 vertex expansions with 120 finalists. Omit the
 `expansion_budget` key for a radius search. Keep the key order in
 the patch because VIBE turns each mapping into a positional list.
-The [local measurements](../mips-public.md) identify which points to
+The [local measurements](https://github.com/lmcinnes/rinnd/blob/b2e835f2a36dea3b309f8b83d689a82c3b20008a/benchmarks/mips-public.md) identify which points to
 look for near 95% recall@100. The same settings apply to every IP file.
 
 If you already applied the patch from RINND commit `5ee9c50`, only

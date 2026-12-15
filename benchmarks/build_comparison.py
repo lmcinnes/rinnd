@@ -229,7 +229,7 @@ if __name__ == "__main__":
     parser.add_argument("--refinement-audit", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.coverage and not args.worker:
-        parser.error("use candidate_exposure.py --coverage for instrumented measurements")
+        parser.error("--coverage requires an instrumented worker")
     if args.refinement_audit and (args.coverage or not args.worker):
-        parser.error("use join_stages.py --refinement-audit without --coverage")
+        parser.error("--refinement-audit requires an instrumented worker without --coverage")
     run(args)

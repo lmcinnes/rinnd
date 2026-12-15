@@ -8,10 +8,8 @@ import numpy as np
 import rinnd
 
 from build_comparison import peak_bytes
-from mips_bounds import subset
-from mips_public import learn_split, log, measure
+from mips_public import learn_split, log, measure, read_split, subset
 from progressive_vibe import fingerprint
-from vibe_mips import read_split
 
 
 WIDTHS = (100, 120, 150, 200, 250, 300, 400, 600, 800, 1200, 1600, 2400)

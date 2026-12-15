@@ -7,7 +7,14 @@ from pathlib import Path
 
 import numpy as np
 
-from summarize_wide_mips import paired_ci
+
+def paired_ci(delta):
+    # Resample query IDs, keeping all paired seeds together. Conditional on
+    # these graphs. No claim of independence between runs of one query.
+    per_query = delta.mean(axis=0)
+    rng = np.random.default_rng(7105)
+    means = [rng.choice(per_query, size=(100, len(per_query))).mean(axis=1) for _ in range(50)]
+    return np.percentile(np.concatenate(means), [2.5, 97.5])
 
 
 def paired(files):

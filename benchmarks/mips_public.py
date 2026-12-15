@@ -11,13 +11,35 @@ import numpy as np
 import rinnd
 
 from build_comparison import peak_bytes
-from mips_bounds import subset
 from progressive_vibe import fingerprint, query_hits
-from vibe_mips import read_split
+
+
+def subset(n, split):
+    ids = np.random.default_rng(20260930).permutation(n)
+    if split == "tuning":
+        return ids[:n//5]
+    if split == "confirmation":
+        return ids[n//5:]
+    return np.arange(n)
 
 
 def log(*items):
     print(time.strftime("%T"), *items, file=sys.stderr, flush=True)
+
+
+def read_split(path):
+    with h5py.File(path) as f:
+        if f.attrs["distance"] not in ("ip", b"ip"):
+            raise ValueError("expected a VIBE inner product dataset")
+        train = f["train"]
+        offset = train.id.get_offset()
+        if offset is not None and train.dtype == np.float32:
+            data = np.memmap(path, mode="r", dtype=train.dtype, shape=train.shape, offset=offset)
+        else:
+            data = np.asarray(train, dtype=np.float32)
+        queries = np.asarray(f["test"], dtype=np.float32)
+        distances = f["distances"][:]
+    return data, queries, distances
 
 
 def learn_split(path):

@@ -67,26 +67,3 @@ def test_generation_split_and_paired_times():
     b["a", 2]["stats"]["approximate_iterations"] = 3
     with pytest.raises(ValueError, match="iteration count"):
         list(summary({"a": a, "b": b}, {"a": "a", "b": "a"}, set()))
-
-
-def test_three_stage_settings_and_validation():
-    from three_stage import settings, validate
-
-    assert settings("sq8") == ("sq8", {})
-    for bad in ("2-0-38", "3-2-35", "x-2-40", "1-1-45"):
-        with pytest.raises(ValueError):
-            settings(bad)
-    mode, matched = settings("sq8-40-sp")
-    assert mode == "sq8" and matched["RINND_BUILD_WIDTH"] == 40
-    validate(dict(approximate_iterations=3, intermediate_iterations=0, approximate_width=40,
-                  intermediate_width=0), matched)
-    assert settings("2-99-40-sp")[1]["RINND_EARLY_ROUNDS"] == 2
-    mode, config = settings("2-4-38")
-    assert mode == "sq4"
-    stats = dict(intermediate_iterations=2, approximate_iterations=4, intermediate_width=38,
-                 rescore_refresh=0, updates=[10, 9, 4, 1, 0])
-    validate(stats, config)
-    with pytest.raises(RuntimeError):
-        validate(stats, {})
-    with pytest.raises(RuntimeError):
-        validate(dict(stats, updates=[10, 9, 4, 1]), config)

@@ -6,105 +6,22 @@ Graph delivery and single-query throughput are separate workloads. The current
 priority is full-corpus graph delivery, especially for large datasets; query timing
 is not an adoption gate for lossless construction changes with identical graphs.
 
-The [public MIPS study](mips-public.md) varies graph expansions and
-FP16 reranking widths independently for SQ4 and SQ8 on VIBE. The
-[adapter patch and instructions](vibe/README.md) reproduce the shared
-query matrix on the benchmark machine.
+## Benchmark tools
 
-The [initial single-query MIPS study](mips95.md) targets Llama at 95% recall.
-It measures covariance-aware SQ4 rounding, the cost of encoding and
-search with a fixed number of graph expansions on one calling thread.
+| Task | Tools |
+| --- | --- |
+| Generate exact training neighbors | [Ground truth](ground_truth.py) and [Euclidean workloads](euclidean_workloads.py) |
+| Compare builds across seeds | [Build runner](build_comparison.py) and [paired summaries](summarize_builds.py) |
+| Check recall and build features | [Recall benchmark](benchmark_recall.py) and [feature matrix](feature_matrix.py) |
+| Compare progressive builds and single queries on VIBE | [Construction](progressive_vibe.py) and [serial search](single_query_vibe.py) |
+| Run VIBE MIPS benchmarks | [Adapter instructions](vibe/README.md), [runner](run_mips_public.sh) and [summarizer](summarize_mips_public.py) |
 
-The [high-dimensional MIPS study](wide-mips.md) compares query-aware
-SQ4 rounding with ordinary SQ4 and SQ8 search on LeMUR and MUVERA.
-It holds construction fixed and separates the effect of clipping
-from the effect of rounding.
-
-The [centered SQ8 and SQ4 search study](centered-mips.md) traces Llama's
-recall regression to a change in the rows used to estimate clipping
-ranges. It tests a fixed sample and rounding guided by learn queries.
-
-The [progressive construction and MIPS study](progressive-mips-bounds.md)
-compares automatic precision with explicit SQ8 and SQ4 builds, tests
-centered weights on lifted MIPS graphs and measures stopping rules
-against the VIBE epsilon and candidate width settings.
-
-The [join and refinement study](join-stages.md) measures the cost of
-gathering heap thresholds, tiling the progressive leaf joins and writing
-directly to disjoint heaps. It also tests which rows benefit from
-additional work after the switch to FP32.
-
-The [path scarcity study](path-scarcity.md) compares one-way links and
-repeated partners with degree weighting and the packed filter. It tests
-how well these signals predict alternative routes through unseen hubs
-and measures which true edges survive a fixed comparison budget.
-
-The [comparison allocation study](comparison-allocation.md) holds the
-number of non-self comparisons to the baseline budget, measures how
-much recall comes from shifting work to less popular candidates and
-traces repeated pairs across the transition to float distances.
-
-The [degree weighting study](degree-weighting.md) isolates candidate
-priorities across ten paired graph seeds, compares cheaper estimates
-and follows exact reference edges from the first join to the final graph.
-
-The [candidate exposure study](candidate-exposure.md) tests weighted heap
-priorities, shared incoming and outgoing neighbors, and a packed overlap
-test. It measures duplicate proposals separately from rejected updates,
-compares searchable builds with graph-only delivery and replays Yi queries
-on fixed search graphs.
-
-The [SQ8 width and sampling study](sq8-schedule.md) compares six
-schedules on all five datasets with ten paired seeds. It separates
-the cost of wider heaps from the work saved by early single-pass
-sampling, checks both recall measures and replays other join kernels.
-
-The [SQ4 → SQ8 → FP32 study](three-stage.md) compares three-stage
-builds with the current SQ4 and SQ8 schedules and an SQ8 control with
-the same width and sampling. It includes the short MIPS handoff,
-stage costs and a connectivity check on CCNews.
-
-The [SQ4 update generation study](sq4-generation.md) separates work
-on codes from exact refinement. It compares the original and optimized
-FP32 joins with both SQ4 and SQ8 construction on five VIBE datasets.
-
-The [0.5.2 and P3 comparison](cumulative-p3.md) separates earlier
-improvements from changes to candidate construction and temporary memory.
-It measures constructor time, peak RSS and both types of recall with
-isolated processes, plus graph-only time through the first NumPy export.
-
-The [four-dataset MIPS study](vibe-mips.md) crosses SQ4 and SQ8
-construction and search with 0, 256 and 1,024 additional entry
-candidates. It includes sampled graph recall, single-query timings
-and a separate check with query adaptation on Yi and Llama.
-
-The [Yi MIPS study](yi-mips.md) separates changes in the pruned graph,
-hub tree and SQ4 encoding. It also measures additional search entry
-points and checks the new graph-only defaults.
-
-The [ten-seed comparison](precision-policy.md) checks early sampling with
-ordinary SQ4 refinement and adaptive SQ8 handoff on five full datasets.
-The [x86 tile analysis](x86-tiles.md) covers register pressure, runtime
-selection, cross-compilation and the native equivalence benchmark.
-
-The [adaptive handoff study](adaptive-handoff.md) tests an opt-in
-SQ8 switch and precision-specific FP32 stopping rules on the same
-five full datasets. It includes paired graph and query recall, timing,
-and a comparison with early sampling held fixed on Yi and Llama.
-
-The [short-vector handoff study](vibe-handoff.md) compares two code
-rounds and one exact round against the current SQ4 and SQ8 schedules
-on five full datasets. The SQ8 graph gains on Yi and Llama did not
-extend to the cosine datasets. Keep the current defaults.
-
-The [SQ4 join and single-query study](sq4-joins.md) reports the
-paired construction checks, early sampling results and
-single-thread search measurements. The historical results below use
-the implementations available at the time of each comparison.
+The [earlier experiments](https://github.com/lmcinnes/rinnd/tree/b2e835f2a36dea3b309f8b83d689a82c3b20008a/benchmarks)
+include the original sweep scripts and reports.
 
 ## Candidate sampling and update routing
 
-**Keep the default sampler.** The [five additional VIBE datasets](vibe-joins.md)
+**Keep the default sampler.** The [five additional VIBE datasets](https://github.com/lmcinnes/rinnd/blob/b2e835f2a36dea3b309f8b83d689a82c3b20008a/benchmarks/vibe-joins.md)
 showed that the original CCNews and Yi result did not generalize. On GloVe
 with SQ8, single pass lost 11.45 points of graph recall and 1.24 points
 of query recall. The follow-up also compares register-tiled SQ8 joins,

@@ -347,7 +347,7 @@ SQ8 uses the adaptive handoff described below. If it switches in
 the first two rounds with fewer insertions than points in the last
 round, it also refreshes up to three edges per row to start float
 refinement. The [five-dataset
-comparison](benchmarks/precision-policy.md) measured both schedules.
+comparison](https://github.com/lmcinnes/rinnd/blob/b2e835f2a36dea3b309f8b83d689a82c3b20008a/benchmarks/precision-policy.md) measured both schedules.
 
 Both graph-only and searchable builds use automatic precision. For cosine,
 use `normalize=True` to enable it. Unnormalized cosine stays on float32.
@@ -368,7 +368,7 @@ for the speed and recall tradeoffs.
 
 The `n_iters` budget covers both code and float rounds. Rescoring
 survivors alone cannot find missing neighbors. In the
-[short-vector handoff benchmarks](benchmarks/vibe-handoff.md), limiting
+[short-vector handoff benchmarks](https://github.com/lmcinnes/rinnd/blob/b2e835f2a36dea3b309f8b83d689a82c3b20008a/benchmarks/vibe-handoff.md), limiting
 refinement to one float round after two code rounds cost over 17 points
 of sampled graph recall on GloVe for both precisions.
 
@@ -384,14 +384,14 @@ On x86-64, the experimental Cargo feature `x86-tiles` selects 4×4 for
 AVX-512 VNNI, 2×4 for AVX-VNNI or AVX2, and ordinary scoring elsewhere.
 The AVX2 SQ4 kernel handles the four columns in two pairs. Check
 `build_stats["join_tile_kernel"]` and `build_stats["join_tile_rows"]`
-to see the selected path. See [hardware dispatch and validation](benchmarks/x86-tiles.md).
+to see the selected path. See [hardware dispatch and validation](https://github.com/lmcinnes/rinnd/blob/b2e835f2a36dea3b309f8b83d689a82c3b20008a/benchmarks/x86-tiles.md).
 
 On AArch64 with NEON, exact local joins can also score four queries
 against two targets at a time for squared Euclidean and pre-normalized
 cosine or dot distances. The kernel uses 64–512 features and candidate
 lists up to width 60. Each SIMD lane follows the original FP32 addition
 order. This helps short SQ4 builds that switch to exact scoring while
-many edges are still new. See the [update generation measurements](benchmarks/sq4-generation.md).
+many edges are still new. See the [update generation measurements](https://github.com/lmcinnes/rinnd/blob/b2e835f2a36dea3b309f8b83d689a82c3b20008a/benchmarks/sq4-generation.md).
 
 With ordinary sampling, new neighbors missed by the candidate sampler
 can be tried again in the next iteration. To reduce work on wide heaps, try
@@ -408,7 +408,7 @@ sampling rule only during the first two iterations. Later iterations
 resume retries. SQ8 keeps its usual precision schedule and full float
 candidate width. Short SQ4 builds refresh the three nearest edges at
 rescore. This setting and `single_pass_candidates=True` are mutually
-exclusive. See the [join and single-query benchmarks](benchmarks/sq4-joins.md).
+exclusive. See the [join and single-query benchmarks](https://github.com/lmcinnes/rinnd/blob/b2e835f2a36dea3b309f8b83d689a82c3b20008a/benchmarks/sq4-joins.md).
 
 For searchable indexes, try `progressive_build="sq8", adaptive_handoff=True`
 or the same option with `"sq4"`. The adaptive policy controls its
@@ -417,7 +417,7 @@ changes the top neighbors in a small sample of heaps. Both precisions
 use successful insertions to decide how long to refine. The option
 requires a progressive build below 512 internal dimensions and a budget
 of at least three iterations to take effect. Leave both single-pass
-settings at their defaults. The [adaptive handoff study](benchmarks/adaptive-handoff.md)
+settings at their defaults. The [adaptive handoff study](https://github.com/lmcinnes/rinnd/blob/b2e835f2a36dea3b309f8b83d689a82c3b20008a/benchmarks/adaptive-handoff.md)
 reports graph and query recall separately.
 
 Use `degree_weighting=True` in Python or `.degree_weighting(true)` on
@@ -428,7 +428,7 @@ of each new list. This option works for graph-only and searchable
 builds and needs no calibration. It leaves the precision schedule and
 stopping rules in place. It is off by default. Check
 `build_stats["degree_weighting"]` for the selected setting. In the
-[comparison allocation study](benchmarks/comparison-allocation.md),
+[comparison allocation study](https://github.com/lmcinnes/rinnd/blob/b2e835f2a36dea3b309f8b83d689a82c3b20008a/benchmarks/comparison-allocation.md),
 graph recall improved on all 20 graph-only builds. GloVe took about 6%
 longer and some searchable SQ8 builds lost recall.
 
@@ -437,7 +437,7 @@ points less often using per-iteration occurrence counts. It is off by
 default. On GloVe, all-round single-pass SQ8 lost
 11.45 percentage points of graph recall@30. Check graph and query recall
 on representative data before enabling it. See the
-[VIBE results](benchmarks/vibe-joins.md).
+[VIBE results](https://github.com/lmcinnes/rinnd/blob/b2e835f2a36dea3b309f8b83d689a82c3b20008a/benchmarks/vibe-joins.md).
 
 `build_stats["join_pairs"]` counts potential candidate pairs per iteration,
 including self matches skipped during scoring. `build_stats["emitted_updates"]`
@@ -542,14 +542,14 @@ member to the same search beam. The default is zero. A nonzero count
 must be at most the number of rows. The list costs four bytes per point
 and needs no sample queries.
 
-In the [four-dataset VIBE comparison](benchmarks/vibe-mips.md),
+In the [four-dataset VIBE comparison](https://github.com/lmcinnes/rinnd/blob/b2e835f2a36dea3b309f8b83d689a82c3b20008a/benchmarks/vibe-mips.md),
 256 extra candidates improved recall at both k = 10 and k = 100
 on every tested build without a query sample. Try this count first
 when balancing recall and single-query latency. With a query sample,
 the extra starts had much smaller benefits and could slow searches.
 
 For example, the following settings improved recall on
-[VIBE Yi](benchmarks/yi-mips.md) while keeping the faster build.
+[VIBE Yi](https://github.com/lmcinnes/rinnd/blob/b2e835f2a36dea3b309f8b83d689a82c3b20008a/benchmarks/yi-mips.md) while keeping the faster build.
 Measure on your own queries before adopting them.
 
 ```python

@@ -584,6 +584,8 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         initialize_from_leaves_source(
             &mut approximate, &leaf_array, params.leaf_size, &codes, params.one_sided_updates,
         );
+        // pynndescent fills the approximate heaps with exact distances too.
+        fill_random(&mut approximate, &exact, rng);
         // Rescoring only needs the first visit to each vertex. Keep that
         // permutation instead of all trees throughout the code iterations.
         let rescore_order = progressive::leaf_order(&leaf_array, n_points);
@@ -715,6 +717,7 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         initialize_from_leaves(
             &mut graph, &leaf_array, data, dim, distance, params.leaf_size, params.one_sided_updates,
         );
+        fill_random(&mut graph, &exact, rng);
         drop(leaf_array);
         t_init = t_init_start.elapsed();
         graph
@@ -864,6 +867,7 @@ pub(crate) fn nn_descent_from_leaves<S: PairSource>(
         println!("Initializing graph from {} leaves...", leaves.len());
     }
     initialize_from_leaves_source(&mut graph, leaves, params.leaf_size, source, params.one_sided_updates);
+    fill_random(&mut graph, source, rng);
     stats.leaf_initialization_seconds = started.elapsed().as_secs_f64();
 
     let mut candidate_workspace = candidates::CandidateWorkspace::default();
@@ -912,6 +916,33 @@ pub(crate) fn nn_descent_from_leaves<S: PairSource>(
         }
     }
     (graph, stats)
+}
+
+/// pynndescent's `init_random`: each heap the leaf join left short gets as
+/// many random points (flagged new, never the point itself) as it lacks,
+/// drawn in point order. A drawn point already in the heap is not redrawn, so
+/// a heap can stay short, as in pynndescent.
+fn fill_random<S: PairSource>(graph: &mut NeighborHeap, source: &S, rng: &mut FastRng) {
+    let n_points = graph.n_points;
+    if n_points < 2 || graph.k == 0 {
+        return;
+    }
+    for point in 0..n_points {
+        let (indices, _, _) = graph.get_row(point);
+        if indices[0] >= 0 {
+            continue;
+        }
+        let missing = indices.iter().filter(|&&neighbor| neighbor < 0).count();
+        for _ in 0..missing {
+            let mut other = rng.next_index(n_points);
+            while other == point {
+                other = rng.next_index(n_points);
+            }
+            let mut distance = 0.0;
+            source.distances(point as i32, &[other as i32], false, |_, _, d| distance = d);
+            graph.checked_flagged_push(point, other as i32, distance, true);
+        }
+    }
 }
 
 fn leaf_update_capacity(block_size: usize, max_leaf_size: usize, n_threads: usize) -> usize {
@@ -2423,6 +2454,45 @@ mod tests {
                 row.into_iter().take(k).map(|(_, j)| j).collect()
             })
             .collect()
+    }
+
+    #[test]
+    fn fill_random_tops_up_short_heaps_as_pynndescent() {
+        let (n, dim, k) = (200, 4, 6);
+        let data = random_data(n, dim, 3);
+        let pairs = FloatPairs { data: &data, dim, distance: &SquaredEuclidean };
+        let row = |point: usize| &data[point * dim..(point + 1) * dim];
+        let mut graph = NeighborHeap::new(n, k);
+        // Point 0 is full, point 1 has two neighbours (not new), the rest none.
+        for neighbor in 1..=k {
+            graph.checked_flagged_push(0, neighbor as i32, SquaredEuclidean.distance(row(0), row(neighbor)), false);
+        }
+        for neighbor in [5, 9] {
+            graph.checked_flagged_push(1, neighbor, SquaredEuclidean.distance(row(1), row(neighbor as usize)), false);
+        }
+        let full_row = graph.get_row(0).0.to_vec();
+        fill_random(&mut graph, &pairs, &mut FastRng::new(7));
+
+        assert_eq!(graph.get_row(0).0, &full_row[..], "full heaps are left alone");
+        let (indices, _, flags) = graph.get_row(1);
+        assert!(indices.contains(&5) && indices.contains(&9));
+        assert_eq!(flags.iter().filter(|&&f| f == 0).count(), 2, "only drawn points are new");
+        let mut filled = 0;
+        for point in 1..n {
+            let (indices, distances, flags) = graph.get_row(point);
+            for slot in 0..k {
+                let neighbor = indices[slot];
+                if neighbor < 0 {
+                    continue;
+                }
+                filled += 1;
+                assert_ne!(neighbor as usize, point);
+                assert_eq!(distances[slot], SquaredEuclidean.distance(row(point), row(neighbor as usize)));
+                assert!(point == 1 || flags[slot] == 1);
+            }
+        }
+        // A repeated draw is not redrawn, so a few slots may stay empty.
+        assert!(filled >= (n - 1) * k * 95 / 100, "{filled}");
     }
 
     #[test]

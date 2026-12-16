@@ -44,6 +44,8 @@ mod inner_product;
 mod minkowski;
 pub mod quantized;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon;
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod strip;
 #[cfg(feature = "tiled-leaves")]
 mod tile;

@@ -2989,7 +2989,25 @@ fn simd_info() -> String {
         }
     }
 
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        // NEON is part of every AArch64 target Rust builds for; the int8
+        // build kernels also use SDOT where the CPU has it.
+        let mut features = Vec::new();
+        if cfg!(target_feature = "neon") {
+            features.push("NEON");
+        }
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            features.push("DotProd");
+        }
+        if features.is_empty() {
+            "Scalar (no SIMD)".to_string()
+        } else {
+            features.join(", ")
+        }
+    }
+
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     {
         "Scalar (non-x86 platform)".to_string()
     }

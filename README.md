@@ -588,11 +588,52 @@ also sets the default (`vertex_order="tree"`) layout. The construction forest
 only provides the graph's initial neighbours, so the build keeps just its
 leaves.
 
+### Sparse input
+
+`RINND` accepts any scipy sparse matrix or array (CSR, CSC, COO, ...) as data
+and as queries; scipy is not needed for dense input. The data is converted
+to CSR with float32 values, sorted column indices, duplicates summed and
+zeros dropped, leaving the caller's object unchanged.
+
+```python
+import scipy.sparse as sp
+
+X = sp.random(10000, 50000, density=0.001, format="csr")
+index = RINND(X, metric="cosine", n_neighbors=15)
+indices, distances = index.query(X[:10], k=10)
+```
+
+Distances match the dense index on the densified data. Sparse input supports
+the metrics `euclidean`/`l2`, `sqeuclidean`, `manhattan`, `chebyshev`,
+`canberra`, `braycurtis`, `cosine`, `correlation`, `inner_product`,
+`hellinger`, `jensen-shannon`, `symmetric-kl` and the binary metrics
+`hamming`, `jaccard`, `matching`, `dice`, `kulsinski`, `rogerstanimoto`,
+`russellrao`, `sokalmichener`, `sokalsneath` and `yule`, plus
+`graph_only=True` and pickling. Quantization, normalization, query samples
+and progressive or breadth-first builds raise `ValueError`.
+
+The sparse path follows pynndescent's handling of sparse data:
+- The build uses sparse random projection trees (hyperplanes between two
+  points). They are angular for pynndescent's angular metrics, which include
+  dice, jaccard, hellinger and hamming.
+- Searches start from a hub search tree built over the k-NN graph. Its
+  `search_tree_leaf_size` defaults to 30, pynndescent's default, where dense
+  indexes default to 48.
+- Searches expand while a candidate is within `(1 + epsilon)` times the
+  current k-th distance, as pynndescent's sparse search does. Dense searches
+  use `kth + epsilon * (kth - min_distance)`.
+- A row sharing no column with a tree node's hubs has a zero margin there, and
+  a search takes a random side at such a node. On data whose clusters share no
+  columns, this can start a query in another cluster, as it does in pynndescent.
+
+A sparse index converts dense queries; a dense index rejects sparse queries
+with `TypeError`.
+
 ### Pickling
 
 Indexes support `pickle` and `copy.deepcopy`, with every configuration
-(quantized, `metric="mips"`, query-sample adapted and `graph_only=True`
-indexes included):
+(quantized, `metric="mips"`, query-sample adapted, sparse and
+`graph_only=True` indexes included):
 
 ```python
 import pickle
@@ -615,7 +656,8 @@ copies the index into one `bytes` object, so memory peaks at about twice the
 index's size while it runs.
 
 In Rust, the `serde` feature of `rinnd-core` derives `Serialize` and
-`Deserialize` for `NNDescentIndex` and its parts. A deserialized index lacks
+`Deserialize` for `NNDescentIndex`, `sparse::SparseNNDescentIndex` and their
+parts. A deserialized index lacks
 its `distance_correction` (a function pointer), which the caller sets again.
 
 ## Rust Usage

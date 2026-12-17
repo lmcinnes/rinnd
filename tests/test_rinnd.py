@@ -1368,3 +1368,366 @@ def test_unpickling_rejects_foreign_corrupt_and_other_format_states():
     message = re.escape(f"pickled by rinnd {rinnd.version()} in format version 999")
     with pytest.raises(ValueError, match=message):
         rinnd.RINND._from_pickle(other_format)
+
+
+# ---- Sparse input ----
+
+sp = pytest.importorskip("scipy.sparse")
+scipy_distance = pytest.importorskip("scipy.spatial.distance")
+
+# Each sparse metric: the data it is tested on ("real" signed values,
+# "positive" values for the distribution metrics, "binary" 0/1 values), and
+# its scipy name where scipy agrees with rinnd's convention on that data.
+SPARSE_METRICS = {
+    "euclidean": ("real", "euclidean"),
+    "l2": ("real", "euclidean"),
+    "sqeuclidean": ("real", "sqeuclidean"),
+    "manhattan": ("real", "cityblock"),
+    "chebyshev": ("real", "chebyshev"),
+    "canberra": ("real", "canberra"),
+    "braycurtis": ("positive", "braycurtis"),
+    # Cosine distances above 1 (negative correlation) are reported as 1.
+    "cosine": ("positive", "cosine"),
+    "correlation": ("real", "correlation"),
+    "inner_product": ("positive", None),
+    "hellinger": ("positive", None),
+    "jensen-shannon": ("positive", None),
+    "symmetric-kl": ("positive", None),
+    "hamming": ("real", "hamming"),
+    "jaccard": ("binary", "jaccard"),
+    "matching": ("binary", "hamming"),
+    "dice": ("binary", "dice"),
+    "kulsinski": ("binary", None),
+    "rogerstanimoto": ("binary", "rogerstanimoto"),
+    "russellrao": ("binary", "russellrao"),
+    "sokalmichener": ("binary", "rogerstanimoto"),
+    "sokalsneath": ("binary", "sokalsneath"),
+    "yule": ("binary", None),
+}
+
+
+def sparse_data(kind, n_points=120, n_features=30, density=0.15, seed=0):
+    """Sparse data with all-zero rows, duplicate rows and rows sharing no columns."""
+    rng = np.random.default_rng(seed)
+    dense = rng.random((n_points, n_features)).astype(np.float32)
+    dense *= rng.random((n_points, n_features)) < density
+    if kind == "real":
+        dense *= rng.choice([-1, 1], size=dense.shape)
+    elif kind == "binary":
+        dense = (dense != 0).astype(np.float32)
+    dense[:3] = 0  # empty rows
+    dense[5] = dense[4]  # a duplicate row
+    dense[6] = 0
+    dense[6, :2] = 1  # rows 6 and 7 share no columns
+    dense[7] = 0
+    dense[7, 2:4] = 1
+    return sp.csr_matrix(dense)
+
+
+def all_distances(index, queries, n_points):
+    """{(query, point): distance} from a query for every point."""
+    indices, distances = index.query(queries, k=n_points, epsilon=10.0)
+    return {
+        (q, int(i)): float(d)
+        for q in range(indices.shape[0])
+        for i, d in zip(indices[q], distances[q])
+        if i >= 0
+    }
+
+
+@pytest.mark.parametrize("metric", sorted(SPARSE_METRICS))
+def test_sparse_metrics_match_dense_index_and_scipy(metric):
+    kind, scipy_name = SPARSE_METRICS[metric]
+    data = sparse_data(kind)
+    dense = data.toarray()
+    n_points = dense.shape[0]
+    options = dict(metric=metric, n_neighbors=10, random_state=1, n_jobs=1)
+    sparse_index = rinnd.RINND(data, **options)
+    dense_index = rinnd.RINND(dense, **options)
+
+    found = all_distances(sparse_index, data, n_points)
+    expected = all_distances(dense_index, dense, n_points)
+    shared = sorted(set(found) & set(expected))
+    # Searches for every point find most pairs in both indexes.
+    assert len(shared) >= 0.5 * n_points * n_points
+    np.testing.assert_allclose(
+        [found[pair] for pair in shared], [expected[pair] for pair in shared], rtol=1e-4, atol=1e-5
+    )
+
+    if scipy_name is not None:
+        reference = scipy_distance.cdist(dense.astype(np.float64), dense.astype(np.float64), scipy_name)
+        pairs = [pair for pair in found if np.isfinite(reference[pair])]
+        assert len(pairs) >= 0.5 * len(found)
+        np.testing.assert_allclose(
+            [found[pair] for pair in pairs], [reference[pair] for pair in pairs], rtol=1e-4, atol=1e-5
+        )
+
+
+def test_sparse_zero_row_conventions_match_dense():
+    data = sp.csr_matrix(np.array([[0, 0, 0], [0, 0, 0], [1, 2, 0], [-1, -2, 0]], dtype=np.float32))
+    index = rinnd.RINND(data, metric="cosine", n_neighbors=3, random_state=1)
+    indices, distances = index.query(data, k=4, epsilon=10.0)
+    lookup = {(q, int(i)): d for q in range(4) for i, d in zip(indices[q], distances[q])}
+    assert lookup[(0, 1)] == 0.0  # two zero rows
+    assert lookup[(0, 2)] == 1.0  # a zero row and another
+    assert lookup[(2, 3)] == 1.0  # opposite rows: capped at 1, as for dense data
+
+
+def canonical_test_matrix():
+    rng = np.random.default_rng(3)
+    dense = (rng.random((300, 50)) * (rng.random((300, 50)) < 0.1)).astype(np.float32)
+    dense[:2] = 0
+    return sp.csr_matrix(dense)
+
+
+def equivalent_inputs(csr):
+    """The same matrix in other formats and non-canonical forms."""
+    coo = csr.tocoo()
+    # Unsorted indices within rows.
+    unsorted = csr.copy()
+    for row in range(unsorted.shape[0]):
+        start, end = unsorted.indptr[row], unsorted.indptr[row + 1]
+        unsorted.indices[start:end] = unsorted.indices[start:end][::-1]
+        unsorted.data[start:end] = unsorted.data[start:end][::-1]
+    unsorted.has_sorted_indices = False
+    # Duplicates summing to each value, plus explicit zeros.
+    halves = sp.coo_matrix(
+        (
+            np.concatenate([coo.data * 0.5, coo.data * 0.5, np.zeros(10, np.float32)]),
+            (
+                np.concatenate([coo.row, coo.row, np.arange(10)]),
+                np.concatenate([coo.col, coo.col, np.arange(10)]),
+            ),
+        ),
+        shape=csr.shape,
+    )
+    # Explicit zeros: every 7th stored value set to zero, and the same matrix
+    # with them removed.
+    stored_zeros = csr.copy()
+    stored_zeros.data[::7] = 0
+    explicit_zeros = stored_zeros.copy()
+    explicit_zeros.eliminate_zeros()
+    int64 = csr.copy()
+    int64.indices = int64.indices.astype(np.int64)
+    int64.indptr = int64.indptr.astype(np.int64)
+    return {
+        "csc": csr.tocsc(),
+        "coo": coo,
+        "csr_array": sp.csr_array(csr),
+        "coo_array": sp.coo_array(csr),
+        "unsorted": unsorted,
+        "duplicates": halves,
+        "int64": int64,
+        "float64": csr.astype(np.float64),
+    }, (explicit_zeros, stored_zeros)
+
+
+def assert_same_sparse_results(index, other, queries):
+    np.testing.assert_array_equal(index.neighbor_graph[0], other.neighbor_graph[0])
+    np.testing.assert_array_equal(index.neighbor_graph[1], other.neighbor_graph[1])
+    for got, want in zip(other.query(queries, k=10), index.query(queries, k=10)):
+        np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize("metric", ["euclidean", "cosine"])
+def test_sparse_formats_and_noncanonical_input_give_identical_results(metric):
+    csr = canonical_test_matrix()
+    options = dict(metric=metric, n_neighbors=8, random_state=2, n_jobs=1)
+    index = rinnd.RINND(csr, **options)
+    inputs, (without_zeros, with_zeros) = equivalent_inputs(csr)
+    for name, data in inputs.items():
+        snapshot = (data.copy(), getattr(data, "has_sorted_indices", None))
+        other = rinnd.RINND(data, **options)
+        assert_same_sparse_results(index, other, csr)
+        # The query also accepts every form.
+        for got, want in zip(index.query(data, k=10), index.query(csr, k=10)):
+            np.testing.assert_array_equal(got, want, err_msg=name)
+        # The caller's object is unchanged.
+        assert (data != snapshot[0]).nnz == 0, name
+        assert type(data) is type(snapshot[0])
+        if snapshot[1] is not None:
+            assert data.has_sorted_indices == snapshot[1], name
+    # Stored zeros are dropped.
+    assert with_zeros.nnz > without_zeros.nnz
+    assert_same_sparse_results(
+        rinnd.RINND(without_zeros, **options), rinnd.RINND(with_zeros, **options), csr
+    )
+
+
+def test_sparse_input_is_not_modified():
+    csr = canonical_test_matrix()
+    unsorted = equivalent_inputs(csr)[0]["unsorted"]
+    before = (unsorted.indptr.copy(), unsorted.indices.copy(), unsorted.data.copy())
+    rinnd.RINND(unsorted, n_neighbors=5)
+    np.testing.assert_array_equal(unsorted.indptr, before[0])
+    np.testing.assert_array_equal(unsorted.indices, before[1])
+    np.testing.assert_array_equal(unsorted.data, before[2])
+    assert not unsorted.has_sorted_indices
+
+
+def sparse_clusters(n_points=3000, n_queries=100, n_features=2000, seed=0):
+    rng = np.random.default_rng(seed)
+    centers = rng.integers(0, n_features, size=(20, 30))
+    rows, cols, vals = [], [], []
+    for i in range(n_points + n_queries):
+        center = centers[i % 20]
+        chosen = np.unique(np.concatenate([center[rng.random(30) < 0.7], rng.integers(0, n_features, 5)]))
+        rows.extend([i] * len(chosen))
+        cols.extend(chosen)
+        vals.extend(rng.random(len(chosen)) + 0.1)
+    data = sp.csr_matrix((vals, (rows, cols)), shape=(n_points + n_queries, n_features), dtype=np.float32)
+    return data[:n_points], data[n_points:]
+
+
+@pytest.mark.parametrize("metric", ["euclidean", "cosine", "manhattan", "jaccard"])
+def test_sparse_graph_and_queries_have_high_recall(metric):
+    data, queries = sparse_clusters()
+    index = rinnd.RINND(data, metric=metric, n_neighbors=15, random_state=3)
+    scipy_name = {"manhattan": "cityblock"}.get(metric, metric)
+    dense, dense_queries = data.toarray().astype(np.float64), queries.toarray().astype(np.float64)
+    if metric == "jaccard":
+        dense, dense_queries = dense != 0, dense_queries != 0
+
+    graph, graph_distances = index.neighbor_graph
+    assert graph.shape == (3000, 15) and graph.dtype == np.int32 and graph_distances.dtype == np.float32
+    assert not np.any(graph == np.arange(3000)[:, None]), "the graph excludes each point itself"
+    sample = np.arange(0, 3000, 15)
+    exact = scipy_distance.cdist(dense[sample], dense, scipy_name)
+    exact[np.arange(len(sample)), sample] = np.inf
+    truth = np.argsort(exact, axis=1, kind="stable")[:, :15]
+    # Ties make neighbour identity ambiguous: compare by distance.
+    kth = np.take_along_axis(exact, truth, axis=1)[:, -1:]
+    hits = np.take_along_axis(exact, graph[sample], axis=1) <= kth + 1e-6
+    assert hits.mean() > 0.95
+
+    indices, distances = index.query(queries, k=10)
+    assert indices.shape == (100, 10) and indices.dtype == np.int32 and distances.dtype == np.float32
+    exact = scipy_distance.cdist(dense_queries, dense, scipy_name)
+    kth = np.sort(exact, axis=1)[:, 9:10]
+    recall = (np.take_along_axis(exact, indices, axis=1) <= kth + 1e-6).mean()
+    # The clusters use their own columns, so the graph has a component per
+    # cluster, and a query whose tree leaf lies in another cluster (rows
+    # sharing no column with a node's hubs go to a random side) cannot reach
+    # its neighbours, at any epsilon. pynndescent, whose search this follows,
+    # gets 0.82-0.84 (jaccard), 0.82-0.87 (cosine) and 0.955-0.975
+    # (euclidean) on this data for random_state 3-5.
+    assert recall >= 0.75, recall
+    np.testing.assert_allclose(distances, np.take_along_axis(exact, indices, axis=1), rtol=1e-4, atol=1e-5)
+    assert np.all(np.diff(distances, axis=1) >= 0)
+
+
+def test_sparse_query_forms_and_padding():
+    data, queries = sparse_clusters(n_points=500, n_queries=20, n_features=300)
+    index = rinnd.RINND(data, n_neighbors=10, random_state=4)
+    sparse_result = index.query(queries, k=10)
+    dense_result = index.query(queries.toarray().astype(np.float32), k=10)
+    for got, want in zip(dense_result, sparse_result):
+        np.testing.assert_array_equal(got, want)
+    for row in range(3):
+        single = index.query_one(queries[row], k=10)
+        assert single[0].shape == (10,) and single[0].dtype == np.int32
+        np.testing.assert_array_equal(single[0], sparse_result[0][row])
+        np.testing.assert_allclose(single[1], sparse_result[1][row])
+        dense_single = index.query_one(queries[row].toarray()[0].astype(np.float32), k=10)
+        np.testing.assert_array_equal(dense_single[0], sparse_result[0][row])
+        np.testing.assert_array_equal(index.query_one_indices(queries[row], k=10), sparse_result[0][row])
+    # More neighbours than points: -1 and infinite distances pad the rows.
+    small = rinnd.RINND(data[:20], n_neighbors=5, random_state=4)
+    indices, distances = small.query(queries[:2], k=25)
+    assert np.all(indices[:, 20:] == -1) and np.all(np.isinf(distances[:, 20:]))
+    assert sorted(indices[0, :20]) == list(range(20))
+
+
+def test_sparse_options_and_graph_only():
+    data, queries = sparse_clusters(n_points=800, n_queries=10, n_features=300)
+    graph_only = rinnd.RINND(data, n_neighbors=10, random_state=5, graph_only=True, n_jobs=1)
+    full = rinnd.RINND(data, n_neighbors=10, random_state=5, n_jobs=1)
+    np.testing.assert_array_equal(graph_only.neighbor_graph[0], full.neighbor_graph[0])
+    with pytest.raises(ValueError, match="search is disabled"):
+        graph_only.query(queries)
+    rcm = rinnd.RINND(data, n_neighbors=10, random_state=5, vertex_order="rcm", search_tree_leaf_size=20,
+                      search_tree_leaf_budget=2, diversify_alpha=1.2, n_trees=3, leaf_size=40, n_iters=3,
+                      max_candidates=10, n_jobs=2)
+    assert rcm.query(queries, k=5)[0].shape == (10, 5)
+    with pytest.raises(ValueError, match="no retained search tree"):
+        rcm.export_search_tree()
+    # random_state controls the build.
+    other = rinnd.RINND(data, n_neighbors=10, random_state=6, n_jobs=1)
+    assert not np.array_equal(other.neighbor_graph[0], full.neighbor_graph[0])
+
+
+def test_sparse_verbose_reports_progress(capfd):
+    data, _ = sparse_clusters(n_points=300, n_queries=1, n_features=200)
+    rinnd.RINND(data, n_neighbors=5, verbose=True)
+    assert "sparse RP forest" in capfd.readouterr().out
+
+
+def test_sparse_pickling_gives_identical_results():
+    data, queries = sparse_clusters(n_points=600, n_queries=20, n_features=300)
+    for metric in ["euclidean", "cosine", "jaccard"]:
+        index = rinnd.RINND(data, metric=metric, n_neighbors=8, random_state=7, n_jobs=1)
+        for restored in (pickle.loads(pickle.dumps(index)), copy.deepcopy(index)):
+            assert_same_results(index, restored, queries.toarray().astype(np.float32), None)
+            for got, want in zip(restored.query(queries, k=10), index.query(queries, k=10)):
+                np.testing.assert_array_equal(got, want)
+    graph_only = rinnd.RINND(data, n_neighbors=8, graph_only=True)
+    restored = pickle.loads(pickle.dumps(graph_only))
+    np.testing.assert_array_equal(restored.neighbor_graph[0], graph_only.neighbor_graph[0])
+
+
+def test_sparse_indexes_keep_their_arguments():
+    data, _ = sparse_clusters(n_points=600, n_queries=1, n_features=300)
+    index = rinnd.RINND(data, metric="cosine", n_neighbors=8, random_state=7, leaf_size=40)
+    dense = rinnd.RINND(data.toarray().astype(np.float32), metric="cosine", n_neighbors=8, random_state=7)
+    # The defaults resolve from the number of points, as for dense input.
+    assert (index.n_trees, index.n_iters) == (dense.n_trees, dense.n_iters)
+    assert (index.metric, index.leaf_size, index.dim) == ("cosine", 40, 300)
+    assert argument_attributes(pickle.loads(pickle.dumps(index))) == argument_attributes(index)
+
+
+def test_sparse_pickle_corruption_is_rejected():
+    data, _ = sparse_clusters(n_points=200, n_queries=1, n_features=100)
+    state = pickle_state(rinnd.RINND(data, n_neighbors=5, random_state=1))
+    with pytest.raises(ValueError, match="corrupt RINND pickle"):
+        rinnd.RINND._from_pickle(state[: len(state) // 2])
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        (dict(metric="true_angular"), "metric 'true_angular' is not supported for sparse input; supported metrics: euclidean"),
+        (dict(metric="dot"), "not supported for sparse input"),
+        (dict(metric="mips"), "metric='mips' is not supported for sparse input"),
+        (dict(metric="cosine", normalize=True), "normalize=True is not supported"),
+        (dict(quantization="sq8"), "quantization is not supported"),
+        (dict(progressive_build=True), "progressive_build=True is not supported"),
+        (dict(tree_build_strategy="breadth_first"), "tree_build_strategy='breadth_first' is not supported"),
+        (dict(tree_build_strategy="sideways"), "Unknown tree_build_strategy"),
+        (dict(metric="nonsense"), "Unknown metric"),
+    ],
+)
+def test_sparse_rejects_unsupported_metrics_and_options(options, message):
+    data = canonical_test_matrix()
+    with pytest.raises(ValueError, match=re.escape(message)):
+        rinnd.RINND(data, **options)
+
+
+def test_sparse_query_errors():
+    data = canonical_test_matrix()
+    sparse_index = rinnd.RINND(data, n_neighbors=5)
+    dense_index = rinnd.RINND(data.toarray(), n_neighbors=5)
+    with pytest.raises(TypeError, match="sparse queries need an index built from sparse data"):
+        dense_index.query(data[:3])
+    with pytest.raises(TypeError, match="sparse queries need an index built from sparse data"):
+        dense_index.query_one(data[0])
+    with pytest.raises(ValueError, match="Query dimension 49 does not match data dimension 50"):
+        sparse_index.query(data[:3, :49])
+    with pytest.raises(ValueError, match="must have one row"):
+        sparse_index.query_one(data[:2])
+    with pytest.raises(ValueError, match="invalid sparse input"):
+        bad = data[:3].copy()
+        bad.indices[0] = 99
+        rinnd.RINND(bad)
+    # Dense input errors are unchanged.
+    with pytest.raises(TypeError, match="type mismatch"):
+        rinnd.RINND(data.toarray().astype(np.float64))

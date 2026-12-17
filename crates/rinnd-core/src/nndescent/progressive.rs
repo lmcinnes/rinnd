@@ -351,6 +351,16 @@ impl CodePairs {
 }
 
 impl PairSource for CodePairs {
+    #[inline(always)]
+    fn leaf_pairs(&self, leaf: &[i32], tile: bool, emit: impl FnMut(i32, i32, f32)) {
+        CodePairs::leaf_pairs(self, leaf, tile, emit)
+    }
+
+    #[inline(always)]
+    fn direct_leaves(&self, graph: &mut NeighborHeap, leaves: &[&[i32]], tile: bool) -> bool {
+        super::leaves::direct(graph, leaves, self, tile)
+    }
+
     #[inline]
     fn tiled_prefix(
         &self, new: &[i32], old: &[i32], root: impl Fn(i32) -> f32,

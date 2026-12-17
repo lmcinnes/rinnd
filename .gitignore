@@ -95,3 +95,7 @@ ann-benchmarks/
 /benchmarks/summarize_cumulative.py
 /benchmarks/summarize_mips_stopping.py
 /benchmarks/test_mips_stopping.py
+
+# Sphinx docs
+docs/_build/
+docs/_data/

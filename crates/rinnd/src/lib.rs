@@ -66,120 +66,189 @@ fn install_in_pool<R: Send>(
     }
 }
 
-/// NNDescent index for approximate nearest neighbor search.
+/// Approximate nearest neighbor index built with nearest neighbor descent.
 ///
-/// This is the main class for building and querying k-NN graphs.
+/// Constructing a ``RINND`` builds an approximate k-nearest neighbor graph of
+/// ``data`` (available as :attr:`neighbor_graph`). Unless ``graph_only=True``
+/// the index can also be searched for the nearest neighbors of new points with
+/// :meth:`query`; the extra search structures are built by :meth:`prepare`,
+/// or automatically by the first query.
 ///
 /// Parameters
 /// ----------
-/// data : numpy.ndarray or scipy sparse matrix or array
-///     2D array of shape (n_samples, n_features) containing the data points:
-///     a float32 numpy array, or any scipy sparse matrix or array (see
-///     "Sparse input" below).
+/// data : numpy.ndarray of float32 or scipy sparse matrix, shape (n_samples, n_features)
+///     The data to index: a float32 numpy array, or any scipy sparse matrix
+///     or array (see the notes on sparse input below). It is copied, so the
+///     array can be modified or freed afterwards.
 /// metric : str, default='euclidean'
-///     Distance metric to use. Options: 'euclidean', 'l2', 'cosine',
-///     'inner_product', 'dot', 'mips'. 'mips' (maximum inner product search)
-///     indexes each point augmented to the largest data norm and returns
-///     negative inner products as distances; it supports quantization but
-///     not quantization_dims or graph_only, and has no neighbor_graph.
+///     The distance to use. Any key of :data:`rinnd.named_distances` is
+///     accepted, such as 'euclidean', 'manhattan', 'cosine', 'dot',
+///     'correlation', 'hamming', 'jaccard' or 'hellinger'. 'mips' gives
+///     maximum inner product search: it finds the points with the largest
+///     inner product with each query, and returns negative inner products as
+///     distances. 'mips' indexes do not support ``graph_only`` or
+///     ``quantization_dims``, and have no ``neighbor_graph``.
 /// n_neighbors : int, default=30
-///     Number of neighbors to compute.
-/// n_trees : int, default=8
-///     Number of random projection trees to build.
+///     The number of neighbors of each point in the k-nearest neighbor
+///     graph. Larger values give a more accurate graph and search index, at
+///     the cost of longer build times and slower queries.
+/// n_trees : int, optional
+///     The number of random projection trees used to initialize the graph.
+///     By default ``max(3, min(12, round(2 * log10(n_samples))))``.
 /// leaf_size : int, optional
-///     Maximum leaf size for RP trees.
+///     The largest random projection tree leaf. By default
+///     ``max(60, min(256, 5 * n_neighbors))``.
 /// max_candidates : int, optional
-///     Candidates sampled per point in each NN-descent iteration, used as
-///     given; defaults to ``min(60, n_neighbors)``, as in pynndescent.
+///     The number of candidate neighbors of each point considered in an
+///     iteration of nearest neighbor descent, used as given. By default
+///     ``min(60, n_neighbors)``, as in PyNNDescent.
 /// n_iters : int, optional
-///     Number of NN-descent iterations; defaults to
-///     ``max(5, round(log2(n_samples)))``, as in pynndescent.
+///     The maximum number of nearest neighbor descent iterations. By default
+///     ``max(5, round(log2(n_samples)))``, as in PyNNDescent.
 /// delta : float, default=0.001
-///     Convergence threshold (early stopping if fewer than delta*n*k updates).
+///     Nearest neighbor descent stops early once an iteration changes fewer
+///     than ``delta * n_neighbors * n_samples`` graph entries.
 /// random_state : int, optional
-///     Random seed for reproducibility.
-/// verbose : bool, default=False
-///     Whether to print progress information.
-/// n_jobs : int, optional
-///     Maximum number of worker threads for this index. Use -1 for all
-///     available cores. Positive values select an exact thread count. If
-///     omitted, RINND uses Rayon's global thread pool configuration.
+///     Seed for the random number generator, for reproducible results.
+/// diversify_prob : float, default=1.0
+///     Accepted for compatibility with PyNNDescent. Below 1.0 each edge that
+///     diversification would prune is kept with probability
+///     ``1 - diversify_prob``; this is not seeded by ``random_state``. Use
+///     ``diversify_alpha`` to keep more edges instead.
+/// pruning_degree_multiplier : float, default=1.5
+///     The search graph keeps at most ``pruning_degree_multiplier *
+///     n_neighbors`` edges per point. Larger values give more accurate but
+///     slower searches.
 /// diversify_alpha : float, default=1.0
-///     Search graph diversification drops an edge to a neighbour when a
-///     closer retained neighbour is nearer to it by a factor of
-///     ``diversify_alpha`` (alpha-pruning). Values above 1.0 keep more long
-///     edges, giving a denser graph that can help harder (e.g.
-///     out-of-distribution) queries.
+///     How strongly the search graph is diversified. An edge to a neighbor is
+///     dropped when a closer, already retained neighbor is nearer to it by a
+///     factor of ``diversify_alpha``. Values above 1.0 keep more long edges,
+///     giving a denser graph that can help harder (for example
+///     out-of-distribution) queries. Must be at least 1.0.
+/// verbose : bool, default=False
+///     Whether to print progress information during the build.
+/// normalize : bool, default=False
+///     With ``metric='cosine'``, normalize the data (and queries) to unit
+///     length, so that cosine distances can be computed with dot products.
+///     This is faster, and is required for quantization and progressive
+///     builds with cosine distance.
+/// input_normalized : bool, default=False
+///     With ``metric='cosine'`` and ``normalize=True``, declare that ``data``
+///     already has unit length rows, so it is not normalized again. Queries
+///     are still normalized.
+/// graph_only : bool, default=False
+///     Build only the k-nearest neighbor graph. The data and search structures
+///     are not kept, which saves memory, but the index cannot be queried.
+/// n_jobs : int, optional
+///     The number of threads to use for this index's build, preparation and
+///     queries; -1 uses all available cores. By default RINND uses the global
+///     thread pool, whose size can be set with the ``RAYON_NUM_THREADS``
+///     environment variable.
+/// quantization : {None, 'sq8', 'sq4'}, optional
+///     Search with compact 8-bit ('sq8') or 4-bit ('sq4') codes of the data
+///     instead of the full float32 vectors, then rerank the best candidates
+///     with exact distances. Quantized searches are usually much faster.
+///     Supported with euclidean metrics, 'mips', and 'cosine' with
+///     ``normalize=True``. See :meth:`query_quantized` for the search widths.
+/// quantization_dims : int or float, optional
+///     With ``quantization``, code a PCA projection of the data rather than
+///     every feature: an integer gives the number of components, a float in
+///     (0, 1) the fraction of variance to keep. Reranking still uses every
+///     feature.
+/// rerank_precision : {'float32', 'float16'}, default='float32'
+///     With ``quantization``, the precision of the copy of the data used to
+///     rerank candidates. 'float16' halves the memory reranking reads.
+/// quantization_clip : float, optional
+///     With ``quantization``, each feature's codes span its
+///     ``quantization_clip`` to ``1 - quantization_clip`` quantiles. Must be
+///     in [0, 0.5). By default 0.003 for 'sq4' and 0 (the full range) for
+///     'sq8'.
+/// query_sample : numpy.ndarray of float32, shape (n_sample_queries, n_features), optional
+///     A sample of the queries the index will be searched with. When queries
+///     are distributed differently from the data, the search index adapts to
+///     the sample. Requires ``query_neighbors``.
+/// query_neighbors : numpy.ndarray of int32, shape (n_sample_queries, n_query_neighbors), optional
+///     For each query in ``query_sample``, the indices (into ``data``) of its
+///     nearest neighbors, nearest first.
 /// progressive_build : {'auto', 'sq8', 'sq4', True, False}, optional
-///     Whether the RP-tree leaf join and the first NN-descent iterations run
-///     on affine codes (8-bit by default, packed 4-bit for 'sq4'),
-///     with wider heaps, before every candidate is re-scored exactly and
-///     NN-descent finishes with float32 distances. ``None`` or 'auto' uses
-///     SQ8 for Euclidean metrics and normalized cosine at all dimensions.
-///     MIPS uses SQ8 from 512 dimensions including the extra coordinate.
-///     Neither 'auto' nor True applies above 65,793 features, as in
-///     pynndescent.
-///     True or 'sq8' forces SQ8 on supported metrics. 'sq4' is opt-in
-///     and independent of the search-time quantization setting.
-/// single_pass_candidates : bool, default=False
-///     Sample each new edge for one iteration, favoring reverse candidates.
-///     Below 512 features both progressive modes switch to float after at
-///     most two iterations. SQ8 halves the candidate limit for refinement.
-///     SQ4 seeds it with the three closest rescored edges. Experimental,
-///     may change recall.
-/// adaptive_handoff : bool, optional
-///     With SQ4 or SQ8 on short vectors, sample
-///     once for two rounds, then adapt the handoff and exact refinement.
-///     Default for graph-only SQ8 below 512 dimensions with at least
-///     three iterations. Set False to disable automatic sampling.
-/// initial_single_pass_rounds : int, optional
-///     Give each new edge one sampling round for this many
-///     initial iterations, then resume retries. Preserves the standard SQ8
-///     precision schedule. Short SQ4 builds refresh three rescored edges.
-///     Defaults to two for graph-only SQ4 below 512 dimensions with at
-///     least three iterations. Set zero to disable automatic sampling.
-///     Searchable indexes use ordinary retries unless opted in.
-/// degree_weighting : bool, default=False
-///     Favor less frequent candidates throughout construction and filter
-///     overlapping old candidates in rounds two and three. This can improve
-///     graph recall at the cost of additional sampling work.
-/// candidate_cap_multiplier : float, default=0.0
-///     Limit the expected number of new lists containing a point to this
-///     multiple of max_candidates. Zero disables frequency capping.
+///     Whether the early phases of the build use compact codes of the data
+///     (8-bit, or packed 4-bit for 'sq4') before every neighbor is re-scored
+///     with exact distances. This speeds up builds with little effect on
+///     accuracy. ``None`` or 'auto' uses 8-bit codes for euclidean metrics
+///     and 'cosine' with ``normalize=True`` at any dimension, and for 'mips'
+///     from 512 features (counting its extra coordinate) up. ``True`` or
+///     'sq8' forces 8-bit codes on those metrics; 'sq4' is experimental.
+///     ``False`` uses float32 distances throughout. No build is progressive
+///     above 65,793 features. This is independent of ``quantization``.
 /// vertex_order : {'tree', 'rcm'}, default='tree'
 ///     How the search index numbers (and lays out) the points: in the leaf
-///     order of the first search tree, or by reverse Cuthill-McKee on the
-///     search graph, which places graph neighbours close together in memory.
+///     order of the search tree, or by reverse Cuthill-McKee on the search
+///     graph, which places graph neighbors close together in memory.
 /// search_tree_leaf_size : int, optional
-///     Leaf size of the search tree (default 30, as in pynndescent):
-///     the number of points a search starts from. ``prepare()`` builds the tree from the k-NN graph,
-///     splitting each node between two of its highest in-degree points
-///     ("hubs"), as pynndescent does; it also sets the 'tree' vertex order. A
-///     query sample's tree (``query_sample``) replaces it for searches.
-/// mips_entry_points : int, default=0
-///     For SQ4 or SQ8 MIPS search, score this many peripheral data points
-///     in addition to the hub tree leaf. The best point per four starts
-///     another route in the same beam. Zero keeps tree-only seeding.
-/// query_aware_sq4 : bool, default=False
-///     Fit SQ4 rounding to query_sample for metric="mips". The 8 to 512
-///     feature case uses eight directions, other widths use the mean.
-///     Supply query_neighbors as well to adapt the graph and search tree.
+///     The number of points in each leaf of the search tree, from which a
+///     search starts (default 48). :meth:`prepare` builds the tree from the
+///     k-nearest neighbor graph.
 /// search_tree_leaf_budget : int, default=1
-///     Search tree leaves visited to start a search.
+///     The number of search tree leaves visited to start a search.
+/// mips_entry_points : int, default=0
+///     For quantized ``metric='mips'`` searches, also start each search from
+///     the best of this many points on the periphery of the data, in
+///     addition to the search tree leaf. 0 starts from the tree alone.
+/// query_aware_sq4 : bool, default=False
+///     With ``metric='mips'`` and ``quantization='sq4'``, fit the rounding of
+///     the 4-bit codes to ``query_sample``. Supply ``query_neighbors`` as
+///     well to also adapt the search graph and tree to the sample.
 ///
-/// Sparse input
-/// ------------
-/// ``data`` may be any scipy sparse matrix or array (CSR, CSC, COO, ...;
-/// scipy itself is not required for dense input). It is converted to CSR
-/// with float32 values, sorted column indices, duplicate entries summed and
-/// zeros dropped; the caller's object is not modified. Distances are those
-/// of the dense index on the densified data, with the same conventions:
-/// binary metrics count any nonzero value as set, 'cosine' is 0 between two
-/// all-zero rows and 1 between an all-zero row and any other, and
-/// negatively correlated rows have cosine distance 1 (scipy reports up to
-/// 2). 'russellrao' is ``(n_features - n_shared) / n_features`` for all rows,
-/// as for dense data; pynndescent's sparse version instead returns 0 for
-/// two rows with the same nonzero columns.
+/// Other Parameters
+/// ----------------
+/// single_pass_candidates : bool, default=False
+///     Sample each new edge for one iteration only, favoring reverse
+///     candidates. Below 512 features both progressive modes then switch to
+///     float32 after at most two iterations. Experimental; may change recall.
+/// adaptive_handoff : bool, optional
+///     In a progressive build of data with fewer than 512 features, sample
+///     each new edge once for two rounds, then adapt the switch to float32
+///     and the exact refinement. The default for ``graph_only`` 8-bit
+///     builds below 512 features with at least three iterations; ``False``
+///     disables it.
+/// initial_single_pass_rounds : int, optional
+///     Give each new edge one sampling round for this many initial
+///     iterations, then resume retries. By default 2 for ``graph_only``
+///     'sq4' progressive builds below 512 features with at least three
+///     iterations, and 0 otherwise; 0 disables it. Not with
+///     ``single_pass_candidates``.
+/// degree_weighting : bool, default=False
+///     Favor candidates with fewer sampled incoming edges throughout the
+///     build, and filter overlapping old candidates in rounds two and three.
+///     This can improve graph recall at the cost of more sampling work.
+/// candidate_cap_multiplier : float, default=0.0
+///     Limit the expected number of new candidate lists containing a point
+///     to this multiple of ``max_candidates``. 0 disables the cap.
+///
+/// Attributes
+/// ----------
+/// dim : int
+///     The number of features of the indexed data.
+///
+/// Notes
+/// -----
+/// Every parameter except ``data``, ``query_sample`` and ``query_neighbors``
+/// is also a read-only attribute holding the value given, as in PyNNDescent:
+/// ``n_trees`` and ``n_iters`` hold the values the build used when they were
+/// left as None, and ``pruning_degree_multiplier`` is also available as
+/// ``prune_degree_multiplier``. Pickles keep them.
+///
+/// **Sparse input.** ``data`` may be any scipy sparse matrix or array (CSR,
+/// CSC, COO, ...; scipy itself is not required for dense input). It is
+/// converted to CSR with float32 values, sorted column indices, duplicate
+/// entries summed and zeros dropped; the caller's object is not modified.
+/// Distances are those of the dense index on the densified data, with the
+/// same conventions: binary metrics count any nonzero value as set, 'cosine'
+/// is 0 between two all-zero rows and 1 between an all-zero row and any
+/// other, and negatively correlated rows have cosine distance 1 (scipy
+/// reports up to 2). 'russellrao' is ``(n_features - n_shared) / n_features``
+/// for all rows, as for dense data; PyNNDescent's sparse version instead
+/// returns 0 for two rows with the same nonzero columns.
 ///
 /// Sparse input supports the metrics 'euclidean'/'l2', 'sqeuclidean',
 /// 'manhattan', 'chebyshev', 'canberra', 'braycurtis', 'cosine',
@@ -193,29 +262,16 @@ fn install_in_pool<R: Send>(
 /// ``pruning_degree_multiplier``, ``vertex_order``, ``search_tree_leaf_size``
 /// and ``search_tree_leaf_budget``. Quantization, normalization, query
 /// samples, progressive builds and breadth-first tree builds raise
-/// ``ValueError``. As in pynndescent, searches start from a hub search tree
-/// and expand while candidates are within ``(1 + epsilon)`` times the current k-th
-/// distance. ``export_search_tree`` raises ``ValueError``. A sparse index takes sparse or dense
-/// queries (dense ones are converted); a dense index raises ``TypeError``
-/// for sparse queries.
-///
-/// Attributes
-/// ----------
-/// neighbor_graph : tuple of (indices, distances)
-///     The k-NN graph as a tuple of 2D arrays.
-/// dim : int
-///     Number of features of the indexed data.
-///
-/// Every parameter except ``data``, ``query_sample`` and ``query_neighbors``
-/// is also a read-only attribute holding the value given, as in
-/// pynndescent: ``n_trees`` and ``n_iters`` hold the values the build used
-/// when they were left as None, and ``pruning_degree_multiplier`` is
-/// ``prune_degree_multiplier``. Pickles keep them.
+/// ``ValueError``. As in PyNNDescent, searches start from a hub search tree
+/// and expand while candidates are within ``(1 + epsilon)`` times the
+/// current k-th distance. ``export_search_tree`` raises ``ValueError``. A
+/// sparse index takes sparse or dense queries (dense ones are converted); a
+/// dense index raises ``TypeError`` for sparse queries.
 ///
 /// Examples
 /// --------
-/// >>> from rinnd import RINND
 /// >>> import numpy as np
+/// >>> from rinnd import RINND
 /// >>> data = np.random.randn(1000, 128).astype(np.float32)
 /// >>> index = RINND(data, n_neighbors=15)
 /// >>> indices, distances = index.query(data[:10], k=5)
@@ -364,7 +420,7 @@ trait AnyIndex: Send + Sync {
         _expansion_budget: Option<NonZeroUsize>,
     ) -> PyResult<(Vec<i32>, Vec<f32>)> {
         Err(PyValueError::new_err(
-            "query-time quantized widths require a quantized cosine_distance_mode or SQ4/SQ8 index",
+            "query-time quantized widths require an index built with quantization='sq8' or 'sq4'",
         ))
     }
     /// Whether this index was built from sparse data and takes sparse queries.
@@ -392,7 +448,7 @@ trait AnyIndex: Send + Sync {
         _expansion_budget: Option<NonZeroUsize>,
     ) -> PyResult<(Vec<i32>, Vec<f32>)> {
         Err(PyValueError::new_err(
-            "query-time quantized widths require a quantized cosine_distance_mode or SQ4/SQ8 index",
+            "query-time quantized widths require an index built with quantization='sq8' or 'sq4'",
         ))
     }
     fn query_one_quantized_indices(
@@ -2459,25 +2515,29 @@ impl PyNNDescent {
         })
     }
 
-    /// Query for nearest neighbors.
+    /// Find the approximate nearest neighbors of each query point.
+    ///
+    /// The index is prepared (see :meth:`prepare`) first if it hasn't been.
     ///
     /// Parameters
     /// ----------
-    /// query_data : numpy.ndarray or scipy sparse matrix or array
-    ///     2D array of shape (n_queries, n_features) containing query points;
-    ///     sparse only for an index built from sparse data.
+    /// query_data : numpy.ndarray of float32 or scipy sparse matrix, shape (n_queries, n_features)
+    ///     The points to find nearest neighbors for. Sparse queries are
+    ///     accepted only by an index built from sparse data.
     /// k : int, default=10
-    ///     Number of neighbors to return.
+    ///     The number of neighbors to return for each query.
     /// epsilon : float, default=0.1
-    ///     Search expansion factor. Larger values give more accurate results
-    ///     but slower queries.
+    ///     How far beyond the current k-th nearest candidate the search
+    ///     explores: 0.0 is the fastest and least accurate, and larger values
+    ///     (0.2 or 0.3, say) give more accurate but slower searches.
     ///
     /// Returns
     /// -------
-    /// indices : numpy.ndarray
-    ///     2D array of shape (n_queries, k) containing neighbor indices.
-    /// distances : numpy.ndarray
-    ///     2D array of shape (n_queries, k) containing distances to neighbors.
+    /// indices : numpy.ndarray of int32, shape (n_queries, k)
+    ///     The indices (into the indexed data) of each query's neighbors,
+    ///     nearest first.
+    /// distances : numpy.ndarray of float32, shape (n_queries, k)
+    ///     The distances from each query to its neighbors.
     #[pyo3(signature = (query_data, k=10, epsilon=0.1))]
     fn query<'py>(
         &self,
@@ -2540,10 +2600,52 @@ impl PyNNDescent {
         Ok((indices_2d, distances_2d))
     }
 
-    /// Query a quantized index with independent query-time candidate and FP32
-    /// rerank widths. The index and graph are reused for every width policy.
-    /// For MIPS SQ4/SQ8, a positive expansion_budget replaces epsilon
-    /// stopping per query. Reranking is independent of this limit.
+    /// Find approximate nearest neighbors with a quantized index, choosing the
+    /// search widths per call.
+    ///
+    /// An index built with ``quantization='sq8'`` or ``'sq4'`` searches with
+    /// compact codes of the data, keeping the ``candidate_width`` best
+    /// candidates it finds; the best ``rerank_width`` of those are then
+    /// rescored with exact distances, and the nearest ``k`` returned.
+    /// (:meth:`query` on a quantized index uses ``candidate_width=2 * k`` and
+    /// reranks every candidate.) Quantized indexes currently answer a batch
+    /// of queries one after another, on a single thread.
+    ///
+    /// Set ``rerank_width`` to get exact distances: with ``rerank_width=0``
+    /// nothing is reranked, and the distances returned are the approximate,
+    /// squared-scale distances computed from the codes, with neighbors in
+    /// the order of those approximate distances.
+    ///
+    /// Parameters
+    /// ----------
+    /// query_data : numpy.ndarray of float32, shape (n_queries, n_features)
+    ///     The points to find nearest neighbors for.
+    /// k : int, default=10
+    ///     The number of neighbors to return for each query.
+    /// epsilon : float, default=0.1
+    ///     How far beyond the current worst candidate the search explores, as
+    ///     in :meth:`query`. With quantization ``candidate_width`` is usually
+    ///     the more useful control, and small values of ``epsilon`` suffice.
+    /// candidate_width : int, default=0
+    ///     The number of candidates the search keeps. Larger values give more
+    ///     accurate but slower searches. Must be at least ``k``; 0 means
+    ///     ``max(k, rerank_width)``.
+    /// rerank_width : int, default=0
+    ///     How many of the best candidates to rerank with exact distances,
+    ///     between ``k`` and ``candidate_width``. 0 skips reranking (see
+    ///     above).
+    /// expansion_budget : int, optional
+    ///     Keyword only, for ``metric='mips'`` indexes: stop each search after
+    ///     expanding this many graph vertices, instead of by ``epsilon``.
+    ///     Very small budgets can find fewer than ``k`` neighbors, leaving
+    ///     indices of -1. Reranking is not affected.
+    ///
+    /// Returns
+    /// -------
+    /// indices : numpy.ndarray of int32, shape (n_queries, k)
+    ///     The indices of each query's neighbors, nearest first.
+    /// distances : numpy.ndarray of float32, shape (n_queries, k)
+    ///     The distances from each query to its neighbors.
     #[pyo3(signature = (query_data, k=10, epsilon=0.1, candidate_width=0, rerank_width=0, *, expansion_budget=None))]
     fn query_quantized<'py>(
         &self,
@@ -2601,10 +2703,28 @@ impl PyNNDescent {
         Ok((indices_arr, distances_arr))
     }
 
-    /// Query for nearest neighbors of a single vector with lower Python overhead.
+    /// Find the approximate nearest neighbors of a single query point.
     ///
-    /// ``query`` is a 1D float32 array or, for an index built from sparse
-    /// data, a sparse matrix or array of shape (1, n_features).
+    /// Equivalent to ``query(query[None, :], k, epsilon)`` for one point, but
+    /// with less overhead, which matters when answering queries one at a
+    /// time.
+    ///
+    /// Parameters
+    /// ----------
+    /// query : numpy.ndarray of float32, shape (n_features,)
+    ///     The point to find nearest neighbors for. An index built from
+    ///     sparse data also takes a sparse matrix of shape (1, n_features).
+    /// k : int, default=10
+    ///     The number of neighbors to return.
+    /// epsilon : float, default=0.1
+    ///     The search's exploration, as in :meth:`query`.
+    ///
+    /// Returns
+    /// -------
+    /// indices : numpy.ndarray of int32, shape (k,)
+    ///     The indices of the neighbors, nearest first.
+    /// distances : numpy.ndarray of float32, shape (k,)
+    ///     The distances to the neighbors.
     #[pyo3(signature = (query, k=10, epsilon=0.1))]
     fn query_one<'py>(
         &self,
@@ -2628,10 +2748,26 @@ impl PyNNDescent {
         Ok((idx, dist))
     }
 
-    /// Query a single vector and return only indices.
+    /// Find the approximate nearest neighbors of a single query point,
+    /// returning only their indices.
     ///
-    /// This avoids Python-side distance array materialization when callers
-    /// only need neighbor ids (common in benchmark single-query loops).
+    /// Like :meth:`query_one`, without creating a distances array.
+    ///
+    /// Parameters
+    /// ----------
+    /// query : numpy.ndarray of float32, shape (n_features,)
+    ///     The point to find nearest neighbors for.
+    ///     An index built from sparse data also takes a sparse matrix of shape
+    ///     (1, n_features).
+    /// k : int, default=10
+    ///     The number of neighbors to return.
+    /// epsilon : float, default=0.1
+    ///     The search's exploration, as in :meth:`query`.
+    ///
+    /// Returns
+    /// -------
+    /// indices : numpy.ndarray of int32, shape (k,)
+    ///     The indices of the neighbors, nearest first.
     #[pyo3(signature = (query, k=10, epsilon=0.1))]
     fn query_one_indices<'py>(
         &self,
@@ -2652,15 +2788,34 @@ impl PyNNDescent {
         Ok(PyArray1::from_vec(py, indices))
     }
 
-    /// Query a quantized index with independent query-time candidate and FP32
-    /// rerank widths. The index and graph are not rebuilt.
+    /// Find the approximate nearest neighbors of a single query point with a
+    /// quantized index, returning only their indices.
     ///
-    /// `candidate_width=0` selects legacy compatibility semantics:
-    /// `max(k, rerank_width)`. An explicit candidate width must be at least
-    /// `k`; rerank width must be zero or in `k..=candidate_width`.
-    /// For MIPS SQ4/SQ8, expansion_budget is a positive limit on vertices
-    /// expanded instead of epsilon stopping. Small budgets can return
-    /// fewer than k matches, padded with -1. The next call is independent.
+    /// The single-query counterpart of :meth:`query_quantized`.
+    ///
+    /// Parameters
+    /// ----------
+    /// query : numpy.ndarray of float32, shape (n_features,)
+    ///     The point to find nearest neighbors for.
+    /// k : int, default=10
+    ///     The number of neighbors to return.
+    /// epsilon : float, default=0.1
+    ///     The search's exploration, as in :meth:`query`.
+    /// candidate_width : int, default=0
+    ///     The number of candidates the search keeps, as in
+    ///     :meth:`query_quantized`.
+    /// rerank_width : int, default=0
+    ///     How many candidates to rerank, as in :meth:`query_quantized`.
+    /// expansion_budget : int, optional
+    ///     Keyword only, for ``metric='mips'`` indexes: stop each search after
+    ///     expanding this many graph vertices, instead of by ``epsilon``.
+    ///     Very small budgets can find fewer than ``k`` neighbors, leaving
+    ///     indices of -1. Reranking is not affected.
+    ///
+    /// Returns
+    /// -------
+    /// indices : numpy.ndarray of int32, shape (k,)
+    ///     The indices of the neighbors, nearest first.
     #[pyo3(signature = (query, k=10, epsilon=0.1, candidate_width=0, rerank_width=0, *, expansion_budget=None))]
     fn query_one_indices_quantized<'py>(
         &self,
@@ -2681,11 +2836,37 @@ impl PyNNDescent {
         Ok(PyArray1::from_vec(py, indices))
     }
 
-    /// Return IDs and distances for one vector with the same independent
-    /// candidate and rerank widths as query_quantized, on the calling thread.
-    /// For MIPS SQ4/SQ8, expansion_budget is a positive limit on vertices
-    /// expanded instead of epsilon stopping. Small budgets can return
-    /// fewer than k matches, padded with -1. The next call is independent.
+    /// Find the approximate nearest neighbors of a single query point with a
+    /// quantized index, on the calling thread.
+    ///
+    /// The single-query counterpart of :meth:`query_quantized`; like
+    /// :meth:`query_one_indices_quantized`, but also returning distances.
+    ///
+    /// Parameters
+    /// ----------
+    /// query : numpy.ndarray of float32, shape (n_features,)
+    ///     The point to find nearest neighbors for.
+    /// k : int, default=10
+    ///     The number of neighbors to return.
+    /// epsilon : float, default=0.1
+    ///     The search's exploration, as in :meth:`query`.
+    /// candidate_width : int, default=0
+    ///     The number of candidates the search keeps, as in
+    ///     :meth:`query_quantized`.
+    /// rerank_width : int, default=0
+    ///     How many candidates to rerank, as in :meth:`query_quantized`.
+    /// expansion_budget : int, optional
+    ///     Keyword only, for ``metric='mips'`` indexes: stop each search after
+    ///     expanding this many graph vertices, instead of by ``epsilon``.
+    ///     Very small budgets can find fewer than ``k`` neighbors, leaving
+    ///     indices of -1. Reranking is not affected.
+    ///
+    /// Returns
+    /// -------
+    /// indices : numpy.ndarray of int32, shape (k,)
+    ///     The indices of the neighbors, nearest first.
+    /// distances : numpy.ndarray of float32, shape (k,)
+    ///     The distances to the neighbors.
     #[pyo3(signature = (query, k=10, epsilon=0.1, candidate_width=0, rerank_width=0, *, expansion_budget=None))]
     fn query_one_quantized<'py>(
         &self,
@@ -2706,7 +2887,12 @@ impl PyNNDescent {
         Ok((PyArray1::from_vec(py, ids), PyArray1::from_vec(py, distances)))
     }
 
-    /// Export current search graph in CSR format.
+    /// The search graph, in compressed sparse row form.
+    ///
+    /// A tuple ``(indptr, indices, min_distance)``: the neighbors of point
+    /// ``i`` in the search graph are ``indices[indptr[i]:indptr[i + 1]]``, and
+    /// ``min_distance`` is the smallest nonzero distance between the graph's
+    /// neighbors. Building it prepares the index if needed.
     #[getter]
     fn search_graph<'py>(
         &self,
@@ -2728,7 +2914,14 @@ impl PyNNDescent {
         ))
     }
 
-    /// Return search-representation storage and encoding metadata.
+    /// Memory used by the index, and how the data is stored for searching.
+    ///
+    /// Returns
+    /// -------
+    /// info : dict
+    ///     Includes ``'encoding'`` (such as 'fp32' or 'sq8_affine'),
+    ///     ``'allocated_bytes'`` (the search data and graph) and
+    ///     ``'bytes_per_vector'``, along with a breakdown by component.
     fn storage_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let (encoding, code_bytes, metadata_bytes, retained_fp32_bytes, encode_seconds) =
             self.index_data.storage_info();
@@ -2782,7 +2975,12 @@ impl PyNNDescent {
         Ok(info)
     }
 
-    /// Build query search structures. This method is idempotent.
+    /// Build the structures needed to search the index.
+    ///
+    /// This builds the search graph and search tree and lays out the data
+    /// for searching. It is done automatically by the first query; call it
+    /// explicitly to keep that time out of query timings. Calling it again
+    /// does nothing.
     fn prepare(&self, py: Python<'_>) -> PyResult<()> {
         self.ensure_search_enabled()?;
         py.detach(|| self.install(|| self.index_data.prepare()));
@@ -3028,20 +3226,19 @@ impl PyNNDescent {
         })
     }
 
-    /// Whether query search structures have been prepared.
+    /// Whether the index has been prepared for searching.
     #[getter]
     fn is_prepared(&self) -> bool {
         self.index_data.is_prepared()
     }
 
-    /// Get the computed neighbor graph.
+    /// The approximate k-nearest neighbor graph of the indexed data.
     ///
-    /// Returns
-    /// -------
-    /// indices : numpy.ndarray
-    ///     2D array of shape (n_samples, n_neighbors) containing neighbor indices.
-    /// distances : numpy.ndarray
-    ///     2D array of shape (n_samples, n_neighbors) containing neighbor distances.
+    /// A tuple ``(indices, distances)`` of arrays of shape
+    /// ``(n_samples, n_neighbors)``: row ``i`` holds the indices of point
+    /// ``i``'s nearest neighbors (not including ``i`` itself), nearest
+    /// first, and the distances to them. Not available with
+    /// ``metric='mips'``.
     #[getter]
     fn neighbor_graph<'py>(
         &self,
@@ -3109,7 +3306,17 @@ impl PyNNDescent {
         self.index_data.mips_bound(rule.map(|name| (name, min_rate)))
     }
 
-    /// Return construction phase timings in seconds.
+    /// Time, in seconds, spent in each phase of building the index.
+    ///
+    /// A dict including ``'total_seconds'``; ``'nn_descent_seconds'``, the
+    /// whole k-nearest neighbor graph construction, made up of
+    /// ``'forest_seconds'`` (the random projection trees),
+    /// ``'code_seconds'`` and ``'rescore_seconds'`` (progressive builds),
+    /// ``'leaf_initialization_seconds'``, and the per-iteration lists
+    /// ``'candidate_seconds'`` and ``'update_seconds'``; and, once the index
+    /// is prepared, ``'search_graph_seconds'`` and ``'search_tree_seconds'``.
+    /// ``'updates'`` lists the number of graph entries changed by each
+    /// nearest neighbor descent iteration.
     #[getter]
     fn build_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let stats = self.index_data.build_stats();
@@ -4033,13 +4240,16 @@ impl PyNNDescent {
     }
 }
 
-/// Get the version of the RINND library.
+/// The version of the RINND library, as a string.
 #[pyfunction]
 fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// Check available SIMD support.
+/// The SIMD instruction sets available on this CPU, as a string.
+///
+/// RINND's distance kernels use AVX2, AVX-512 and AVX-512 VNNI where the CPU
+/// supports them.
 #[pyfunction]
 fn simd_info() -> String {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]

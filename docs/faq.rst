@@ -5,15 +5,15 @@ What kind of data can RINND index?
 ----------------------------------
 
 Dense two dimensional numpy arrays of 32-bit floats (``float32``), one row per
-point. Other types, including ``float64``, raise a ``TypeError``, so convert
-them first:
+point, and scipy sparse matrices. Dense arrays of other types, including
+``float64``, raise a ``TypeError``, so convert them first:
 
 .. code-block:: python
 
     index = rinnd.RINND(data.astype(np.float32))
 
-The same goes for queries. Sparse matrices aren't supported; for sparse data,
-PyNNDescent is a good alternative.
+The same goes for queries. Sparse matrices of any format and type are
+converted for you; see :doc:`sparse_data` for what sparse indexes support.
 
 Why is the first query so slow?
 -------------------------------
@@ -77,8 +77,9 @@ How do I know my CPU's SIMD instructions are being used?
 --------------------------------------------------------
 
 ``rinnd.simd_info()`` lists the instruction sets RINND found on your CPU, and
-RINND picks the fastest available distance code when it runs. The wheels on
-PyPI are built to run on any x86-64 CPU, though, and building RINND from source
+RINND picks the fastest available distance code when it runs (AVX2 and AVX-512
+on x86-64, NEON on ARM). The wheels on PyPI are built to run on any CPU of
+their architecture, though, and building RINND from source
 for your own CPU (see :ref:`installing-from-source`) lets the compiler use your
 CPU's instructions everywhere, not just in the distance code, which can make it
 a little faster still.
@@ -86,8 +87,19 @@ a little faster still.
 Can I save an index?
 --------------------
 
-Not yet: RINND indexes can't be pickled or saved. To avoid rebuilding a large
-graph you can save the arrays from ``neighbor_graph`` with ``numpy.save``.
+Yes, with ``pickle``:
+
+.. code-block:: python
+
+    import pickle
+
+    with open("index.pkl", "wb") as f:
+        pickle.dump(index, f)
+
+A loaded index answers queries straight away, without rebuilding anything.
+See :doc:`saving_indexes` for the details. If all you need is the k-nearest
+neighbor graph you can also save the arrays from ``neighbor_graph`` with
+``numpy.save``.
 
 What about the other build parameters?
 --------------------------------------

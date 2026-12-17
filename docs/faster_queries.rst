@@ -298,6 +298,54 @@ squared scale), in the order those approximate distances give.
 The plain ``query()`` method works on quantized indexes too, keeping twice ``k``
 candidates and reranking them all.
 
+For a single query, ``query_one_indices_quantized()`` returns just the indices
+of the neighbors, as we have been using above, and ``query_one_quantized()``
+returns the distances as well. The widths follow the same rules in all three
+methods: ``candidate_width`` must be at least ``k``, and ``rerank_width``
+between ``k`` and ``candidate_width`` (or zero, to skip reranking).
+
+.. code-block:: python
+
+    neighbors, distances = sq8_index.query_one_quantized(
+        test[0], k=10, epsilon=0.0, candidate_width=80, rerank_width=40
+    )
+
+Maximum inner product search
+----------------------------
+
+Quantized indexes built with ``metric="mips"`` have two more options, since
+inner product searches are harder to start well and to stop well: the best
+matches are often points with large norms, far from the query's leaf of the
+search tree.
+
+``mips_entry_points`` gives the index some extra places to start from. It picks
+that many points from the periphery of the data when the index is built, and
+each search begins from the best of them along with its leaf of the search
+tree. A few hundred is a reasonable number to try, and they cost only four
+bytes each.
+
+``expansion_budget`` stops a search after it has explored a given number of
+points of the graph, instead of stopping by ``epsilon``. That makes the cost of
+each query predictable, and it is given per call, so you can tune it without
+rebuilding the index. With a very small budget a search can run out before it
+has found ``k`` neighbors, and the missing ones come back as ``-1``.
+
+.. code-block:: python
+
+    mips_index = rinnd.RINND(
+        train, metric="mips", quantization="sq4", mips_entry_points=256
+    )
+    neighbors = mips_index.query_one_indices_quantized(
+        test[0], k=10, candidate_width=80, rerank_width=80, expansion_budget=200
+    )
+
+If you have a sample of the queries the index will see, building with
+``query_aware_sq4=True`` and ``query_sample`` fits the 4-bit codes to the
+sample, so that the approximate inner products are most accurate in the
+directions the queries actually point. Give ``query_neighbors`` too, and the
+search graph adapts to the sample as well, as described in
+:doc:`query_adaptation`.
+
 The cost in memory
 ------------------
 

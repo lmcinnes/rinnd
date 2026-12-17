@@ -40,14 +40,14 @@ Most parameters keep their names and meanings:
      - Notes
    * - ``NNDescent(data, ...)``
      - ``RINND(data, ...)``
-     - ``data`` must be a dense float32 array.
+     - ``data`` is a dense float32 array or a scipy sparse matrix.
    * - ``metric``
      - ``metric``
      - Named distances only; see below.
    * - ``n_neighbors``, ``n_trees``, ``leaf_size``, ``max_candidates``,
        ``n_iters``, ``delta``
      - the same
-     - The same meanings; the defaults are close to PyNNDescent's.
+     - The same meanings; most of the defaults match PyNNDescent's.
    * - ``pruning_degree_multiplier``, ``diversify_alpha``
      - the same
      - ``diversify_alpha`` must be at least 1.
@@ -56,7 +56,8 @@ Most parameters keep their names and meanings:
      - Accepted, but prefer ``diversify_alpha``; see below.
    * - ``search_tree_leaf_size``
      - ``search_tree_leaf_size``
-     - RINND uses a single search tree.
+     - RINND uses a single search tree; the default is 48 for dense data
+       (PyNNDescent's is 30).
    * - ``random_state``
      - ``random_state``
      - An integer seed (or ``None``).
@@ -68,7 +69,8 @@ Most parameters keep their names and meanings:
      - RINND supports ``"sq8"`` and ``"sq4"`` quantization.
    * - ``progressive_build``
      - ``progressive_build``
-     - The same ``"auto"``, ``True`` and ``False``.
+     - The same ``"auto"``, ``True`` and ``False``, and ``"sq4"``. RINND's
+       ``"auto"`` uses it at any number of features.
    * - ``query(q, k, epsilon)``
      - ``query(q, k, epsilon)``
      - Always returns indices and distances.
@@ -81,6 +83,12 @@ Most parameters keep their names and meanings:
    * - ``prepare(query_sample=..., query_neighbors=...)``
      - ``RINND(data, query_sample=..., query_neighbors=...)``
      - The query sample is given when the index is built.
+
+Sparse data and pickling work as they do in PyNNDescent: ``data`` can be a
+scipy sparse matrix (see :doc:`sparse_data`), and indexes can be saved and
+loaded with ``pickle`` (see :doc:`saving_indexes`). As in PyNNDescent, the
+parameters an index was built with are available as attributes, such as
+``index.n_neighbors`` and ``index.metric``.
 
 What is different
 -----------------
@@ -138,11 +146,9 @@ What RINND doesn't do
 
 Some of PyNNDescent's features aren't available in RINND:
 
-* Sparse data (scipy sparse matrices).
 * Custom distance functions, and distances with parameters (``metric_kwds``).
 * The scikit-learn ``PyNNDescentTransformer``.
 * Updating an index with new data (``update()``).
-* Saving indexes with pickle.
 * Quantization other than ``"sq8"`` and ``"sq4"`` (PyNNDescent also has
   ``"int8"``, ``"binary"``, ``"uint8"`` and ``"uint4"``).
 * Initializing from an existing graph (``init_graph``), and the ``low_memory``,

@@ -228,8 +228,6 @@ fn install_in_pool<R: Send>(
 ///
 /// Attributes
 /// ----------
-/// neighbor_graph : tuple of (indices, distances)
-///     The k-nearest neighbor graph, as a tuple of 2D arrays.
 /// dim : int
 ///     The number of features of the indexed data.
 ///

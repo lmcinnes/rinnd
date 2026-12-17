@@ -144,7 +144,7 @@ via pip:
 pip install rinnd
 ```
 
-Wheels are available for Linux and Windows; on other platforms pip builds RINND
+Wheels are available for Linux, macOS and Windows; on other platforms pip builds RINND
 from source, which needs a Rust toolchain (from [rustup](https://rustup.rs)). To
 compile RINND for your own CPU, so that the compiler can use every instruction it
 supports:

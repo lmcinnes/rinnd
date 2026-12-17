@@ -172,8 +172,8 @@ away as the graph converges.
 
 The other entries are for a *progressive* build. For high dimensional data most
 of the build goes into computing distances, and in the early phases the graph
-only needs to be roughly right. So for data with 512 or more features (using
-euclidean distance, or cosine distance with ``normalize=True``) RINND encodes the
+only needs to be roughly right. So with euclidean distance, or cosine distance
+with ``normalize=True``, RINND encodes the
 data as 8-bit codes, runs the leaf initialization and the first few iterations
 on the codes, re-scores every neighbor with its exact distance, and then
 finishes with a few iterations on the full precision data. How much difference
@@ -200,9 +200,9 @@ does that make? We can turn it off with ``progressive_build=False``.
 Doing everything with exact distances takes about a third longer, and the graph
 is actually a little *less* accurate. That's because the progressive build
 keeps a somewhat wider graph while it works with the codes, which more than
-makes up for the approximate distances. You can also force a progressive build
-with ``progressive_build=True`` for data with fewer features, though below about
-512 features it generally doesn't pay off.
+makes up for the approximate distances. Progressive builds are the default
+whatever the number of features; the codes and the wider graph take some extra
+memory while the build runs, which ``progressive_build=False`` avoids.
 
 Saving memory
 -------------
@@ -225,8 +225,10 @@ structures. A graph only index keeps nothing but the graph. The
     searchable     2337.0 MB
 
 Twenty-five times less memory! For large datasets that difference can matter a
-great deal, so if you don't need to search, use ``graph_only=True``. Both kinds of index give the same graph for
-the same parameters (and ``random_state``).
+great deal, so if you don't need to search, use ``graph_only=True``. The two
+kinds of index can give slightly different graphs for the same parameters,
+since a graph only build of data with fewer than 512 features samples its
+candidates on a faster schedule (see below).
 
 Larger graphs
 -------------
@@ -250,6 +252,72 @@ larger graph and keeping just the first fifteen columns.
 
     Wall time: 28.09 s
     Graph recall: 0.985
+
+Tuning the build
+----------------
+
+The defaults are a good choice for most data, but there are a few more dials
+if building graphs is where your time goes. Each of them trades build time
+against graph accuracy differently on different data, so measure the recall of
+the graph, as we did above, before adopting one.
+
+``progressive_build`` chooses the codes used for the early phases of the build:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - ``progressive_build``
+     - The early phases of the build use
+   * - ``None`` or ``"auto"``
+     - 8-bit codes with euclidean distance and normalized cosine distance (and
+       with ``metric="mips"`` from 512 features up)
+   * - ``True`` or ``"sq8"``
+     - 8-bit codes
+   * - ``"sq4"``
+     - 4-bit codes, two features to a byte (experimental)
+   * - ``False``
+     - the full precision data throughout
+
+Whichever you choose, the distances in the finished graph are exact. The 4-bit
+codes make the early iterations cheaper still, at some cost in accuracy:
+
+.. code-block:: python
+
+    with timer():
+        sq4_build = rinnd.RINND(
+            data,
+            metric="cosine",
+            normalize=True,
+            n_neighbors=15,
+            graph_only=True,
+            progressive_build="sq4",
+        )
+    print(f"Graph recall: {graph_recall(sq4_build.neighbor_graph[0]):.3f}")
+
+Ordinarily a neighbor that the candidate sampler passes over in one iteration
+gets another chance in the next. For data with fewer than 512 features, graph
+only builds instead give each new neighbor a single chance in the first two
+iterations, when there are far more new neighbors than can usefully be
+compared, and then decide from the number of graph updates how much more
+refinement the graph needs. Searchable indexes keep the ordinary schedule;
+``adaptive_handoff=True`` opts them in, and ``adaptive_handoff=False`` (or
+``initial_single_pass_rounds=0`` for a 4-bit build) opts a graph only build
+out.
+
+``degree_weighting=True`` makes the sampler favor candidates that few other
+points have nominated, which spreads the comparisons more evenly over the data.
+For graph only builds it generally gives a more accurate graph for a little
+more build time; check query recall before using it for a searchable index.
+``candidate_cap_multiplier`` instead limits how often the most frequently
+nominated points are sampled, which saves time but can cost a good deal of
+accuracy on some data.
+
+``build_stats`` records which of these a build used, under
+``"progressive_bits"``, ``"adaptive_handoff"``, ``"initial_single_pass_rounds"``
+and ``"degree_weighting"``. The measurements behind these options, and the
+remaining details, are in the project's
+`NOTES.md <https://github.com/lmcinnes/rinnd/blob/main/NOTES.md#progressive-builds>`_.
 
 Finally, as with any index, ``n_jobs`` sets the number of threads used to build
 the graph, and ``random_state`` makes the result reproducible (for a given

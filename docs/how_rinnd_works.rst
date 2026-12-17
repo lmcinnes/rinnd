@@ -17,10 +17,9 @@ of the data, in three steps.
 in two with a randomly chosen hyperplane, until each piece (a *leaf*) holds only
 a few dozen points. Points that end up in the same leaf tend to be close to each
 other. RINND builds a small forest of these trees, all at once and level by
-level, which keeps the work parallel and cache friendly. For data with 128 or
-more features, with euclidean or (normalized) cosine distance, the splits are
-computed with 8-bit codes of the data, which is much faster and makes little
-difference to the leaves.
+level, which keeps the work parallel and cache friendly. In a progressive
+build (see below) the splits are computed with the build's 8-bit codes of the
+data, which is much faster and makes little difference to the leaves.
 
 **The leaf join.** Every pair of points in each leaf gets compared, and each
 point's closest few become its initial neighbors. This gives a rough, but not
@@ -35,8 +34,8 @@ involving neighbors that are *new* since the last iteration are compared, so
 the iterations get cheaper as the graph settles down, and the process stops once
 an iteration changes very little.
 
-For data with 512 or more features, with euclidean or (normalized) cosine
-distance, RINND makes a *progressive* build: the leaf
+With euclidean or (normalized) cosine distance RINND makes a *progressive*
+build: the leaf
 join and the first few iterations use 8-bit codes of the data, with a slightly
 wider graph to allow for the approximate distances. Once that graph has
 settled, every neighbor is re-scored with exact distances, and the last
@@ -88,7 +87,8 @@ RINND is compiled ahead of time, so there is no wait for compilation, and the
 first index you build is as fast as the rest. Being written in Rust also makes it
 easier to hand-tune the parts that matter most: distance computations use SIMD
 instructions (AVX2 and AVX-512 on x86 processors, including AVX-512 VNNI integer
-instructions for quantized data where available), often computing a query's
+instructions for quantized data where available, and NEON on ARM processors),
+often computing a query's
 distance to four points at once; graph updates are applied in parallel without
 locks, with each thread responsible for its own set of points; and the memory
 layout of the graphs and data is arranged so that the parts used together are

@@ -102,7 +102,7 @@ with pip:
 
     pip install rinnd
 
-Wheels are available for Linux and Windows. On other platforms pip builds RINND
+Wheels are available for Linux, macOS and Windows. On other platforms pip builds RINND
 from source, which needs a Rust toolchain (from `rustup <https://rustup.rs>`_).
 
 .. _installing-from-source:
@@ -110,8 +110,9 @@ from source, which needs a Rust toolchain (from `rustup <https://rustup.rs>`_).
 Building for your CPU
 ~~~~~~~~~~~~~~~~~~~~~
 
-The wheels on PyPI are built to run on any x86-64 CPU (RINND detects AVX2 and
-AVX-512 support when it runs, and uses them for its distance computations). For
+The wheels on PyPI are built to run on any CPU of their architecture (on x86-64
+RINND detects AVX2 and AVX-512 support when it runs, and uses them for its
+distance computations; on ARM it uses NEON). For
 the last bit of speed you can instead compile RINND from source for your own
 CPU, so that the compiler can use every instruction your CPU has throughout.
 You'll need a Rust toolchain (from `rustup <https://rustup.rs>`_); then
@@ -135,6 +136,8 @@ You can check which instruction sets RINND found with ``rinnd.simd_info()``.
    knn_graphs
    faster_queries
    query_adaptation
+   sparse_data
+   saving_indexes
 
 .. toctree::
    :maxdepth: 2

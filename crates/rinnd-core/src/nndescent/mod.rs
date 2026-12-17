@@ -31,8 +31,8 @@ pub use update::{apply_updates, UpdateArray};
 use crate::distance::Distance;
 use crate::heap::NeighborHeap;
 use crate::rng::FastRng;
-use crate::distance::affine::AffineCodes;
 use crate::tree::build_rp_leaf_forest;
+use crate::tree::projection;
 #[cfg(not(feature = "hybrid-forest"))]
 use crate::tree::build_breadth_first_leaf_forest;
 #[cfg(feature = "hybrid-forest")]
@@ -152,7 +152,8 @@ pub struct NNDescentParams {
     pub n_trees: usize,
     /// Maximum leaf size in RP trees
     pub leaf_size: usize,
-    /// Maximum candidates per iteration
+    /// New and old candidates sampled per point each iteration, used as given
+    /// (as pynndescent does; builders default to `min(60, n_neighbors)`)
     pub max_candidates: usize,
     /// Maximum iterations
     pub n_iters: usize,
@@ -166,8 +167,9 @@ pub struct NNDescentParams {
     pub verbose: bool,
     /// Precision of the early phases (see [`progressive`]).
     pub progressive: ProgressiveBuild,
-    /// Whether the (breadth-first) forest splits codes (see
-    /// [`CODE_TREE_MIN_DIM`]).
+    /// Whether a progressive build's (breadth-first) forest splits its
+    /// codes, as pynndescent's does with `tree_codes="auto"`. Builds without
+    /// a progressive phase always split the data.
     pub code_trees: bool,
     /// Keep each point in about `candidate_cap_multiplier * max_candidates`
     /// new-candidate lists per iteration at most (see
@@ -222,12 +224,6 @@ impl NNDescentParams {
     }
 }
 
-/// From this many features up, the breadth-first forest of a distance with a
-/// code form splits 8-bit codes even without a progressive build: encoding
-/// costs less than it saves (at 128-384 features the forest took 37-53% less
-/// time, with unchanged graph recall).
-pub const CODE_TREE_MIN_DIM: usize = 128;
-
 /// Run the NN-Descent algorithm to build a k-NN graph, initialized from the
 /// leaves of a depth-first RP forest.
 ///
@@ -280,7 +276,7 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
 
     #[cfg(feature = "bench-internals")]
     let experiment = join_experiment::Schedule::from_env();
-    let mut effective_max_candidates = params.max_candidates.min(60).min(params.n_neighbors);
+    let mut effective_max_candidates = params.max_candidates;
 
     // A progressive build encodes first: its forest can split the codes.
     let code_started = Instant::now();
@@ -295,28 +291,30 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
     #[cfg(feature = "bench-internals")]
     let rp_trees = rp_trees.checked_sub(emeans::option("RINND_EMEANS_TREES", 0))
         .expect("more e-means partitions than trees");
+    // pynndescent builds the forest of wide data on a random projection, with
+    // more trees, unless the forest splits a progressive build's codes.
+    let splits_codes = params.code_trees && codes.is_some();
+    let projected = projection::projects(params.progressive, distance.build_code_kind().is_some(), dim, splits_codes)
+        .then(|| projection::project_for_trees(data, n_points, dim, rng.next_u64()));
+    let (tree_data, tree_dim, n_trees) = match &projected {
+        Some(projected) => (&projected[..], projection::TREE_DIMENSION, projection::projected_trees(rp_trees)),
+        None => (data, dim, rp_trees),
+    };
 
     if params.verbose {
-        println!("Building RP forest with {} trees...", params.n_trees);
+        match projected {
+            Some(_) => println!("Building RP forest with {n_trees} trees on a {tree_dim}-feature projection..."),
+            None => println!("Building RP forest with {n_trees} trees..."),
+        }
     }
 
-    // The forest reuses the progressive build's codes. From CODE_TREE_MIN_DIM
-    // features even an exact build can use SQ8 for splits. Only leaves are
-    // kept, so their splits need no data-space form.
+    // A progressive build's forest splits its codes, as pynndescent's
+    // does (tree_codes="auto": only alongside a progressive build). Only
+    // leaves are kept, so their splits need no data-space form.
     #[cfg(feature = "hybrid-forest")]
     let code_forest = match breadth_first_batch_width.filter(|_| params.code_trees && rp_trees > 0) {
         Some(batch_width) => {
-            let tree_codes;
-            let forest_codes = match &codes {
-                Some(codes) => Some(codes.codes()),
-                None => match distance.build_code_kind().filter(|_| dim >= CODE_TREE_MIN_DIM) {
-                    Some(kind) => {
-                        tree_codes = AffineCodes::encode_for_build(data, dim, kind);
-                        Some(&tree_codes)
-                    }
-                    None => None,
-                },
-            };
+            let forest_codes = codes.as_ref().map(|codes| codes.codes());
             forest_codes.map(|forest_codes| {
                 let space = CodeSpace { data, dim, angular: params.angular, codes: forest_codes };
                 build_space_forest(
@@ -343,23 +341,23 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
     } else if let Some(batch_width) = breadth_first_batch_width {
         #[cfg(feature = "hybrid-forest")]
         let leaves = build_hybrid_leaf_forest(
-            data,
+            tree_data,
             n_points,
-            dim,
-            rp_trees,
+            tree_dim,
+            n_trees,
             params.leaf_size,
             rng,
             params.angular,
             params.max_depth,
             batch_width,
-            local_points_for(dim),
+            local_points_for(tree_dim),
         );
         #[cfg(not(feature = "hybrid-forest"))]
         let leaves = build_breadth_first_leaf_forest(
-            data,
+            tree_data,
             n_points,
-            dim,
-            rp_trees,
+            tree_dim,
+            n_trees,
             params.leaf_size,
             rng,
             params.angular,
@@ -369,10 +367,10 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         leaves
     } else {
         build_rp_leaf_forest(
-            data,
+            tree_data,
             n_points,
-            dim,
-            rp_trees,
+            tree_dim,
+            n_trees,
             params.leaf_size,
             rng,
             params.angular,
@@ -393,6 +391,7 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         leaves
     };
 
+    drop(projected);
     let t_forest = t_forest_start.elapsed();
 
     let mut candidate_seconds = Vec::with_capacity(params.n_iters);
@@ -583,6 +582,8 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         initialize_from_leaves_source(
             &mut approximate, &leaf_array, params.leaf_size, &codes, params.one_sided_updates,
         );
+        // pynndescent fills the approximate heaps with exact distances too.
+        fill_random(&mut approximate, &exact, rng);
         // Rescoring only needs the first visit to each vertex. Keep that
         // permutation instead of all trees throughout the code iterations.
         let rescore_order = progressive::leaf_order(&leaf_array, n_points);
@@ -714,6 +715,7 @@ fn nn_descent_impl<D: Distance<f32> + Sync>(
         initialize_from_leaves(
             &mut graph, &leaf_array, data, dim, distance, params.leaf_size, params.one_sided_updates,
         );
+        fill_random(&mut graph, &exact, rng);
         drop(leaf_array);
         t_init = t_init_start.elapsed();
         graph
@@ -853,7 +855,7 @@ pub(crate) fn nn_descent_from_leaves<S: PairSource>(
 ) -> (NeighborHeap, NNDescentStats) {
     use std::time::Instant;
 
-    let effective_max_candidates = params.max_candidates.min(60).min(params.n_neighbors);
+    let effective_max_candidates = params.max_candidates;
     let threshold = (params.delta * params.n_neighbors as f32 * n_points as f32) as usize;
     let mut stats = NNDescentStats { forest_seconds, ..Default::default() };
 
@@ -863,6 +865,7 @@ pub(crate) fn nn_descent_from_leaves<S: PairSource>(
         println!("Initializing graph from {} leaves...", leaves.len());
     }
     initialize_from_leaves_source(&mut graph, leaves, params.leaf_size, source, params.one_sided_updates);
+    fill_random(&mut graph, source, rng);
     stats.leaf_initialization_seconds = started.elapsed().as_secs_f64();
 
     let mut candidate_workspace = candidates::CandidateWorkspace::default();
@@ -911,6 +914,33 @@ pub(crate) fn nn_descent_from_leaves<S: PairSource>(
         }
     }
     (graph, stats)
+}
+
+/// pynndescent's `init_random`: each heap the leaf join left short gets as
+/// many random points (flagged new, never the point itself) as it lacks,
+/// drawn in point order. A drawn point already in the heap is not redrawn, so
+/// a heap can stay short, as in pynndescent.
+fn fill_random<S: PairSource>(graph: &mut NeighborHeap, source: &S, rng: &mut FastRng) {
+    let n_points = graph.n_points;
+    if n_points < 2 || graph.k == 0 {
+        return;
+    }
+    for point in 0..n_points {
+        let (indices, _, _) = graph.get_row(point);
+        if indices[0] >= 0 {
+            continue;
+        }
+        let missing = indices.iter().filter(|&&neighbor| neighbor < 0).count();
+        for _ in 0..missing {
+            let mut other = rng.next_index(n_points);
+            while other == point {
+                other = rng.next_index(n_points);
+            }
+            let mut distance = 0.0;
+            source.distances(point as i32, &[other as i32], false, |_, _, d| distance = d);
+            graph.checked_flagged_push(point, other as i32, distance, true);
+        }
+    }
 }
 
 fn leaf_update_capacity(block_size: usize, max_leaf_size: usize, n_threads: usize) -> usize {
@@ -2422,6 +2452,45 @@ mod tests {
                 row.into_iter().take(k).map(|(_, j)| j).collect()
             })
             .collect()
+    }
+
+    #[test]
+    fn fill_random_tops_up_short_heaps_as_pynndescent() {
+        let (n, dim, k) = (200, 4, 6);
+        let data = random_data(n, dim, 3);
+        let pairs = FloatPairs { data: &data, dim, distance: &SquaredEuclidean };
+        let row = |point: usize| &data[point * dim..(point + 1) * dim];
+        let mut graph = NeighborHeap::new(n, k);
+        // Point 0 is full, point 1 has two neighbours (not new), the rest none.
+        for neighbor in 1..=k {
+            graph.checked_flagged_push(0, neighbor as i32, SquaredEuclidean.distance(row(0), row(neighbor)), false);
+        }
+        for neighbor in [5, 9] {
+            graph.checked_flagged_push(1, neighbor, SquaredEuclidean.distance(row(1), row(neighbor as usize)), false);
+        }
+        let full_row = graph.get_row(0).0.to_vec();
+        fill_random(&mut graph, &pairs, &mut FastRng::new(7));
+
+        assert_eq!(graph.get_row(0).0, &full_row[..], "full heaps are left alone");
+        let (indices, _, flags) = graph.get_row(1);
+        assert!(indices.contains(&5) && indices.contains(&9));
+        assert_eq!(flags.iter().filter(|&&f| f == 0).count(), 2, "only drawn points are new");
+        let mut filled = 0;
+        for point in 1..n {
+            let (indices, distances, flags) = graph.get_row(point);
+            for slot in 0..k {
+                let neighbor = indices[slot];
+                if neighbor < 0 {
+                    continue;
+                }
+                filled += 1;
+                assert_ne!(neighbor as usize, point);
+                assert_eq!(distances[slot], SquaredEuclidean.distance(row(point), row(neighbor as usize)));
+                assert!(point == 1 || flags[slot] == 1);
+            }
+        }
+        // A repeated draw is not redrawn, so a few slots may stay empty.
+        assert!(filled >= (n - 1) * k * 95 / 100, "{filled}");
     }
 
     #[test]

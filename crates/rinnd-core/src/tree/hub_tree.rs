@@ -5,7 +5,13 @@
 //! hyperplane between two of its three highest in-degree points ("hubs"),
 //! taking the most balanced of the three hub pairs; when none puts at least
 //! [`MIN_SPLIT_BALANCE`] of the points on its smaller side, the most balanced
-//! direction is moved to the median margin. Partitions are stable, so leaves
+//! direction is moved to the median margin. Planes follow pynndescent's
+//! (`hub_tree.make_hub_search_tree` with its default split options):
+//! euclidean planes are the unnormalized difference of the hubs through their
+//! midpoint, angular planes the normalized difference of the normalized hubs,
+//! and identical hubs give an all-zero plane whose ties alternate by rank.
+//! They are stored as `right - left` (pynndescent's are `left - right`), with
+//! positive margins going to child 1: the same partition. Partitions are stable, so leaves
 //! (and the vertex order they give) keep the order of the points within a node.
 //! Large nodes compute margins in parallel, and sibling subtrees are built in
 //! parallel; the tree does not depend on the number of threads.
@@ -19,8 +25,15 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// Smallest accepted fraction of a node's points on the smaller side.
 pub const MIN_SPLIT_BALANCE: f32 = 0.1;
 
+/// Whether a split with `small` of a node's `n` points on its smaller side is
+/// balanced enough, by pynndescent's test (`float32(small) / float32(n)`).
+pub(crate) fn accepts_split(small: usize, n: usize) -> bool {
+    small > 0 && small as f32 / n as f32 >= MIN_SPLIT_BALANCE
+}
+
 /// Margins at or within this of zero are ties, alternated by rank in the node.
 const EPS: f32 = 1e-8;
+const EPS64: f64 = EPS as f64;
 
 /// Hubs per node: all pairs of them are candidate splits.
 const HUBS: usize = 3;
@@ -33,7 +46,7 @@ const PARALLEL_CHILDREN: usize = 1 << 11;
 
 enum Built {
     Leaf { start: usize, end: usize },
-    Split { hyperplane: Vec<f32>, offset: f32, left: Box<Built>, right: Box<Built> },
+    Split { hyperplane: Vec<f32>, offset: f64, left: Box<Built>, right: Box<Built> },
 }
 
 struct Builder<'a> {
@@ -101,7 +114,7 @@ fn flatten(node: Built, tree: &mut FlatTree) -> i32 {
         Built::Leaf { start, end } => tree.children[id] = [-(start as i32), -(end as i32)],
         Built::Split { hyperplane, offset, left, right } => {
             tree.hyperplanes[id * tree.dim..(id + 1) * tree.dim].copy_from_slice(&hyperplane);
-            tree.offsets[id] = offset;
+            tree.offsets[id] = offset as f32;
             let left = flatten(*left, tree);
             let right = flatten(*right, tree);
             tree.children[id] = [left, right];
@@ -113,10 +126,10 @@ fn flatten(node: Built, tree: &mut FlatTree) -> i32 {
 /// The side of the point of rank `rank` in its node (1 = right, the side of
 /// positive margins).
 #[inline(always)]
-fn side(margin: f32, rank: usize) -> u8 {
-    if margin > EPS {
+fn side(margin: f64, rank: usize) -> u8 {
+    if margin > EPS64 {
         1
-    } else if margin < -EPS {
+    } else if margin < -EPS64 {
         0
     } else {
         (rank % 2) as u8
@@ -143,37 +156,35 @@ impl Builder<'_> {
         top.into_iter().map(|(_, id)| id).collect()
     }
 
-    /// The hyperplane between points `a` and `b` (positive margins nearer `b`),
-    /// unit length; `None` when they coincide.
-    fn plane(&self, a: i32, b: i32) -> Option<(Vec<f32>, f32)> {
+    /// The hyperplane between points `a` and `b` (positive margins nearer
+    /// `b`), as pynndescent's: euclidean planes are `b - a` (not normalized)
+    /// through the midpoint; angular planes are the normalized difference of the
+    /// normalized points, through the origin. Norms below `EPS` count as 1, so
+    /// coinciding points give a zero plane, on which every margin ties.
+    fn plane(&self, a: i32, b: i32) -> (Vec<f32>, f64) {
         let (a, b) = (self.row(a), self.row(b));
-        let mut hyperplane: Vec<f32>;
-        let mut offset = 0.0f32;
+        let guarded = |norm: f32| if norm.abs() < EPS { 1.0 } else { norm };
         if self.angular {
-            let norm = |x: &[f32]| {
-                let n = dot_product(x, x).sqrt();
-                if n < EPS {
-                    1.0
-                } else {
-                    n
-                }
-            };
+            let norm = |x: &[f32]| guarded(dot_product(x, x).sqrt());
             let (na, nb) = (norm(a), norm(b));
-            hyperplane = a.iter().zip(b).map(|(&x, &y)| y / nb - x / na).collect();
+            let mut hyperplane: Vec<f32> = a.iter().zip(b).map(|(&x, &y)| y / nb - x / na).collect();
+            let length = guarded(dot_product(&hyperplane, &hyperplane).sqrt());
+            hyperplane.iter_mut().for_each(|h| *h /= length);
+            (hyperplane, 0.0)
         } else {
-            hyperplane = a.iter().zip(b).map(|(&x, &y)| y - x).collect();
-            offset = -a.iter().zip(b).zip(&hyperplane).map(|((&x, &y), &h)| h * (x + y) * 0.5).sum::<f32>();
+            let hyperplane: Vec<f32> = a.iter().zip(b).map(|(&x, &y)| y - x).collect();
+            let offset = -a
+                .iter()
+                .zip(b)
+                .zip(&hyperplane)
+                .map(|((&x, &y), &h)| h as f64 * (x as f64 + y as f64) * 0.5)
+                .sum::<f64>();
+            (hyperplane, offset)
         }
-        let length = dot_product(&hyperplane, &hyperplane).sqrt();
-        if !(length >= EPS) {
-            return None;
-        }
-        hyperplane.iter_mut().for_each(|h| *h /= length);
-        Some((hyperplane, offset / length))
     }
 
     /// Margins of the points `ids` against `planes` (one row per point).
-    fn margins(&self, ids: &[i32], planes: &[(Vec<f32>, f32)]) -> Vec<[f32; HUBS]> {
+    fn margins(&self, ids: &[i32], planes: &[(Vec<f32>, f64)]) -> Vec<[f64; HUBS]> {
         let mut hyperplanes: [Option<&[f32]>; MAX_TREE_BATCH_WIDTH] = [None; MAX_TREE_BATCH_WIDTH];
         for (slot, (hyperplane, _)) in planes.iter().enumerate() {
             hyperplanes[slot] = Some(hyperplane);
@@ -182,7 +193,7 @@ impl Builder<'_> {
             let dots = batched_dot_products(self.row(id), &hyperplanes, planes.len());
             let mut out = [0.0; HUBS];
             for (slot, (_, offset)) in planes.iter().enumerate() {
-                out[slot] = dots[slot] + offset;
+                out[slot] = dots[slot] as f64 + offset;
             }
             out
         };
@@ -195,16 +206,13 @@ impl Builder<'_> {
 
     /// The split of a node: its hyperplane, offset and each point's side, or
     /// `None` to make it a leaf.
-    fn split(&self, ids: &[i32]) -> Option<(Vec<f32>, f32, Vec<u8>)> {
+    fn split(&self, ids: &[i32]) -> Option<(Vec<f32>, f64, Vec<u8>)> {
         let hubs = self.hubs(ids);
-        let mut planes = Vec::with_capacity(PAIRS.len());
-        for &(i, j) in &PAIRS {
-            if j < hubs.len() {
-                if let Some(plane) = self.plane(hubs[i], hubs[j]) {
-                    planes.push(plane);
-                }
-            }
-        }
+        let mut planes: Vec<(Vec<f32>, f64)> = PAIRS
+            .iter()
+            .filter(|&&(_, j)| j < hubs.len())
+            .map(|&(i, j)| self.plane(hubs[i], hubs[j]))
+            .collect();
         if planes.is_empty() {
             return None;
         }
@@ -214,7 +222,7 @@ impl Builder<'_> {
             let right = sides.iter().map(|&s| s as usize).sum::<usize>();
             right.min(n - right)
         };
-        let sides_of = |candidate: usize, shift: f32| -> Vec<u8> {
+        let sides_of = |candidate: usize, shift: f64| -> Vec<u8> {
             margins.iter().enumerate().map(|(rank, m)| side(m[candidate] - shift, rank)).collect()
         };
         // The most balanced candidate (the first on ties).
@@ -226,17 +234,17 @@ impl Builder<'_> {
                 (best, best_sides, best_small) = (candidate, sides, small);
             }
         }
-        let accept = |small: usize| small > 0 && small as f32 >= MIN_SPLIT_BALANCE * n as f32;
+        let accept = |small: usize| accepts_split(small, n);
         let (hyperplane, offset) = planes.swap_remove(best);
         if accept(best_small) {
             return Some((hyperplane, offset, best_sides));
         }
         // Move the most balanced direction to the median margin.
-        let mut values: Vec<f32> = margins.iter().map(|m| m[best]).collect();
+        let mut values: Vec<f64> = margins.iter().map(|m| m[best]).collect();
         let middle = n / 2;
-        let (_, &mut upper, _) = values.select_nth_unstable_by(middle, f32::total_cmp);
+        let (_, &mut upper, _) = values.select_nth_unstable_by(middle, f64::total_cmp);
         let shift = if n % 2 == 0 {
-            let lower = values[..middle].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let lower = values[..middle].iter().copied().fold(f64::NEG_INFINITY, f64::max);
             0.5 * (lower + upper)
         } else {
             upper
@@ -366,9 +374,40 @@ mod tests {
         assert_eq!(one.indices, four.indices);
         assert_eq!(one.children, four.children);
         assert_eq!(one.hyperplanes, four.hyperplanes);
-        // 25 distinct points: duplicates end in (oversized) leaves rather than looping.
+        // 25 distinct points: nodes of duplicates split by rank, not loop.
         let mut sorted = one.indices.clone();
         sorted.sort_unstable();
         assert_eq!(sorted, (0..n as i32).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn hub_planes_follow_pynndescent() {
+        let data = [1.0f32, 2.0, 3.0, 5.0, 1.0, 2.0, 0.0, 0.0];
+        let builder = |angular| Builder { data: &data, dim: 2, degrees: vec![0; 4], leaf_size: 1, max_depth: 200, angular };
+        // Euclidean: b - a, not normalized, through the midpoint.
+        let (plane, offset) = builder(false).plane(0, 1);
+        assert_eq!(plane, vec![2.0, 3.0]);
+        assert_eq!(offset, -(2.0 * 2.0 + 3.0 * 3.5));
+        // Angular: the normalized difference of the normalized points.
+        let (plane, offset) = builder(true).plane(0, 1);
+        let (a, b) = ([1.0f32, 2.0].map(|x| x / 5f32.sqrt()), [3.0f32, 5.0].map(|x| x / 34f32.sqrt()));
+        let difference = [b[0] - a[0], b[1] - a[1]];
+        let length = (difference[0] * difference[0] + difference[1] * difference[1]).sqrt();
+        assert!((plane[0] - difference[0] / length).abs() < 1e-6 && (plane[1] - difference[1] / length).abs() < 1e-6);
+        assert_eq!(offset, 0.0);
+        // Identical (or zero) points give a zero plane: all margins tie.
+        for angular in [false, true] {
+            assert_eq!(builder(angular).plane(0, 2), (vec![0.0, 0.0], 0.0));
+            assert_eq!(builder(angular).plane(3, 3), (vec![0.0, 0.0], 0.0));
+        }
+        // Ties alternate by rank, so a node of identical points still splits
+        // evenly, down to the leaf size.
+        let (n, dim) = (64, 3);
+        let same = vec![0.5f32; n * dim];
+        let neighbors: Vec<i32> = (0..n as i32).flat_map(|p| [(p + 1) % n as i32, (p + 2) % n as i32]).collect();
+        let tree = build_hub_tree(&same, n, dim, &neighbors, 8, 200, false);
+        let leaves = tree.get_all_leaves();
+        assert_eq!(leaves.len(), 8);
+        assert!(leaves.iter().all(|&(s, e)| e - s == 8));
     }
 }

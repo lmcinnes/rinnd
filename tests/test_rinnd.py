@@ -1448,8 +1448,10 @@ def test_sparse_metrics_match_dense_index_and_scipy(metric):
     found = all_distances(sparse_index, data, n_points)
     expected = all_distances(dense_index, dense, n_points)
     shared = sorted(set(found) & set(expected))
-    # Searches for every point find most pairs in both indexes.
-    assert len(shared) >= 0.5 * n_points * n_points
+    # Searches for every point find many pairs in both indexes. Hamming's
+    # many tied distances leave the search graph poorly connected: each index
+    # finds 54-57% of the pairs (pynndescent finds 61%), 44% of them in both.
+    assert len(shared) >= 0.4 * n_points * n_points
     np.testing.assert_allclose(
         [found[pair] for pair in shared], [expected[pair] for pair in shared], rtol=1e-4, atol=1e-5
     )
@@ -1731,3 +1733,19 @@ def test_sparse_query_errors():
     # Dense input errors are unchanged.
     with pytest.raises(TypeError, match="type mismatch"):
         rinnd.RINND(data.toarray().astype(np.float64))
+
+
+@pytest.mark.parametrize("sparse_input", [False, True])
+def test_max_candidates_is_used_as_given(sparse_input):
+    """As in pynndescent, max_candidates above n_neighbors samples more
+    candidates (it is not capped at n_neighbors), and the default is
+    min(60, n_neighbors)."""
+    data, _ = clustered_data(n_points=2000, n_queries=1, dimension=24)
+    if sparse_input:
+        data = pytest.importorskip("scipy.sparse").csr_matrix(data)
+    options = dict(n_neighbors=5, random_state=3, n_jobs=1, graph_only=True)
+    default = rinnd.RINND(data, **options).neighbor_graph[0]
+    explicit_default = rinnd.RINND(data, max_candidates=5, **options).neighbor_graph[0]
+    wider = rinnd.RINND(data, max_candidates=40, **options).neighbor_graph[0]
+    np.testing.assert_array_equal(default, explicit_default)
+    assert not np.array_equal(default, wider)

@@ -560,7 +560,7 @@ Searches start from the points in their query's leaf of a search tree, which
 on the hyperplane between two of its three highest in-degree points ("hubs"),
 taking the most balanced pair, or moving it to the median margin when no pair
 puts 10% of the points on its smaller side. Its leaf size,
-`search_tree_leaf_size` (default 48, or 30 for sparse data, as in pynndescent), is the number of
+`search_tree_leaf_size` (default 48), is the number of
 points a search starts from, and `search_tree_leaf_budget` (default 1) visits
 more leaves. When the leaves hold fewer than `min(k, n_neighbors + 1)` points,
 the search adds random points up to that many, as pynndescent's does. The tree

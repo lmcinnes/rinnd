@@ -186,9 +186,8 @@ fn install_in_pool<R: Send>(
 ///     graph, which places graph neighbors close together in memory.
 /// search_tree_leaf_size : int, optional
 ///     The number of points in each leaf of the search tree, from which a
-///     search starts. By default 48, or 30 (as in PyNNDescent) for sparse
-///     data. :meth:`prepare` builds the tree from the k-nearest neighbor
-///     graph.
+///     search starts (default 48). :meth:`prepare` builds the tree from the
+///     k-nearest neighbor graph.
 /// search_tree_leaf_budget : int, default=1
 ///     The number of search tree leaves visited to start a search.
 /// mips_entry_points : int, default=0

@@ -56,8 +56,8 @@ Most parameters keep their names and meanings:
      - Accepted, but prefer ``diversify_alpha``; see below.
    * - ``search_tree_leaf_size``
      - ``search_tree_leaf_size``
-     - RINND uses a single search tree; the default is 48 for dense data
-       (PyNNDescent's is 30).
+     - RINND uses a single search tree; the default is 48 (PyNNDescent's
+       is 30).
    * - ``random_state``
      - ``random_state``
      - An integer seed (or ``None``).

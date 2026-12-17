@@ -163,9 +163,6 @@ from the closest point found. The effect is the same, in that larger values
 search harder, but the same ``epsilon`` won't give the same recall for sparse
 and dense data, so tune it separately.
 
-The search tree's leaves hold 30 points by default (as in PyNNDescent), rather
-than the 48 of dense indexes.
-
 Finally, if your data falls into groups that share no features at all, a
 query can occasionally start its search in the wrong group. The random
 projection trees split the data with hyperplanes between pairs of points, and

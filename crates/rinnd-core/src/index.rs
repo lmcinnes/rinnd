@@ -20,6 +20,7 @@ use std::borrow::Cow;
 use std::time::Instant;
 
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BuildStats {
     pub nn_descent: NNDescentStats,
     pub sort_seconds: f64,
@@ -46,22 +47,35 @@ pub struct GraphBuildResult {
 /// - The search graph (diversified k-NN graph)
 /// - Search tree for initialization
 /// - Distance function
+///
+/// With the `serde` feature the index serializes everything but `distance`
+/// (restored as `D::default()`, as every distance is a unit struct) and
+/// `distance_correction`, which a deserialized index lacks until it is set
+/// again. Prepared search graphs rebuild their padded rows on load.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(bound(serialize = "", deserialize = "D: Default")))]
 pub struct NNDescentIndex<D: Distance<f32>> {
     /// Data points (flattened, n_points × dim)
+    #[cfg_attr(feature = "serde", serde(with = "crate::serde_le"))]
     pub data: Vec<f32>,
     /// Number of data points
     pub n_points: usize,
     /// Dimension of data points
     pub dim: usize,
     /// Distance function
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub distance: D,
-    /// Distance correction function (e.g., sqrt for squared euclidean)
+    /// Distance correction function (e.g., sqrt for squared euclidean); not
+    /// serialized.
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub distance_correction: Option<fn(f32) -> f32>,
     /// Number of neighbors in the graph
     pub n_neighbors: usize,
     /// The k-NN graph (indices, shape n_points × n_neighbors)
+    #[cfg_attr(feature = "serde", serde(with = "crate::serde_le"))]
     pub neighbor_indices: Vec<i32>,
     /// The k-NN graph (distances, shape n_points × n_neighbors)
+    #[cfg_attr(feature = "serde", serde(with = "crate::serde_le"))]
     pub neighbor_distances: Vec<f32>,
     /// Search graph (CSR format)
     pub search_graph: SearchGraph,
@@ -97,6 +111,7 @@ pub const DEFAULT_HUB_LEAF_SIZE: usize = 48;
 
 /// How [`NNDescentIndex::prepare`] numbers the points (and lays out their rows).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum VertexOrder {
     /// The leaf order of the first search tree.
     #[default]
@@ -993,6 +1008,12 @@ impl<'a> NNDescentBuilder<'a> {
         self
     }
 
+    /// The number of NN-descent iterations a build of `n_points` points uses
+    /// when none is set.
+    pub fn default_n_iters(n_points: usize) -> usize {
+        ((n_points as f64).log2().ceil() as usize).max(5)
+    }
+
     /// Set the convergence delta.
     pub fn delta(mut self, d: f32) -> Self {
         self.delta = d;
@@ -1190,7 +1211,7 @@ impl<'a> NNDescentBuilder<'a> {
             .unwrap_or_else(|| self.n_neighbors.min(60));
         let n_iters = self
             .n_iters
-            .unwrap_or_else(|| ((self.n_points as f64).log2().ceil() as usize).max(5));
+            .unwrap_or_else(|| Self::default_n_iters(self.n_points));
         // Only promote the measured short-vector schedules. A build that
         // falls back to floats or cannot refine must keep ordinary retries.
         let progressive = self.build_precision();
@@ -1309,7 +1330,7 @@ impl<'a> NNDescentBuilder<'a> {
             .unwrap_or_else(|| self.n_neighbors.min(60));
         let n_iters = self
             .n_iters
-            .unwrap_or_else(|| ((self.n_points as f64).log2().ceil() as usize).max(5));
+            .unwrap_or_else(|| Self::default_n_iters(self.n_points));
 
         let params = NNDescentParams {
             n_neighbors: self.n_neighbors,

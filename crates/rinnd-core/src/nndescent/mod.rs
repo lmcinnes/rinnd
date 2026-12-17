@@ -40,7 +40,12 @@ use crate::tree::{build_hybrid_leaf_forest, build_space_forest, local_points_for
 
 use rayon::prelude::*;
 
+/// The name of a tiled local-join kernel. An alias, so that serde's derive
+/// does not see the `'static` lifetime and require `'de: 'static`.
+pub type TileKernelName = &'static str;
+
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct NNDescentStats {
     pub forest_seconds: f64,
     pub leaf_initialization_seconds: f64,
@@ -64,7 +69,8 @@ pub struct NNDescentStats {
     /// Bits per feature during progressive construction, or zero for exact builds.
     pub progressive_bits: u32,
     /// Selected SIMD path for tiled local joins, None when disabled.
-    pub join_tile_kernel: Option<&'static str>,
+    #[cfg_attr(feature = "serde", serde(with = "tile_kernel_name"))]
+    pub join_tile_kernel: Option<TileKernelName>,
     /// Number of query rows per strip. Zero for the untiled scorer.
     pub join_tile_rows: usize,
     /// Slots per row before exact rescoring, or zero without a progressive stage.
@@ -104,6 +110,25 @@ pub struct NNDescentStats {
     pub handoff_early_sq8: bool,
     /// The adaptive rule ended refinement before convergence or the limit.
     pub handoff_stopped: bool,
+}
+
+/// Serializes [`NNDescentStats::join_tile_kernel`] by name and maps it back
+/// to the kernel's static name on load.
+#[cfg(feature = "serde")]
+mod tile_kernel_name {
+    use crate::distance::int_dot::DetectedKernel;
+
+    pub fn serialize<S: serde::Serializer>(name: &Option<&'static str>, serializer: S) -> Result<S::Ok, S::Error> {
+        serde::Serialize::serialize(name, serializer)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<&'static str>, D::Error> {
+        let name: Option<String> = serde::Deserialize::deserialize(deserializer)?;
+        name.map(|name| {
+            DetectedKernel::TILE_NAMES.iter().copied().find(|&known| known == name)
+                .ok_or_else(|| serde::de::Error::custom(format!("unknown join tile kernel {name:?}")))
+        }).transpose()
+    }
 }
 
 impl NNDescentStats {

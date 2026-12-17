@@ -5,7 +5,8 @@
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyBytes, PyDict, PyType};
+use serde::{Deserialize, Serialize};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::num::NonZeroUsize;
 use std::sync::{Mutex, RwLock};
@@ -160,6 +161,14 @@ fn install_in_pool<R: Send>(
 /// ----------
 /// neighbor_graph : tuple of (indices, distances)
 ///     The k-NN graph as a tuple of 2D arrays.
+/// dim : int
+///     Number of features of the indexed data.
+///
+/// Every parameter except ``data``, ``query_sample`` and ``query_neighbors``
+/// is also a read-only attribute holding the value given, as in
+/// pynndescent: ``n_trees`` and ``n_iters`` hold the values the build used
+/// when they were left as None, and ``pruning_degree_multiplier`` is
+/// ``prune_degree_multiplier``. Pickles keep them.
 ///
 /// Examples
 /// --------
@@ -168,7 +177,7 @@ fn install_in_pool<R: Send>(
 /// >>> data = np.random.randn(1000, 128).astype(np.float32)
 /// >>> index = RINND(data, n_neighbors=15)
 /// >>> indices, distances = index.query(data[:10], k=5)
-#[pyclass(name = "RINND")]
+#[pyclass(name = "RINND", module = "rinnd")]
 pub struct PyNNDescent {
     n_points: usize,
     dim: usize,
@@ -184,6 +193,110 @@ pub struct PyNNDescent {
     query_scratch: Mutex<Vec<f32>>,
     /// Optional per-index pool for explicit Python thread limits.
     thread_pool: Option<ThreadPool>,
+    /// The `n_jobs` the pool was made for, kept for pickling.
+    n_jobs: Option<isize>,
+    /// The other constructor arguments, exposed as attributes.
+    args: ConstructorArgs,
+}
+
+/// The constructor arguments an index keeps as read-only attributes and in
+/// its pickles, as pynndescent's `NNDescent` keeps its own: each as given,
+/// except `n_trees` and `n_iters`, which [`Self::resolve`] sets to the values
+/// the build uses before the index is made.
+/// `n_neighbors` and `n_jobs` are fields of the index itself; the arrays
+/// (`data`, `query_sample`, `query_neighbors`) are not kept.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ConstructorArgs {
+    metric: String,
+    n_trees: Option<usize>,
+    search_tree_leaf_budget: usize,
+    leaf_size: Option<usize>,
+    max_candidates: Option<usize>,
+    n_iters: Option<usize>,
+    delta: f64,
+    random_state: Option<u64>,
+    diversify_prob: f64,
+    /// pynndescent's attribute name for `pruning_degree_multiplier`.
+    prune_degree_multiplier: f64,
+    verbose: bool,
+    normalize: bool,
+    cosine_distance_mode: String,
+    quantized_candidate_width: usize,
+    quantized_rerank_width: usize,
+    tree_quantization: String,
+    retain_fp32_data: Option<bool>,
+    input_normalized: bool,
+    graph_only: bool,
+    tree_build_strategy: String,
+    tree_batch_width: usize,
+    quantization: Option<String>,
+    quantization_dims: Option<QuantizationDims>,
+    rerank_precision: String,
+    quantization_clip: Option<f64>,
+    /// In the order given.
+    query_sample_options: Option<Vec<(String, usize)>>,
+    diversify_alpha: f64,
+    vertex_order: String,
+    progressive_build: Option<ProgressiveBuildArg>,
+    search_tree_leaf_size: Option<usize>,
+    single_pass_candidates: bool,
+    candidate_cap_multiplier: f64,
+    initial_single_pass_rounds: Option<usize>,
+    adaptive_handoff: Option<bool>,
+    mips_entry_points: usize,
+    degree_weighting: bool,
+    query_aware_sq4: bool,
+}
+
+impl ConstructorArgs {
+    /// Fill in the `n_trees` and `n_iters` a build of `n_points` points uses
+    /// when they were not given.
+    fn resolve(&mut self, n_points: usize) {
+        self.n_trees.get_or_insert_with(|| default_n_trees(n_points));
+        self.n_iters.get_or_insert_with(|| NNDescentBuilder::default_n_iters(n_points));
+    }
+}
+
+/// `quantization_dims` as the constructor reads it: a whole number of
+/// dimensions, or a fraction of variance in (0, 1).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+enum QuantizationDims {
+    Count(usize),
+    Fraction(f64),
+}
+
+impl QuantizationDims {
+    fn new(value: f64) -> Self {
+        if value >= 1.0 && value.fract() == 0.0 && value <= usize::MAX as f64 {
+            Self::Count(value as usize)
+        } else {
+            Self::Fraction(value)
+        }
+    }
+}
+
+/// `progressive_build` as given: a flag or a name.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum ProgressiveBuildArg {
+    Flag(bool),
+    Name(String),
+}
+
+impl ProgressiveBuildArg {
+    /// `None` for a value the constructor rejects, which is never kept.
+    fn new(value: &Bound<'_, PyAny>) -> Option<Self> {
+        if let Ok(flag) = value.extract::<bool>() {
+            Some(Self::Flag(flag))
+        } else {
+            value.extract::<String>().ok().map(Self::Name)
+        }
+    }
+}
+
+/// The number of random projection trees a build of `n_points` points uses
+/// when none is given: `max(3, min(12, round(2 * log10(n))))`, as in pynndescent.
+fn default_n_trees(n_points: usize) -> usize {
+    ((2.0 * (n_points as f64).log10()).round() as usize).clamp(3, 12)
 }
 
 /// Trait for type-erased index operations.
@@ -265,11 +378,131 @@ trait AnyIndex: Send + Sync {
     fn released_fp32_data_bytes(&self) -> usize {
         0
     }
+    /// Append this index's pickle state (see `load_index`).
+    fn save_state(&self, out: &mut Vec<u8>) -> PyResult<()>;
+}
+
+/// A distance correction: maps the distance an index searches by to the
+/// distance it reports.
+type Correction = Option<fn(f32) -> f32>;
+
+fn sqrt_correction(distance: f32) -> f32 {
+    distance.sqrt()
+}
+
+/// The concrete distance (and correction) an index searches by. Pickles store
+/// it by variant position: append new variants, never reorder them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum DistanceKind {
+    /// Squared euclidean distance, reported after a square root.
+    Euclidean,
+    SquaredEuclidean,
+    Manhattan,
+    Chebyshev,
+    Canberra,
+    BrayCurtis,
+    DirectNormalizedCosine,
+    AlternativeDot,
+    AlternativeCosine,
+    AlternativeInnerProduct,
+    Correlation,
+    TrueAngular,
+    TSSS,
+    Hamming,
+    Jaccard,
+    Dice,
+    Matching,
+    Kulsinski,
+    RogersTanimoto,
+    RussellRao,
+    SokalMichener,
+    SokalSneath,
+    Yule,
+    Hellinger,
+    JensenShannon,
+    SymmetricKL,
+}
+
+impl DistanceKind {
+    /// The distance a full-precision index of `metric` searches by.
+    fn for_metric(metric: Metric, normalize_cosine: bool, direct_cosine: bool) -> Self {
+        match metric {
+            Metric::Euclidean | Metric::L2 => Self::Euclidean,
+            Metric::SquaredEuclidean => Self::SquaredEuclidean,
+            Metric::Manhattan => Self::Manhattan,
+            Metric::Chebyshev => Self::Chebyshev,
+            Metric::Canberra => Self::Canberra,
+            Metric::BrayCurtis => Self::BrayCurtis,
+            Metric::Cosine if normalize_cosine && direct_cosine => Self::DirectNormalizedCosine,
+            Metric::Cosine if normalize_cosine => Self::AlternativeDot,
+            Metric::Cosine => Self::AlternativeCosine,
+            Metric::Dot => Self::AlternativeDot,
+            Metric::InnerProduct => Self::AlternativeInnerProduct,
+            Metric::Correlation => Self::Correlation,
+            Metric::TrueAngular => Self::TrueAngular,
+            Metric::TSSS => Self::TSSS,
+            Metric::Hamming => Self::Hamming,
+            Metric::Jaccard => Self::Jaccard,
+            Metric::Dice => Self::Dice,
+            Metric::Matching => Self::Matching,
+            Metric::Kulsinski => Self::Kulsinski,
+            Metric::RogersTanimoto => Self::RogersTanimoto,
+            Metric::RussellRao => Self::RussellRao,
+            Metric::SokalMichener => Self::SokalMichener,
+            Metric::SokalSneath => Self::SokalSneath,
+            Metric::Yule => Self::Yule,
+            Metric::Hellinger => Self::Hellinger,
+            Metric::JensenShannon => Self::JensenShannon,
+            Metric::SymmetricKL => Self::SymmetricKL,
+        }
+    }
+}
+
+/// Call the generic function `$func::<D>(args..., correction)` with the
+/// concrete distance type `D` and correction of a [`DistanceKind`]. This is
+/// the one table from kinds to types, shared by building and unpickling.
+macro_rules! dispatch_distance {
+    ($distance:expr, $func:ident($($arg:expr),* $(,)?)) => {{
+        let sqrt: Correction = Some(sqrt_correction);
+        let cosine: Correction = Some(correct_alternative_cosine);
+        let inner_product: Correction = Some(correct_alternative_inner_product);
+        match $distance {
+            DistanceKind::Euclidean => $func::<SquaredEuclidean>($($arg,)* sqrt),
+            DistanceKind::SquaredEuclidean => $func::<SquaredEuclidean>($($arg,)* None),
+            DistanceKind::Manhattan => $func::<Manhattan>($($arg,)* None),
+            DistanceKind::Chebyshev => $func::<Chebyshev>($($arg,)* None),
+            DistanceKind::Canberra => $func::<Canberra>($($arg,)* None),
+            DistanceKind::BrayCurtis => $func::<BrayCurtis>($($arg,)* None),
+            DistanceKind::DirectNormalizedCosine => $func::<DirectNormalizedCosine>($($arg,)* None),
+            DistanceKind::AlternativeDot => $func::<AlternativeDot>($($arg,)* cosine),
+            DistanceKind::AlternativeCosine => $func::<AlternativeCosine>($($arg,)* cosine),
+            DistanceKind::AlternativeInnerProduct => {
+                $func::<AlternativeInnerProduct>($($arg,)* inner_product)
+            }
+            DistanceKind::Correlation => $func::<Correlation>($($arg,)* None),
+            DistanceKind::TrueAngular => $func::<TrueAngular>($($arg,)* None),
+            DistanceKind::TSSS => $func::<TSSS>($($arg,)* None),
+            DistanceKind::Hamming => $func::<Hamming>($($arg,)* None),
+            DistanceKind::Jaccard => $func::<Jaccard>($($arg,)* None),
+            DistanceKind::Dice => $func::<Dice>($($arg,)* None),
+            DistanceKind::Matching => $func::<Matching>($($arg,)* None),
+            DistanceKind::Kulsinski => $func::<Kulsinski>($($arg,)* None),
+            DistanceKind::RogersTanimoto => $func::<RogersTanimoto>($($arg,)* None),
+            DistanceKind::RussellRao => $func::<RussellRao>($($arg,)* None),
+            DistanceKind::SokalMichener => $func::<SokalMichener>($($arg,)* None),
+            DistanceKind::SokalSneath => $func::<SokalSneath>($($arg,)* None),
+            DistanceKind::Yule => $func::<Yule>($($arg,)* None),
+            DistanceKind::Hellinger => $func::<Hellinger>($($arg,)* None),
+            DistanceKind::JensenShannon => $func::<JensenShannon>($($arg,)* None),
+            DistanceKind::SymmetricKL => $func::<SymmetricKL>($($arg,)* None),
+        }
+    }};
 }
 
 struct AnyIndexWithWorkspace<D: Distance<f32> + Send + Sync> {
     index: RwLock<NNDescentIndex<D>>,
     workspace: Mutex<SearchWorkspace>,
+    distance: DistanceKind,
 }
 
 struct GraphOnlyIndex {
@@ -304,7 +537,7 @@ struct QuantizedI8Index {
     encode_seconds: f64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 enum QuantizedI8Encoding {
     PerVectorCosine,
     GlobalSymmetric,
@@ -716,6 +949,28 @@ impl AnyIndex for QuantizedI8Index {
     fn released_fp32_data_bytes(&self) -> usize {
         self.released_fp32_data_bytes
     }
+
+    fn save_state(&self, out: &mut Vec<u8>) -> PyResult<()> {
+        put(out, &StoredIndex::QuantizedI8)?;
+        put(out, &self.index)?;
+        put(
+            out,
+            &QuantizedI8Saved {
+                quantized_data: &self.quantized_data,
+                inv_norms: &self.inv_norms,
+                candidate_width: &self.candidate_width,
+                rerank_width: &self.rerank_width,
+                encoding: &self.encoding,
+                global_multiplier: &self.global_multiplier,
+                global_dequant_scale: &self.global_dequant_scale,
+                quantized_trees: &self.quantized_trees,
+                released_fp32_tree_bytes: &self.released_fp32_tree_bytes,
+                released_fp32_data_bytes: &self.released_fp32_data_bytes,
+                exact_rerank_available: &self.exact_rerank_available,
+                encode_seconds: &self.encode_seconds,
+            },
+        )
+    }
 }
 
 /// Sample queries and their nearest data points (`query_sample=...`), owned.
@@ -763,6 +1018,7 @@ struct SqOptions {
 /// float16 copy with `rerank_precision="float16"`).
 struct QuantizedSqIndex<D: Distance<f32> + Send + Sync> {
     index: NNDescentIndex<D>,
+    distance: DistanceKind,
     codes: AffineCodes,
     /// When set, the codes are of the data projected onto its top principal
     /// axes (`quantization_dims`); reranking still uses every feature.
@@ -782,6 +1038,7 @@ struct QuantizedSqIndex<D: Distance<f32> + Send + Sync> {
 impl<D: Distance<f32> + Send + Sync> QuantizedSqIndex<D> {
     fn new(
         index: NNDescentIndex<D>,
+        distance: DistanceKind,
         kind: AffineKind,
         options: SqOptions,
         candidate_width: usize,
@@ -844,6 +1101,7 @@ impl<D: Distance<f32> + Send + Sync> QuantizedSqIndex<D> {
         let initial_k = index.n_neighbors.max(1);
         Ok(Self {
             index,
+            distance,
             codes,
             projection,
             half,
@@ -1085,6 +1343,23 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for QuantizedSqIndex<D> {
             self.encode_seconds,
         )
     }
+
+    fn save_state(&self, out: &mut Vec<u8>) -> PyResult<()> {
+        put(out, &StoredIndex::QuantizedSq(self.distance))?;
+        put(out, &self.index)?;
+        put(
+            out,
+            &QuantizedSqSaved {
+                codes: &self.codes,
+                projection: &self.projection,
+                half: &self.half,
+                features: &self.features,
+                candidate_width: &self.candidate_width,
+                rerank_width: &self.rerank_width,
+                encode_seconds: &self.encode_seconds,
+            },
+        )
+    }
 }
 
 /// `metric="mips"`: the wrapped index searches points augmented with
@@ -1237,6 +1512,11 @@ impl AnyIndex for MipsIndex {
     fn mips_bound(&self, config: Option<(&str, f32)>) -> PyResult<(usize, usize, bool)> {
         self.inner.mips_bound(config)
     }
+    fn save_state(&self, out: &mut Vec<u8>) -> PyResult<()> {
+        put(out, &StoredIndex::Mips)?;
+        put(out, &MipsSaved { dim: &self.dim, norm2: &self.norm2 })?;
+        self.inner.save_state(out)
+    }
 }
 
 /// Points augmented for [`MipsIndex`], and the squared norm they all have.
@@ -1322,10 +1602,19 @@ impl AnyIndex for GraphOnlyIndex {
             0.0,
         )
     }
+
+    fn save_state(&self, out: &mut Vec<u8>) -> PyResult<()> {
+        put(out, &StoredIndex::GraphOnly)?;
+        put(out, &GraphOnlySaved { graph: &self.graph, stats: &self.stats })
+    }
 }
 
 impl<D: Distance<f32> + Send + Sync> AnyIndexWithWorkspace<D> {
-    fn new(mut index: NNDescentIndex<D>, min_distance_override: Option<f32>) -> Self {
+    fn new(
+        mut index: NNDescentIndex<D>,
+        distance: DistanceKind,
+        min_distance_override: Option<f32>,
+    ) -> Self {
         if let Some(v) = min_distance_override {
             index.min_distance = v;
         }
@@ -1333,6 +1622,7 @@ impl<D: Distance<f32> + Send + Sync> AnyIndexWithWorkspace<D> {
         Self {
             workspace: Mutex::new(SearchWorkspace::new(index.n_points, initial_k)),
             index: RwLock::new(index),
+            distance,
         }
     }
 }
@@ -1428,6 +1718,11 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for AnyIndexWithWorkspace<D> {
             0.0,
         )
     }
+
+    fn save_state(&self, out: &mut Vec<u8>) -> PyResult<()> {
+        put(out, &StoredIndex::Fp32(self.distance))?;
+        put(out, &*self.index.read().expect("index lock poisoned"))
+    }
 }
 
 #[pymethods]
@@ -1443,10 +1738,10 @@ impl PyNNDescent {
         leaf_size: Option<usize>,
         max_candidates: Option<usize>,
         n_iters: Option<usize>,
-        delta: f32,
+        delta: f64,
         random_state: Option<u64>,
-        diversify_prob: f32,
-        pruning_degree_multiplier: f32,
+        diversify_prob: f64,
+        pruning_degree_multiplier: f64,
         verbose: bool,
         normalize: bool,
         cosine_distance_mode: &str,
@@ -1466,18 +1761,68 @@ impl PyNNDescent {
         query_sample: Option<PyReadonlyArray2<f32>>,
         query_neighbors: Option<PyReadonlyArray2<i32>>,
         query_sample_options: Option<&Bound<'_, PyDict>>,
-        diversify_alpha: f32,
+        diversify_alpha: f64,
         vertex_order: &str,
         progressive_build: Option<&Bound<'_, PyAny>>,
         search_tree_leaf_size: Option<usize>,
         single_pass_candidates: bool,
-        candidate_cap_multiplier: f32,
+        candidate_cap_multiplier: f64,
         initial_single_pass_rounds: Option<usize>,
         adaptive_handoff: Option<bool>,
         mips_entry_points: usize,
         degree_weighting: bool,
         query_aware_sq4: bool,
     ) -> PyResult<Self> {
+        let mut args = ConstructorArgs {
+            metric: metric.to_owned(),
+            n_trees,
+            search_tree_leaf_budget,
+            leaf_size,
+            max_candidates,
+            n_iters,
+            delta,
+            random_state,
+            diversify_prob,
+            prune_degree_multiplier: pruning_degree_multiplier,
+            verbose,
+            normalize,
+            cosine_distance_mode: cosine_distance_mode.to_owned(),
+            quantized_candidate_width,
+            quantized_rerank_width,
+            tree_quantization: tree_quantization.to_owned(),
+            retain_fp32_data,
+            input_normalized,
+            graph_only,
+            tree_build_strategy: tree_build_strategy.to_owned(),
+            tree_batch_width,
+            quantization: quantization.map(str::to_owned),
+            quantization_dims: quantization_dims.map(QuantizationDims::new),
+            rerank_precision: rerank_precision.to_owned(),
+            quantization_clip,
+            // Options that do not parse are rejected below, so never kept.
+            query_sample_options: query_sample_options.and_then(|options| {
+                options.iter().map(|(key, value)| Some((key.extract().ok()?, value.extract().ok()?))).collect()
+            }),
+            diversify_alpha,
+            vertex_order: vertex_order.to_owned(),
+            progressive_build: progressive_build.and_then(ProgressiveBuildArg::new),
+            search_tree_leaf_size,
+            single_pass_candidates,
+            candidate_cap_multiplier,
+            initial_single_pass_rounds,
+            adaptive_handoff,
+            mips_entry_points,
+            degree_weighting,
+            query_aware_sq4,
+        };
+        // Kept as given above; the build works in f32.
+        let (delta, diversify_prob, pruning_degree_multiplier, diversify_alpha, candidate_cap_multiplier) = (
+            delta as f32,
+            diversify_prob as f32,
+            pruning_degree_multiplier as f32,
+            diversify_alpha as f32,
+            candidate_cap_multiplier as f32,
+        );
         if adaptive_handoff == Some(true) && (single_pass_candidates || initial_single_pass_rounds.unwrap_or(0) > 0) {
             return Err(PyValueError::new_err(
                 "adaptive_handoff controls initial sampling and cannot be combined with single_pass_candidates or initial_single_pass_rounds",
@@ -1494,6 +1839,7 @@ impl PyNNDescent {
         let shape = data.shape();
         let n_points = shape[0];
         let dim = shape[1];
+        args.resolve(n_points);
         let thread_pool = thread_pool_for_n_jobs(n_jobs)?;
 
         if quantized_candidate_width > 0 && quantized_rerank_width > quantized_candidate_width {
@@ -1876,6 +2222,8 @@ impl PyNNDescent {
                 index_data,
                 query_scratch: Mutex::new(Vec::new()),
                 thread_pool,
+                n_jobs,
+                args,
             });
         }
 
@@ -1960,6 +2308,8 @@ impl PyNNDescent {
             index_data,
             query_scratch: Mutex::new(vec![0.0; dim]),
             thread_pool,
+            n_jobs,
+            args,
         })
     }
 
@@ -2265,6 +2615,245 @@ impl PyNNDescent {
         self.ensure_search_enabled()?;
         py.detach(|| self.install(|| self.index_data.prepare()));
         Ok(())
+    }
+
+    /// Support for ``pickle`` and ``copy``. A search index is prepared
+    /// first (see ``prepare``), so an unpickled index answers queries at
+    /// once. Pickles load on any machine, but only in a rinnd version with
+    /// the same pickle format.
+    fn __reduce__<'py>(
+        slf: &Bound<'py, Self>,
+    ) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyBytes>,))> {
+        let py = slf.py();
+        let this = slf.borrow();
+        let index: &PyNNDescent = &this;
+        let state = py.detach(|| index.pickle_state())?;
+        let restore = slf.get_type().getattr("_from_pickle")?;
+        Ok((restore, (PyBytes::new(py, &state),)))
+    }
+
+    /// Rebuild an index from the state ``__reduce__`` pickles.
+    #[classmethod]
+    fn _from_pickle(_cls: &Bound<'_, PyType>, py: Python<'_>, state: &[u8]) -> PyResult<Self> {
+        py.detach(|| Self::from_pickle_state(state))
+    }
+
+    // Constructor arguments, kept as read-only attributes as pynndescent keeps
+    // them (see `ConstructorArgs`).
+    /// The `metric` the index was built with, as given.
+    #[getter]
+    fn metric(&self) -> &str {
+        &self.args.metric
+    }
+    /// The `n_neighbors` the index was built with.
+    #[getter]
+    fn n_neighbors(&self) -> usize {
+        self.n_neighbors
+    }
+    /// Number of features of the indexed data.
+    #[getter]
+    fn dim(&self) -> usize {
+        self.dim
+    }
+    /// The `n_jobs` the index was built with.
+    #[getter]
+    fn n_jobs(&self) -> Option<isize> {
+        self.n_jobs
+    }
+    /// Number of random projection trees the build used (resolved from ``n_trees=None``).
+    #[getter]
+    fn n_trees(&self) -> usize {
+        self.args.n_trees.unwrap_or_else(|| default_n_trees(self.n_points))
+    }
+    /// The ``search_tree_leaf_budget`` argument the index was built with.
+    #[getter]
+    fn search_tree_leaf_budget(&self) -> usize {
+        self.args.search_tree_leaf_budget
+    }
+    /// The ``leaf_size`` argument the index was built with.
+    #[getter]
+    fn leaf_size(&self) -> Option<usize> {
+        self.args.leaf_size
+    }
+    /// The ``max_candidates`` argument the index was built with.
+    #[getter]
+    fn max_candidates(&self) -> Option<usize> {
+        self.args.max_candidates
+    }
+    /// Maximum number of NN-descent iterations the build used (resolved from ``n_iters=None``).
+    #[getter]
+    fn n_iters(&self) -> usize {
+        self.args.n_iters.unwrap_or_else(|| NNDescentBuilder::default_n_iters(self.n_points))
+    }
+    /// The ``delta`` argument the index was built with.
+    #[getter]
+    fn delta(&self) -> f64 {
+        self.args.delta
+    }
+    /// The ``random_state`` argument the index was built with.
+    #[getter]
+    fn random_state(&self) -> Option<u64> {
+        self.args.random_state
+    }
+    /// The ``diversify_prob`` argument the index was built with.
+    #[getter]
+    fn diversify_prob(&self) -> f64 {
+        self.args.diversify_prob
+    }
+    /// The ``pruning_degree_multiplier`` argument, under pynndescent's attribute name.
+    #[getter]
+    fn prune_degree_multiplier(&self) -> f64 {
+        self.args.prune_degree_multiplier
+    }
+    /// The ``verbose`` argument the index was built with.
+    #[getter]
+    fn verbose(&self) -> bool {
+        self.args.verbose
+    }
+    /// The ``normalize`` argument the index was built with.
+    #[getter]
+    fn normalize(&self) -> bool {
+        self.args.normalize
+    }
+    /// The ``cosine_distance_mode`` argument the index was built with.
+    #[getter]
+    fn cosine_distance_mode(&self) -> &str {
+        &self.args.cosine_distance_mode
+    }
+    /// The ``quantized_candidate_width`` argument the index was built with.
+    #[getter]
+    fn quantized_candidate_width(&self) -> usize {
+        self.args.quantized_candidate_width
+    }
+    /// The ``quantized_rerank_width`` argument the index was built with.
+    #[getter]
+    fn quantized_rerank_width(&self) -> usize {
+        self.args.quantized_rerank_width
+    }
+    /// The ``tree_quantization`` argument the index was built with.
+    #[getter]
+    fn tree_quantization(&self) -> &str {
+        &self.args.tree_quantization
+    }
+    /// The ``retain_fp32_data`` argument the index was built with.
+    #[getter]
+    fn retain_fp32_data(&self) -> Option<bool> {
+        self.args.retain_fp32_data
+    }
+    /// The ``input_normalized`` argument the index was built with.
+    #[getter]
+    fn input_normalized(&self) -> bool {
+        self.args.input_normalized
+    }
+    /// The ``graph_only`` argument the index was built with.
+    #[getter]
+    fn graph_only(&self) -> bool {
+        self.args.graph_only
+    }
+    /// The ``tree_build_strategy`` argument the index was built with.
+    #[getter]
+    fn tree_build_strategy(&self) -> &str {
+        &self.args.tree_build_strategy
+    }
+    /// The ``tree_batch_width`` argument the index was built with.
+    #[getter]
+    fn tree_batch_width(&self) -> usize {
+        self.args.tree_batch_width
+    }
+    /// The ``quantization`` argument the index was built with.
+    #[getter]
+    fn quantization(&self) -> Option<&str> {
+        self.args.quantization.as_deref()
+    }
+    /// The ``rerank_precision`` argument the index was built with.
+    #[getter]
+    fn rerank_precision(&self) -> &str {
+        &self.args.rerank_precision
+    }
+    /// The ``quantization_clip`` argument the index was built with.
+    #[getter]
+    fn quantization_clip(&self) -> Option<f64> {
+        self.args.quantization_clip
+    }
+    /// The ``diversify_alpha`` argument the index was built with.
+    #[getter]
+    fn diversify_alpha(&self) -> f64 {
+        self.args.diversify_alpha
+    }
+    /// The ``vertex_order`` argument the index was built with.
+    #[getter]
+    fn vertex_order(&self) -> &str {
+        &self.args.vertex_order
+    }
+    /// The ``search_tree_leaf_size`` argument the index was built with.
+    #[getter]
+    fn search_tree_leaf_size(&self) -> Option<usize> {
+        self.args.search_tree_leaf_size
+    }
+    /// The ``single_pass_candidates`` argument the index was built with.
+    #[getter]
+    fn single_pass_candidates(&self) -> bool {
+        self.args.single_pass_candidates
+    }
+    /// The ``candidate_cap_multiplier`` argument the index was built with.
+    #[getter]
+    fn candidate_cap_multiplier(&self) -> f64 {
+        self.args.candidate_cap_multiplier
+    }
+    /// The ``initial_single_pass_rounds`` argument the index was built with.
+    #[getter]
+    fn initial_single_pass_rounds(&self) -> Option<usize> {
+        self.args.initial_single_pass_rounds
+    }
+    /// The ``adaptive_handoff`` argument the index was built with.
+    #[getter]
+    fn adaptive_handoff(&self) -> Option<bool> {
+        self.args.adaptive_handoff
+    }
+    /// The ``mips_entry_points`` argument the index was built with.
+    #[getter]
+    fn mips_entry_points(&self) -> usize {
+        self.args.mips_entry_points
+    }
+    /// The ``degree_weighting`` argument the index was built with.
+    #[getter]
+    fn degree_weighting(&self) -> bool {
+        self.args.degree_weighting
+    }
+    /// The ``query_aware_sq4`` argument the index was built with.
+    #[getter]
+    fn query_aware_sq4(&self) -> bool {
+        self.args.query_aware_sq4
+    }
+    /// The ``quantization_dims`` argument the index was built with.
+    #[getter]
+    fn quantization_dims<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        Ok(match self.args.quantization_dims {
+            None => None,
+            Some(QuantizationDims::Count(count)) => Some(count.into_pyobject(py)?.into_any()),
+            Some(QuantizationDims::Fraction(fraction)) => Some(fraction.into_pyobject(py)?.into_any()),
+        })
+    }
+
+    /// The ``query_sample_options`` argument the index was built with.
+    #[getter]
+    fn query_sample_options<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let Some(options) = &self.args.query_sample_options else { return Ok(None) };
+        let dict = PyDict::new(py);
+        for (key, value) in options {
+            dict.set_item(key, value)?;
+        }
+        Ok(Some(dict))
+    }
+
+    /// The ``progressive_build`` argument the index was built with.
+    #[getter]
+    fn progressive_build<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        Ok(match &self.args.progressive_build {
+            None => None,
+            Some(ProgressiveBuildArg::Flag(flag)) => Some(flag.into_pyobject(py)?.to_owned().into_any()),
+            Some(ProgressiveBuildArg::Name(name)) => Some(name.into_pyobject(py)?.into_any()),
+        })
     }
 
     /// Whether query search structures have been prepared.
@@ -2677,10 +3266,7 @@ impl PyNNDescent {
         breadth_first_batch_width: Option<usize>,
         progressive: ProgressiveBuild,
     ) -> PyResult<Box<dyn AnyIndex>> {
-        let effective_n_trees = n_trees.unwrap_or_else(|| {
-            let log_val = 2.0 * (n_points as f64).log10();
-            (log_val.round() as usize).clamp(3, 12)
-        });
+        let effective_n_trees = n_trees.unwrap_or_else(|| default_n_trees(n_points));
         let mut builder = NNDescentBuilder::new(data, n_points, dim)
             .metric(metric)
             .n_neighbors(n_neighbors)
@@ -2713,54 +3299,8 @@ impl PyNNDescent {
             builder = builder.depth_first_tree_build();
         }
 
-        macro_rules! build {
-            ($distance:expr, $correction:expr) => {
-                Box::new(GraphOnlyIndex::new(
-                    builder.build_graph_with_distance($distance, $correction),
-                )) as Box<dyn AnyIndex>
-            };
-        }
-
-        Ok(match metric {
-            Metric::Euclidean | Metric::L2 => {
-                build!(SquaredEuclidean, Some(|distance: f32| distance.sqrt()))
-            }
-            Metric::SquaredEuclidean => build!(SquaredEuclidean, None),
-            Metric::Manhattan => build!(Manhattan, None),
-            Metric::Chebyshev => build!(Chebyshev, None),
-            Metric::Canberra => build!(Canberra, None),
-            Metric::BrayCurtis => build!(BrayCurtis, None),
-            Metric::Cosine => {
-                if normalize_cosine && direct_cosine {
-                    build!(DirectNormalizedCosine, None)
-                } else if normalize_cosine {
-                    build!(AlternativeDot, Some(correct_alternative_cosine))
-                } else {
-                    build!(AlternativeCosine, Some(correct_alternative_cosine))
-                }
-            }
-            Metric::Dot => build!(AlternativeDot, Some(correct_alternative_cosine)),
-            Metric::InnerProduct => build!(
-                AlternativeInnerProduct,
-                Some(correct_alternative_inner_product)
-            ),
-            Metric::Correlation => build!(Correlation, None),
-            Metric::TrueAngular => build!(TrueAngular, None),
-            Metric::TSSS => build!(TSSS, None),
-            Metric::Hamming => build!(Hamming, None),
-            Metric::Jaccard => build!(Jaccard, None),
-            Metric::Dice => build!(Dice, None),
-            Metric::Matching => build!(Matching, None),
-            Metric::Kulsinski => build!(Kulsinski, None),
-            Metric::RogersTanimoto => build!(RogersTanimoto, None),
-            Metric::RussellRao => build!(RussellRao, None),
-            Metric::SokalMichener => build!(SokalMichener, None),
-            Metric::SokalSneath => build!(SokalSneath, None),
-            Metric::Yule => build!(Yule, None),
-            Metric::Hellinger => build!(Hellinger, None),
-            Metric::JensenShannon => build!(JensenShannon, None),
-            Metric::SymmetricKL => build!(SymmetricKL, None),
-        })
+        let distance = DistanceKind::for_metric(metric, normalize_cosine, direct_cosine);
+        Ok(dispatch_distance!(distance, graph_only_index(builder)))
     }
 
     fn build_index(
@@ -2800,11 +3340,7 @@ impl PyNNDescent {
         progressive: ProgressiveBuild,
         search_tree_leaf_size: Option<usize>,
     ) -> PyResult<Box<dyn AnyIndex>> {
-        // Compute default n_trees matching PyNNDescent: max(3, min(12, round(2*log10(n))))
-        let effective_n_trees = n_trees.unwrap_or_else(|| {
-            let log_val = 2.0 * (n_points as f64).log10();
-            (log_val.round() as usize).clamp(3, 12)
-        });
+        let effective_n_trees = n_trees.unwrap_or_else(|| default_n_trees(n_points));
 
         let mut builder = NNDescentBuilder::from_vec(data, n_points, dim)
             .metric(metric)
@@ -2841,119 +3377,442 @@ impl PyNNDescent {
             Some(width) => builder.breadth_first_tree_batch_width(width),
             None => builder.depth_first_tree_build(),
         };
-        // Dispatch to the correct concrete distance type for each metric.
-        // Metrics with fast alternatives use proxy distances + correction.
-        // Others use the direct distance function.
-        macro_rules! build {
-            ($dist:expr, $corr:expr, $min_override:expr) => {{
-                let mut index = builder.build_unprepared_with_distance($dist, $corr);
-                // Without a query sample the index is prepared on first use.
-                if query_sample.is_some() {
-                    prepare_index(&mut index, query_sample.as_ref());
-                }
-                Box::new(AnyIndexWithWorkspace::new(index, $min_override)) as Box<dyn AnyIndex>
-            }};
-        }
-
+        // Dispatch to the correct concrete distance type for each metric
+        // (see `dispatch_distance`). Metrics with fast alternatives use proxy
+        // distances + correction; others use the direct distance function.
+        let sample = query_sample.as_ref();
         macro_rules! build_sq {
-            ($dist:expr, $corr:expr, $kind:expr, $options:expr) => {{
-                let mut index = builder.build_unprepared_with_distance($dist, $corr);
-                prepare_index(&mut index, query_sample.as_ref());
-                Box::new(QuantizedSqIndex::new(
-                    index,
-                    $kind,
-                    $options,
-                    quantized_candidate_width,
-                    quantized_rerank_width,
-                    random_seed,
-                    query_sample.as_ref(),
-                )?) as Box<dyn AnyIndex>
-            }};
+            ($distance:expr, $kind:expr, $options:expr) => {
+                dispatch_distance!(
+                    $distance,
+                    sq_index(
+                        builder,
+                        $distance,
+                        sample,
+                        $kind,
+                        $options,
+                        quantized_candidate_width,
+                        quantized_rerank_width,
+                        random_seed
+                    )
+                )?
+            };
         }
 
         let index_data: Box<dyn AnyIndex> = match metric {
             // Augmented points (see MipsIndex); codes hold the original features.
             Metric::SquaredEuclidean if mips_norm2.is_some() && sq_options.is_some() => build_sq!(
-                SquaredEuclidean,
-                None,
+                DistanceKind::SquaredEuclidean,
                 AffineKind::Mips { norm2: mips_norm2.unwrap() },
                 sq_options.unwrap()
             ),
-            // Minkowski family
             Metric::Euclidean | Metric::L2 if sq_options.is_some() => build_sq!(
-                SquaredEuclidean,
-                Some(|d: f32| d.sqrt()),
+                DistanceKind::Euclidean,
                 AffineKind::SquaredEuclidean,
                 sq_options.unwrap()
             ),
             Metric::SquaredEuclidean if sq_options.is_some() => build_sq!(
-                SquaredEuclidean,
-                None,
+                DistanceKind::SquaredEuclidean,
                 AffineKind::SquaredEuclidean,
                 sq_options.unwrap()
             ),
             Metric::Cosine if sq_options.is_some() => build_sq!(
-                DirectNormalizedCosine,
-                None,
+                DistanceKind::DirectNormalizedCosine,
                 AffineKind::Dot,
                 sq_options.unwrap()
             ),
-            Metric::Euclidean | Metric::L2 => {
-                build!(SquaredEuclidean, Some(|d: f32| d.sqrt()), None)
+            Metric::Cosine if normalize_cosine && quantized_encoding.is_some() => {
+                Box::new(QuantizedI8Index::new(
+                    builder.build_with_distance(DirectNormalizedCosine, None),
+                    quantized_candidate_width,
+                    quantized_rerank_width,
+                    quantized_encoding.unwrap(),
+                    quantize_trees,
+                    retain_fp32_data,
+                )) as Box<dyn AnyIndex>
             }
-            Metric::SquaredEuclidean => build!(SquaredEuclidean, None, None),
-            Metric::Manhattan => build!(Manhattan, None, None),
-            Metric::Chebyshev => build!(Chebyshev, None, None),
-            Metric::Canberra => build!(Canberra, None, None),
-            Metric::BrayCurtis => build!(BrayCurtis, None, None),
-            // Angular / similarity
-            Metric::Cosine => {
-                if normalize_cosine {
-                    if let Some(encoding) = quantized_encoding {
-                        Box::new(QuantizedI8Index::new(
-                            builder.build_with_distance(DirectNormalizedCosine, None),
-                            quantized_candidate_width,
-                            quantized_rerank_width,
-                            encoding,
-                            quantize_trees,
-                            retain_fp32_data,
-                        )) as Box<dyn AnyIndex>
-                    } else if direct_cosine {
-                        build!(DirectNormalizedCosine, None, None)
-                    } else {
-                        build!(AlternativeDot, Some(correct_alternative_cosine), None)
-                    }
-                } else {
-                    build!(AlternativeCosine, Some(correct_alternative_cosine), None)
-                }
+            _ => {
+                let distance = DistanceKind::for_metric(metric, normalize_cosine, direct_cosine);
+                dispatch_distance!(distance, fp32_index(builder, distance, sample))
             }
-            Metric::Dot => build!(AlternativeDot, Some(correct_alternative_cosine), None),
-            Metric::InnerProduct => build!(
-                AlternativeInnerProduct,
-                Some(correct_alternative_inner_product),
-                None
-            ),
-            Metric::Correlation => build!(Correlation, None, None),
-            Metric::TrueAngular => build!(TrueAngular, None, None),
-            Metric::TSSS => build!(TSSS, None, None),
-            // Binary / set
-            Metric::Hamming => build!(Hamming, None, None),
-            Metric::Jaccard => build!(Jaccard, None, None),
-            Metric::Dice => build!(Dice, None, None),
-            Metric::Matching => build!(Matching, None, None),
-            Metric::Kulsinski => build!(Kulsinski, None, None),
-            Metric::RogersTanimoto => build!(RogersTanimoto, None, None),
-            Metric::RussellRao => build!(RussellRao, None, None),
-            Metric::SokalMichener => build!(SokalMichener, None, None),
-            Metric::SokalSneath => build!(SokalSneath, None, None),
-            Metric::Yule => build!(Yule, None, None),
-            // Distribution
-            Metric::Hellinger => build!(Hellinger, None, None),
-            Metric::JensenShannon => build!(JensenShannon, None, None),
-            Metric::SymmetricKL => build!(SymmetricKL, None, None),
         };
 
         Ok(index_data)
+    }
+}
+
+/// A full-precision search index (see `dispatch_distance`).
+fn fp32_index<D: Distance<f32> + Default + 'static>(
+    builder: NNDescentBuilder<'_>,
+    distance: DistanceKind,
+    sample: Option<&OwnedQuerySample>,
+    correction: Correction,
+) -> Box<dyn AnyIndex> {
+    let mut index = builder.build_unprepared_with_distance(D::default(), correction);
+    // Without a query sample the index is prepared on first use.
+    if sample.is_some() {
+        prepare_index(&mut index, sample);
+    }
+    Box::new(AnyIndexWithWorkspace::new(index, distance, None))
+}
+
+/// A `quantization="sq8"` / `"sq4"` search index (see `dispatch_distance`).
+#[allow(clippy::too_many_arguments)]
+fn sq_index<D: Distance<f32> + Default + 'static>(
+    builder: NNDescentBuilder<'_>,
+    distance: DistanceKind,
+    sample: Option<&OwnedQuerySample>,
+    kind: AffineKind,
+    options: SqOptions,
+    candidate_width: usize,
+    rerank_width: usize,
+    seed: u64,
+    correction: Correction,
+) -> PyResult<Box<dyn AnyIndex>> {
+    let mut index = builder.build_unprepared_with_distance(D::default(), correction);
+    prepare_index(&mut index, sample);
+    Ok(Box::new(QuantizedSqIndex::new(
+        index,
+        distance,
+        kind,
+        options,
+        candidate_width,
+        rerank_width,
+        seed,
+        sample,
+    )?))
+}
+
+/// A `graph_only=True` index (see `dispatch_distance`).
+fn graph_only_index<D: Distance<f32> + Default + 'static>(
+    builder: NNDescentBuilder<'_>,
+    correction: Correction,
+) -> Box<dyn AnyIndex> {
+    Box::new(GraphOnlyIndex::new(
+        builder.build_graph_with_distance(D::default(), correction),
+    ))
+}
+
+// ---- Pickling ----
+//
+// A pickled RINND is `RINND._from_pickle(state)`, where `state` is
+// `PICKLE_MAGIC`, the little-endian `u32` `PICKLE_FORMAT_VERSION`, then a
+// sequence of MessagePack values: the writing rinnd version (always first, so
+// a mismatch can name it), the `RINND` fields (`HeaderSaved`) and the index
+// (`save_state` / `load_index`). Per-process state (workspaces, scratch
+// buffers, the thread pool) is recreated on load, and CPU-specific kernels are
+// detected again, so pickles move between machines.
+//
+// Every value is a struct written as a map from field names to values, so the
+// format can grow without breaking older pickles. A field added to a pickled
+// struct, here or in rinnd-core, needs `#[serde(default)]` (or a
+// `default = "..."` function): pickles written before it lack the field and
+// load with the default, and older rinnd versions skip fields they do not
+// know. Only a change that defaults cannot express (a changed meaning,
+// removing a value from the sequence, a new index kind that older versions
+// cannot read) bumps `PICKLE_FORMAT_VERSION`.
+
+const PICKLE_MAGIC: &[u8; 8] = b"RINNDPKL";
+
+/// Bump only for changes that `#[serde(default)]` fields cannot express (see
+/// "Pickling" above): pickles of any other format version are rejected
+/// rather than migrated.
+const PICKLE_FORMAT_VERSION: u32 = 1;
+
+/// Which `AnyIndex` a pickle holds; `Fp32` and `QuantizedSq` name the
+/// distance type, and `Mips` is followed by the index it wraps.
+#[derive(Serialize, Deserialize)]
+enum StoredIndex {
+    GraphOnly,
+    Fp32(DistanceKind),
+    QuantizedI8,
+    QuantizedSq(DistanceKind),
+    Mips,
+}
+
+/// Declares one pickled record from one field list: `$saved<'a>` borrows the
+/// fields to write them and `$loaded` owns them when read, so the two cannot
+/// drift apart. Field attributes apply to both; a field added later needs
+/// `#[serde(default)]`.
+macro_rules! pickled_record {
+    ($saved:ident, $loaded:ident { $($(#[$attr:meta])* $field:ident: $ty:ty),* $(,)? }) => {
+        #[derive(Serialize)]
+        struct $saved<'a> {
+            $($(#[$attr])* $field: &'a $ty,)*
+        }
+
+        #[derive(Deserialize)]
+        struct $loaded {
+            $($(#[$attr])* $field: $ty,)*
+        }
+    };
+}
+
+pickled_record!(HeaderSaved, Header {
+    n_points: usize,
+    dim: usize,
+    normalize: bool,
+    mips: bool,
+    n_neighbors: usize,
+    n_jobs: Option<isize>,
+    args: ConstructorArgs,
+});
+
+pickled_record!(GraphOnlySaved, GraphOnlyLoaded {
+    graph: NeighborGraph,
+    stats: BuildStats,
+});
+
+// Follows the `NNDescentIndex<DirectNormalizedCosine>` it wraps.
+pickled_record!(QuantizedI8Saved, QuantizedI8Loaded {
+    #[serde(with = "rinnd_core::serde_le")]
+    quantized_data: Vec<i8>,
+    #[serde(with = "rinnd_core::serde_le")]
+    inv_norms: Vec<f32>,
+    candidate_width: usize,
+    rerank_width: usize,
+    encoding: QuantizedI8Encoding,
+    global_multiplier: f32,
+    global_dequant_scale: f32,
+    quantized_trees: Vec<QuantizedFlatTree>,
+    released_fp32_tree_bytes: usize,
+    released_fp32_data_bytes: usize,
+    exact_rerank_available: bool,
+    encode_seconds: f64,
+});
+
+// Follows the `NNDescentIndex` it wraps.
+pickled_record!(QuantizedSqSaved, QuantizedSqLoaded {
+    codes: AffineCodes,
+    projection: Option<PcaProjection>,
+    half: Option<HalfRows>,
+    features: usize,
+    candidate_width: usize,
+    rerank_width: usize,
+    encode_seconds: f64,
+});
+
+// Followed by the index it wraps.
+pickled_record!(MipsSaved, MipsLoaded {
+    dim: usize,
+    norm2: f32,
+});
+
+/// Append one value, with structs as maps from field names to values.
+fn put<T: Serialize + ?Sized>(out: &mut Vec<u8>, value: &T) -> PyResult<()> {
+    value
+        .serialize(&mut rmp_serde::Serializer::new(out).with_struct_map())
+        .map_err(|error| PyRuntimeError::new_err(format!("failed to pickle RINND index: {error}")))
+}
+
+/// Reads the values of a pickle in order. Byte strings are borrowed from the
+/// pickle after a bounds check, and sequences preallocate at most serde's
+/// cautious size hint, so a corrupt length fails at the end of the input
+/// rather than allocating what it claims.
+struct StateReader<'a> {
+    values: rmp_serde::Deserializer<rmp_serde::decode::ReadRefReader<'a, [u8]>>,
+}
+
+impl<'a> StateReader<'a> {
+    fn new(state: &'a [u8]) -> Self {
+        Self { values: rmp_serde::Deserializer::from_read_ref(state) }
+    }
+
+    fn get<T: serde::de::DeserializeOwned>(&mut self) -> PyResult<T> {
+        T::deserialize(&mut self.values)
+            .map_err(|error| PyValueError::new_err(format!("corrupt RINND pickle: {error}")))
+    }
+
+    /// Require that every value has been read: another value must hit the end.
+    fn finish(mut self) -> PyResult<()> {
+        match serde::de::IgnoredAny::deserialize(&mut self.values) {
+            Err(rmp_serde::decode::Error::InvalidMarkerRead(error))
+                if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                Ok(())
+            }
+            _ => Err(corrupt("trailing data")),
+        }
+    }
+}
+
+fn corrupt(what: &str) -> PyErr {
+    PyValueError::new_err(format!("corrupt RINND pickle: {what}"))
+}
+
+/// Check the array sizes of an unpickled index agree with its shape.
+fn check_index<D: Distance<f32>>(index: &NNDescentIndex<D>, data_released: bool) -> PyResult<()> {
+    let data_len = if data_released { 0 } else { index.n_points * index.dim };
+    let graph_len = index.n_points * index.n_neighbors;
+    let consistent = index.data.len() == data_len
+        && index.neighbor_indices.len() == graph_len
+        && index.neighbor_distances.len() == graph_len
+        && (!index.is_prepared() || index.search_graph.n_vertices == index.n_points);
+    if consistent {
+        Ok(())
+    } else {
+        Err(corrupt("index arrays do not match its shape"))
+    }
+}
+
+fn load_fp32<D: Distance<f32> + Default + 'static>(
+    reader: &mut StateReader<'_>,
+    distance: DistanceKind,
+    correction: Correction,
+) -> PyResult<Box<dyn AnyIndex>> {
+    let mut index: NNDescentIndex<D> = reader.get()?;
+    check_index(&index, false)?;
+    index.distance_correction = correction;
+    Ok(Box::new(AnyIndexWithWorkspace::new(index, distance, None)))
+}
+
+fn load_sq<D: Distance<f32> + Default + 'static>(
+    reader: &mut StateReader<'_>,
+    distance: DistanceKind,
+    correction: Correction,
+) -> PyResult<Box<dyn AnyIndex>> {
+    let mut index: NNDescentIndex<D> = reader.get()?;
+    check_index(&index, false)?;
+    index.distance_correction = correction;
+    let (n_points, initial_k) = (index.n_points, index.n_neighbors.max(1));
+    let QuantizedSqLoaded { codes, projection, half, features, candidate_width, rerank_width, encode_seconds } =
+        reader.get()?;
+    Ok(Box::new(QuantizedSqIndex {
+        index,
+        distance,
+        codes,
+        projection,
+        half,
+        features,
+        scratch: Mutex::new((
+            SearchWorkspace::new(n_points, initial_k),
+            AffineQuery::default(), Vec::new(), HalfQuery::default(),
+        )),
+        candidate_width,
+        rerank_width,
+        encode_seconds,
+    }))
+}
+
+/// Read an index written by `AnyIndex::save_state`.
+fn load_index(reader: &mut StateReader<'_>) -> PyResult<Box<dyn AnyIndex>> {
+    Ok(match reader.get::<StoredIndex>()? {
+        StoredIndex::GraphOnly => {
+            let GraphOnlyLoaded { graph, stats } = reader.get()?;
+            if graph.indices.len() != graph.n_points * graph.k || graph.distances.len() != graph.indices.len() {
+                return Err(corrupt("neighbor graph arrays do not match its shape"));
+            }
+            Box::new(GraphOnlyIndex { graph, stats })
+        }
+        StoredIndex::Fp32(distance) => dispatch_distance!(distance, load_fp32(reader, distance))?,
+        StoredIndex::QuantizedSq(distance) => dispatch_distance!(distance, load_sq(reader, distance))?,
+        StoredIndex::QuantizedI8 => {
+            // Built with `DirectNormalizedCosine` and no correction.
+            let index: NNDescentIndex<DirectNormalizedCosine> = reader.get()?;
+            let QuantizedI8Loaded {
+                quantized_data,
+                inv_norms,
+                candidate_width,
+                rerank_width,
+                encoding,
+                global_multiplier,
+                global_dequant_scale,
+                quantized_trees,
+                released_fp32_tree_bytes,
+                released_fp32_data_bytes,
+                exact_rerank_available,
+                encode_seconds,
+            } = reader.get()?;
+            check_index(&index, !exact_rerank_available)?;
+            if quantized_data.len() != index.n_points * index.dim || inv_norms.len() != index.n_points {
+                return Err(corrupt("quantized arrays do not match the index shape"));
+            }
+            let (n_points, initial_k, dim) = (index.n_points, index.n_neighbors.max(1), index.dim);
+            Box::new(QuantizedI8Index {
+                index,
+                quantized_data,
+                inv_norms,
+                workspace: Mutex::new(SearchWorkspace::new(n_points, initial_k)),
+                query_scratch: Mutex::new(vec![0; dim]),
+                candidate_width,
+                rerank_width,
+                encoding,
+                global_multiplier,
+                global_dequant_scale,
+                quantized_trees,
+                released_fp32_tree_bytes,
+                released_fp32_data_bytes,
+                exact_rerank_available,
+                encode_seconds,
+            })
+        }
+        StoredIndex::Mips => {
+            let MipsLoaded { dim, norm2 } = reader.get()?;
+            Box::new(MipsIndex { inner: load_index(reader)?, dim, norm2 })
+        }
+    })
+}
+
+impl PyNNDescent {
+    /// The pickle state of this index (see "Pickling" above), prepared first.
+    fn pickle_state(&self) -> PyResult<Vec<u8>> {
+        if self.index_data.search_enabled() {
+            self.install(|| self.index_data.prepare());
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(PICKLE_MAGIC);
+        out.extend_from_slice(&PICKLE_FORMAT_VERSION.to_le_bytes());
+        put(&mut out, env!("CARGO_PKG_VERSION"))?;
+        put(
+            &mut out,
+            &HeaderSaved {
+                n_points: &self.n_points,
+                dim: &self.dim,
+                normalize: &self.normalize,
+                mips: &self.mips,
+                n_neighbors: &self.n_neighbors,
+                n_jobs: &self.n_jobs,
+                args: &self.args,
+            },
+        )?;
+        self.index_data.save_state(&mut out)?;
+        Ok(out)
+    }
+
+    fn from_pickle_state(state: &[u8]) -> PyResult<Self> {
+        let rest = state
+            .strip_prefix(PICKLE_MAGIC.as_slice())
+            .ok_or_else(|| PyValueError::new_err("not a pickled RINND index"))?;
+        if rest.len() < 4 {
+            return Err(corrupt("truncated header"));
+        }
+        let (format, rest) = rest.split_at(4);
+        let format = u32::from_le_bytes(format.try_into().expect("four bytes"));
+        let mut reader = StateReader::new(rest);
+        let written_by: String = reader.get()?;
+        if format != PICKLE_FORMAT_VERSION {
+            return Err(PyValueError::new_err(format!(
+                "this RINND index was pickled by rinnd {written_by} in format version {format}; \
+                 rinnd {} reads only format version {PICKLE_FORMAT_VERSION}. Rebuild the index with this version",
+                env!("CARGO_PKG_VERSION"),
+            )));
+        }
+        let Header { n_points, dim, normalize, mips, n_neighbors, n_jobs, args } = reader.get()?;
+        let index_data = load_index(&mut reader)?;
+        reader.finish()?;
+        let query_scratch = if index_data.search_enabled() { vec![0.0; dim] } else { Vec::new() };
+        Ok(Self {
+            n_points,
+            dim,
+            normalize,
+            mips,
+            n_neighbors,
+            index_data,
+            query_scratch: Mutex::new(query_scratch),
+            thread_pool: thread_pool_for_n_jobs(n_jobs)?,
+            n_jobs,
+            args,
+        })
     }
 }
 

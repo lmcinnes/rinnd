@@ -1,3 +1,9 @@
+import copy
+import inspect
+import pickle
+import re
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -1117,3 +1123,248 @@ def test_intermediate_sq8_rescores_exactly(monkeypatch, metric):
         control = rinnd.RINND(data, progressive_build=mode, **dict(options, n_iters=budget))
         assert control.build_stats["intermediate_iterations"] == 0
         assert control.build_stats["intermediate_width"] == 0
+
+
+def low_rank_data(n_points=1500, n_queries=20, dimension=48, seed=0):
+    rng = np.random.default_rng(seed)
+    basis = rng.normal(size=(8, dimension))
+    data = rng.normal(size=(n_points, 8)) @ basis + 0.05 * rng.normal(size=(n_points, dimension))
+    queries = rng.normal(size=(n_queries, 8)) @ basis + 0.05 * rng.normal(size=(n_queries, dimension))
+    return data.astype(np.float32), queries.astype(np.float32)
+
+
+COSINE = dict(metric="cosine", normalize=True)
+# Each internal index type and distance family; the last value is whether
+# query_quantized applies (with the rerank width it accepts).
+PICKLE_CASES = {
+    "euclidean": (dict(), None),
+    "sqeuclidean": (dict(metric="sqeuclidean"), None),
+    "manhattan": (dict(metric="manhattan"), None),
+    "cosine_log": (dict(metric="cosine"), None),
+    "cosine_normalized_log": (dict(COSINE), None),
+    "cosine_direct": (dict(COSINE, cosine_distance_mode="direct"), None),
+    "inner_product": (dict(metric="inner_product"), None),
+    "rcm_order": (dict(vertex_order="rcm", search_tree_leaf_size=20), None),
+    "int8_released": (
+        dict(COSINE, cosine_distance_mode="int8", tree_quantization="int8", retain_fp32_data=False),
+        0,
+    ),
+    "sq8u": (dict(COSINE, cosine_distance_mode="sq8u"), 30),
+    "sq8p_trees": (
+        dict(COSINE, cosine_distance_mode="sq8p", tree_quantization="int8", retain_fp32_data=True),
+        30,
+    ),
+    "sq8": (dict(quantization="sq8"), 30),
+    "sq4_float16": (dict(quantization="sq4", rerank_precision="float16"), 30),
+    "sq8_pca": (dict(quantization="sq8", quantization_dims=12), 30),
+    "sq8_cosine": (dict(COSINE, cosine_distance_mode="direct", quantization="sq8"), 30),
+    "mips": (dict(metric="mips"), None),
+    "mips_sq8_float16": (dict(metric="mips", quantization="sq8", rerank_precision="float16"), 30),
+}
+
+
+# Constructor parameters an index keeps as attributes, by attribute name
+# (pynndescent's name for pruning_degree_multiplier); the arrays are not kept.
+ATTRIBUTE_NAMES = {"pruning_degree_multiplier": "prune_degree_multiplier"}
+NOT_KEPT = {"data", "query_sample", "query_neighbors"}
+
+
+def argument_attributes(index):
+    parameters = inspect.signature(rinnd.RINND).parameters
+    return {
+        ATTRIBUTE_NAMES.get(name, name): getattr(index, ATTRIBUTE_NAMES.get(name, name))
+        for name in parameters
+        if name not in NOT_KEPT
+    }
+
+
+def test_constructor_arguments_are_kept_as_attributes():
+    data, _ = low_rank_data(n_points=400)
+    parameters = inspect.signature(rinnd.RINND).parameters
+    index = rinnd.RINND(data)
+
+    kept = argument_attributes(index)
+    # None means "choose for me"; the index holds the choice, as pynndescent does.
+    resolved = {"n_trees": 5, "n_iters": 9}
+    for name, parameter in parameters.items():
+        if name in NOT_KEPT:
+            continue
+        attribute = ATTRIBUTE_NAMES.get(name, name)
+        assert kept[attribute] == resolved.get(name, parameter.default), name
+    assert index.dim == data.shape[1]
+
+    given = dict(
+        COSINE,
+        cosine_distance_mode="direct",
+        quantization="sq8",
+        quantization_dims=4,
+        rerank_precision="float16",
+        n_neighbors=12,
+        n_trees=4,
+        leaf_size=20,
+        max_candidates=16,
+        n_iters=6,
+        delta=0.01,
+        random_state=7,
+        diversify_prob=0.5,
+        pruning_degree_multiplier=2.0,
+        diversify_alpha=1.2,
+        progressive_build=False,
+        search_tree_leaf_size=25,
+        candidate_cap_multiplier=1.5,
+        vertex_order="rcm",
+        n_jobs=1,
+    )
+    index = rinnd.RINND(data, **given)
+    kept = argument_attributes(index)
+    for name, value in given.items():
+        attribute = ATTRIBUTE_NAMES.get(name, name)
+        assert kept[attribute] == value and type(kept[attribute]) is type(value), name
+
+    fraction = rinnd.RINND(data, quantization="sq8", quantization_dims=0.9)
+    assert fraction.quantization_dims == 0.9
+    with pytest.raises(AttributeError):
+        index.n_trees = 3
+
+
+def assert_same_results(original, restored, queries, quantized_rerank, neighbor_graph=True):
+    if neighbor_graph:
+        np.testing.assert_array_equal(restored.neighbor_graph[0], original.neighbor_graph[0])
+        np.testing.assert_array_equal(restored.neighbor_graph[1], original.neighbor_graph[1])
+    assert restored.storage_info() == original.storage_info()
+    assert dict(restored.build_stats) == dict(original.build_stats)
+    assert argument_attributes(restored) == argument_attributes(original)
+    for got, want in zip(restored.search_graph, original.search_graph):
+        np.testing.assert_array_equal(got, want)
+    for got, want in zip(restored.query(queries, k=10), original.query(queries, k=10)):
+        np.testing.assert_array_equal(got, want)
+    for query in queries[:5]:
+        for got, want in zip(restored.query_one(query, k=10), original.query_one(query, k=10)):
+            np.testing.assert_array_equal(got, want)
+    if quantized_rerank is not None:
+        widths = dict(k=10, candidate_width=30, rerank_width=quantized_rerank)
+        for got, want in zip(
+            restored.query_quantized(queries, **widths), original.query_quantized(queries, **widths)
+        ):
+            np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize("case", list(PICKLE_CASES))
+def test_pickled_index_gives_identical_results(case):
+    kwargs, quantized_rerank = PICKLE_CASES[case]
+    data, queries = low_rank_data()
+    index = rinnd.RINND(data, n_neighbors=10, random_state=42, **kwargs)
+    if kwargs.get("quantization_dims"):
+        assert index.storage_info()["encoding"] == "sq8_affine_pca"
+
+    restored = pickle.loads(pickle.dumps(index))
+
+    assert type(restored) is rinnd.RINND
+    assert restored.is_prepared and index.is_prepared
+    # metric='mips' indexes have no (inner-product) neighbor graph.
+    has_graph = kwargs.get("metric") != "mips"
+    assert_same_results(index, restored, queries, quantized_rerank, neighbor_graph=has_graph)
+
+
+def test_pickling_prepares_the_index_first():
+    data, queries = low_rank_data()
+    index = rinnd.RINND(data, n_neighbors=10, random_state=42)
+    assert index.is_prepared is False
+
+    restored = pickle.loads(pickle.dumps(index))
+
+    assert index.is_prepared and restored.is_prepared
+    assert_same_results(index, restored, queries, None)
+
+
+def test_pickled_query_sample_index_keeps_its_adaptation():
+    data, sample, tests = shifted_queries()
+    neighbors = exact_neighbors(data, sample, 30)
+    index = rinnd.RINND(
+        data, n_neighbors=10, random_state=42, query_sample=sample, query_neighbors=neighbors
+    )
+    restored = pickle.loads(pickle.dumps(index))
+    assert_same_results(index, restored, tests, None)
+
+
+def test_pickled_graph_only_index_keeps_graph_and_disables_search():
+    data, _ = low_rank_data()
+    index = rinnd.RINND(data, n_neighbors=10, random_state=42, graph_only=True)
+
+    restored = pickle.loads(pickle.dumps(index))
+
+    np.testing.assert_array_equal(restored.neighbor_graph[0], index.neighbor_graph[0])
+    np.testing.assert_array_equal(restored.neighbor_graph[1], index.neighbor_graph[1])
+    assert restored.storage_info() == index.storage_info()
+    assert dict(restored.build_stats) == dict(index.build_stats)
+    assert argument_attributes(restored) == argument_attributes(index)
+    assert restored.graph_only is True
+    with pytest.raises(ValueError, match="graph_only=True"):
+        restored.query(data[:2], k=3)
+
+
+@pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+def test_pickle_protocols_and_copies(protocol):
+    data, queries = low_rank_data(n_points=400)
+    index = rinnd.RINND(data, n_neighbors=8, random_state=42, n_jobs=1)
+    restored = pickle.loads(pickle.dumps(index, protocol=protocol))
+    assert_same_results(index, restored, queries, None)
+    for duplicate in (copy.copy(index), copy.deepcopy(index)):
+        assert duplicate is not index
+        assert_same_results(index, duplicate, queries, None)
+
+
+PICKLE_FIXTURES = sorted((Path(__file__).parent / "data").glob("pickle-format-*.pkl"))
+
+
+@pytest.mark.parametrize("path", PICKLE_FIXTURES, ids=lambda path: path.stem)
+def test_pickles_of_every_released_format_still_load(path):
+    # Written by tests/data/write_pickle_fixture.py when the format was
+    # introduced; fields added since must default for them.
+    fixture = pickle.loads(path.read_bytes())
+    data = fixture["data"]
+    for name, (index, graph) in fixture["indexes"].items():
+        assert type(index) is rinnd.RINND, name
+        assert index.n_neighbors == 8 and index.random_state == 42, name
+        argument_attributes(index)  # every current attribute reads
+        if graph is not None:
+            for got, want in zip(index.neighbor_graph, graph):
+                np.testing.assert_array_equal(got, want, err_msg=name)
+        if name == "graph_only":
+            continue
+        ids, _ = index.query(data[:30], k=5)
+        assert ids.shape == (30, 5) and np.all((ids >= 0) & (ids < len(data))), name
+        if name != "mips":
+            # Every point finds itself among its nearest neighbours.
+            assert np.mean([i in row for i, row in enumerate(ids)]) >= 0.9, name
+
+
+def test_pickle_fixtures_cover_the_current_format():
+    formats = {int(path.stem.rsplit("-", 1)[1]) for path in PICKLE_FIXTURES}
+    state = pickle_state(rinnd.RINND(low_rank_data(n_points=200)[0], n_neighbors=8, random_state=42))
+    current = int.from_bytes(state[8:12], "little")
+    assert current in formats, (
+        f"no pickle fixture for format {current}: run tests/data/write_pickle_fixture.py {current}"
+    )
+
+
+def pickle_state(index):
+    restore, (state,) = index.__reduce__()
+    assert restore == rinnd.RINND._from_pickle
+    return state
+
+
+def test_unpickling_rejects_foreign_corrupt_and_other_format_states():
+    data, _ = low_rank_data(n_points=400)
+    state = pickle_state(rinnd.RINND(data, n_neighbors=8, random_state=42))
+
+    with pytest.raises(ValueError, match="not a pickled RINND index"):
+        rinnd.RINND._from_pickle(b"not an index")
+    with pytest.raises(ValueError, match="corrupt RINND pickle"):
+        rinnd.RINND._from_pickle(state[: len(state) // 2])
+    with pytest.raises(ValueError, match="trailing data"):
+        rinnd.RINND._from_pickle(state + b"\0")
+    other_format = state[:8] + (999).to_bytes(4, "little") + state[12:]
+    message = re.escape(f"pickled by rinnd {rinnd.version()} in format version 999")
+    with pytest.raises(ValueError, match=message):
+        rinnd.RINND._from_pickle(other_format)

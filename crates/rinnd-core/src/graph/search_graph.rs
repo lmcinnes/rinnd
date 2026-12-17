@@ -102,6 +102,73 @@ impl PaddedAdjacency {
     }
 }
 
+/// The CSR arrays are serialized with whether the padded rows were built; the
+/// padded rows themselves are rebuilt on deserialization.
+#[cfg(feature = "serde")]
+mod serde_impl {
+    use super::{PaddedAdjacency, SearchGraph};
+
+    #[derive(serde::Serialize)]
+    struct SearchGraphRef<'a> {
+        #[serde(with = "crate::serde_le")]
+        indptr: &'a [i32],
+        #[serde(with = "crate::serde_le")]
+        indices: &'a [i32],
+        n_vertices: usize,
+        padded: bool,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct SearchGraphOwned {
+        #[serde(with = "crate::serde_le")]
+        indptr: Vec<i32>,
+        #[serde(with = "crate::serde_le")]
+        indices: Vec<i32>,
+        n_vertices: usize,
+        padded: bool,
+    }
+
+    impl serde::Serialize for SearchGraph {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            SearchGraphRef {
+                indptr: &self.indptr,
+                indices: &self.indices,
+                n_vertices: self.n_vertices,
+                padded: !self.padded.is_empty(),
+            }
+            .serialize(serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SearchGraph {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            use serde::de::Error;
+            let owned = SearchGraphOwned::deserialize(deserializer)?;
+            let consistent = owned.indptr.len() == owned.n_vertices + 1
+                && owned.indptr.first() == Some(&0)
+                && owned.indptr.windows(2).all(|pair| pair[0] <= pair[1])
+                && owned.indptr.last().map(|&end| end as usize) == Some(owned.indices.len())
+                && owned
+                    .indices
+                    .iter()
+                    .all(|&neighbor| neighbor < 0 || (neighbor as usize) < owned.n_vertices);
+            if !consistent {
+                return Err(D::Error::custom("inconsistent search graph"));
+            }
+            let mut graph = SearchGraph {
+                indptr: owned.indptr,
+                indices: owned.indices,
+                n_vertices: owned.n_vertices,
+                padded: PaddedAdjacency::default(),
+            };
+            if owned.padded {
+                graph.build_padded();
+            }
+            Ok(graph)
+        }
+    }
+}
+
 impl SearchGraph {
     /// Create a new empty search graph.
     pub fn new(n_vertices: usize) -> Self {
@@ -776,6 +843,34 @@ fn transpose_csr(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serde_round_trip_rebuilds_padded_rows_and_rejects_inconsistent_graphs() {
+        let round_trip = |graph: &SearchGraph| {
+            rmp_serde::from_slice::<SearchGraph>(&rmp_serde::to_vec_named(graph).unwrap())
+        };
+        let mut graph = SearchGraph::from_dense(&[1, 2, 0, -1, 0, 1], 3, 2);
+        let unpadded = round_trip(&graph).unwrap();
+        assert!(unpadded.padded.is_empty());
+
+        graph.build_padded();
+        let restored = round_trip(&graph).unwrap();
+        assert_eq!(restored.indptr, graph.indptr);
+        assert_eq!(restored.indices, graph.indices);
+        assert_eq!(restored.n_vertices, graph.n_vertices);
+        assert!(!restored.padded.is_empty());
+        for vertex in 0..3 {
+            assert_eq!(restored.search_row(vertex), graph.search_row(vertex));
+        }
+
+        let mut out_of_range = graph.clone();
+        out_of_range.indices[0] = 3;
+        assert!(round_trip(&out_of_range).is_err());
+        let mut wrong_rows = graph.clone();
+        wrong_rows.n_vertices = 4;
+        assert!(round_trip(&wrong_rows).is_err());
+    }
 
     #[test]
     fn test_from_dense() {

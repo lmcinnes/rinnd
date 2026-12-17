@@ -588,6 +588,36 @@ also sets the default (`vertex_order="tree"`) layout. The construction forest
 only provides the graph's initial neighbours, so the build keeps just its
 leaves.
 
+### Pickling
+
+Indexes support `pickle` and `copy.deepcopy`, with every configuration
+(quantized, `metric="mips"`, query-sample adapted and `graph_only=True`
+indexes included):
+
+```python
+import pickle
+
+blob = pickle.dumps(index)    # prepares the index first if needed
+index = pickle.loads(blob)    # answers queries at once, with identical results
+```
+
+A pickle holds the index's data and search structures, so loading it does not
+rebuild anything. It also holds the constructor arguments, which an index
+keeps as read-only attributes, as pynndescent does (`index.n_trees`,
+`index.metric`, ...), and the thread setting (`n_jobs`). Search kernels are
+chosen again for the loading machine's CPU, so pickles move between machines
+and architectures. Pickles store named fields, so later rinnd releases load
+them, filling in defaults for fields they added, and older releases skip
+fields they do not know. Only a change of the pickle format version, reserved
+for changes defaults cannot cover, makes a release reject a pickle, with an
+error naming the version that wrote it: rebuild the index then. Pickling
+copies the index into one `bytes` object, so memory peaks at about twice the
+index's size while it runs.
+
+In Rust, the `serde` feature of `rinnd-core` derives `Serialize` and
+`Deserialize` for `NNDescentIndex` and its parts. A deserialized index lacks
+its `distance_correction` (a function pointer), which the caller sets again.
+
 ## Rust Usage
 
 Add `rinnd-core` as a dependency in your `Cargo.toml`:

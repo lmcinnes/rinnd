@@ -44,6 +44,9 @@ pub mod nndescent;
 pub mod query_sample;
 pub mod rng;
 pub mod search;
+#[cfg(feature = "serde")]
+#[doc(hidden)]
+pub mod serde_le;
 pub mod tree;
 pub mod visited;
 

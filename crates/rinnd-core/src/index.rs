@@ -106,8 +106,9 @@ pub struct NNDescentIndex<D: Distance<f32>> {
 }
 
 /// Leaf size of the hub search tree unless set: the number of points a search
-/// starts from (pynndescent's `DEFAULT_SEARCH_TREE_LEAF_SIZE`).
-pub const DEFAULT_HUB_LEAF_SIZE: usize = 30;
+/// starts from (32-64 searched fastest on VIBE's datasets). Sparse indexes use
+/// [`crate::sparse::index::DEFAULT_SPARSE_HUB_LEAF_SIZE`].
+pub const DEFAULT_HUB_LEAF_SIZE: usize = 48;
 
 /// Dense builds cap how many new-candidate lists a point enters per
 /// iteration at this many times `max_candidates`: pynndescent's

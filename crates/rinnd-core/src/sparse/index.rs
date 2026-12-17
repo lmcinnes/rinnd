@@ -14,7 +14,7 @@ use super::tree::{build_sparse_forest, SparseFlatTree};
 use crate::distance::Metric;
 use crate::graph::{NeighborGraph, SearchGraph};
 use crate::heap::NeighborHeap;
-use crate::index::{BuildStats, GraphBuildResult, VertexOrder, DEFAULT_HUB_LEAF_SIZE};
+use crate::index::{BuildStats, GraphBuildResult, VertexOrder};
 use crate::nndescent::{nn_descent_from_leaves, NNDescentParams, NNDescentStats, PairSource};
 use crate::rng::FastRng;
 use crate::search::{greedy_search_from_leaves, SearchWorkspace};
@@ -46,6 +46,10 @@ fn row_aux(data: &CsrMatrix) -> Vec<RowAux> {
     (0..data.n_rows()).into_par_iter().map(|i| RowAux::of(data.row(i))).collect()
 }
 
+
+/// Leaf size of the sparse hub search tree: pynndescent's
+/// `DEFAULT_SEARCH_TREE_LEAF_SIZE`.
+pub const DEFAULT_SPARSE_HUB_LEAF_SIZE: usize = 30;
 
 /// Builder for [`SparseNNDescentIndex`]; options and defaults as
 /// [`crate::NNDescentBuilder`].
@@ -278,7 +282,7 @@ impl SparseNNDescentBuilder {
             reverse_diversify: self.reverse_diversify,
             pruning_degree_multiplier: self.pruning_degree_multiplier,
             vertex_order_method: self.vertex_order,
-            search_tree_leaf_size: self.search_tree_leaf_size.unwrap_or(DEFAULT_HUB_LEAF_SIZE),
+            search_tree_leaf_size: self.search_tree_leaf_size.unwrap_or(DEFAULT_SPARSE_HUB_LEAF_SIZE),
             angular_trees: self.metric.angular_trees(),
             prepared: false,
             data: self.data,

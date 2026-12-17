@@ -43,6 +43,10 @@ mod hellinger;
 mod inner_product;
 mod minkowski;
 pub mod quantized;
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon;
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod strip;
 #[cfg(feature = "tiled-leaves")]
 mod tile;
 mod traits;
@@ -152,6 +156,23 @@ pub enum Metric {
 }
 
 impl Metric {
+    /// Whether random projection and hub trees for this metric split by angle:
+    /// pynndescent's angular-tree metrics (cosine, dot, correlation, dice,
+    /// jaccard, hellinger and hamming). Others, including inner_product,
+    /// true_angular and tsss, use euclidean trees, as in pynndescent.
+    pub fn angular_trees(self) -> bool {
+        matches!(
+            self,
+            Metric::Cosine
+                | Metric::Dot
+                | Metric::Correlation
+                | Metric::Dice
+                | Metric::Jaccard
+                | Metric::Hellinger
+                | Metric::Hamming
+        )
+    }
+
     /// Names accepted for runtime metric selection, including aliases.
     pub const NAMED_DISTANCES: &'static [(&'static str, Metric)] = &[
         ("euclidean", Metric::Euclidean),
@@ -262,6 +283,25 @@ impl Metric {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn defaults_follow_pynndescent() {
+        // max(5, round(log2 n)): 70000 has log2 16.1 (ceil would give 17).
+        assert_eq!(crate::index::NNDescentBuilder::default_n_iters(70_000), 16);
+        assert_eq!(crate::index::NNDescentBuilder::default_n_iters(100_000), 17);
+        assert_eq!(crate::index::NNDescentBuilder::default_n_iters(10), 5);
+        let angular: Vec<&str> = Metric::NAMED_DISTANCES
+            .iter()
+            .filter(|(_, metric)| metric.angular_trees())
+            .map(|&(name, _)| name)
+            .collect();
+        for name in ["cosine", "dot", "correlation", "dice", "jaccard", "hellinger", "hamming"] {
+            assert!(angular.contains(&name), "{name}");
+        }
+        for metric in [Metric::Euclidean, Metric::InnerProduct, Metric::TrueAngular, Metric::TSSS, Metric::Manhattan] {
+            assert!(!metric.angular_trees(), "{metric:?}");
+        }
+    }
 
     fn assert_four_matches_individual<D: Distance<f32>>(distance: D) {
         for dim in (0..40).chain([63, 64, 65, 100, 127, 128, 129, 256, 784, 1024]) {

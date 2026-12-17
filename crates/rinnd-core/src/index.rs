@@ -20,6 +20,7 @@ use std::borrow::Cow;
 use std::time::Instant;
 
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BuildStats {
     pub nn_descent: NNDescentStats,
     pub sort_seconds: f64,
@@ -46,22 +47,35 @@ pub struct GraphBuildResult {
 /// - The search graph (diversified k-NN graph)
 /// - Search tree for initialization
 /// - Distance function
+///
+/// With the `serde` feature the index serializes everything but `distance`
+/// (restored as `D::default()`, as every distance is a unit struct) and
+/// `distance_correction`, which a deserialized index lacks until it is set
+/// again. Prepared search graphs rebuild their padded rows on load.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(bound(serialize = "", deserialize = "D: Default")))]
 pub struct NNDescentIndex<D: Distance<f32>> {
     /// Data points (flattened, n_points × dim)
+    #[cfg_attr(feature = "serde", serde(with = "crate::serde_le"))]
     pub data: Vec<f32>,
     /// Number of data points
     pub n_points: usize,
     /// Dimension of data points
     pub dim: usize,
     /// Distance function
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub distance: D,
-    /// Distance correction function (e.g., sqrt for squared euclidean)
+    /// Distance correction function (e.g., sqrt for squared euclidean); not
+    /// serialized.
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub distance_correction: Option<fn(f32) -> f32>,
     /// Number of neighbors in the graph
     pub n_neighbors: usize,
     /// The k-NN graph (indices, shape n_points × n_neighbors)
+    #[cfg_attr(feature = "serde", serde(with = "crate::serde_le"))]
     pub neighbor_indices: Vec<i32>,
     /// The k-NN graph (distances, shape n_points × n_neighbors)
+    #[cfg_attr(feature = "serde", serde(with = "crate::serde_le"))]
     pub neighbor_distances: Vec<f32>,
     /// Search graph (CSR format)
     pub search_graph: SearchGraph,
@@ -92,11 +106,18 @@ pub struct NNDescentIndex<D: Distance<f32>> {
 }
 
 /// Leaf size of the hub search tree unless set: the number of points a search
-/// starts from (32-64 searched fastest on VIBE's datasets).
-pub const DEFAULT_HUB_LEAF_SIZE: usize = 48;
+/// starts from (pynndescent's `DEFAULT_SEARCH_TREE_LEAF_SIZE`).
+pub const DEFAULT_HUB_LEAF_SIZE: usize = 30;
+
+/// Dense builds cap how many new-candidate lists a point enters per
+/// iteration at this many times `max_candidates`: pynndescent's
+/// `CANDIDATE_CAP_MULTIPLIER`, which it applies to dense builds only (its
+/// sparse builds, like rinnd's, are uncapped).
+pub const DEFAULT_CANDIDATE_CAP_MULTIPLIER: f32 = 1.5;
 
 /// How [`NNDescentIndex::prepare`] numbers the points (and lays out their rows).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum VertexOrder {
     /// The leaf order of the first search tree.
     #[default]
@@ -341,6 +362,43 @@ impl<D: Distance<f32>> NNDescentIndex<D> {
         epsilon: f32,
         workspace: &mut SearchWorkspace,
     ) -> (Vec<i32>, Vec<f32>) {
+        self.query_codes_impl::<true>(
+            tree_query, query, codes, half, k, candidate_width, rerank_width, epsilon, workspace,
+        )
+    }
+
+    /// IDs-only version of `query_one_codes`. Omits the distance output
+    /// allocation and the final distance correction.
+    pub fn query_one_code_indices(
+        &self,
+        tree_query: &[f32],
+        query: &AffineQuery,
+        codes: &AffineCodes,
+        half: Option<(&HalfRows, &HalfQuery)>,
+        k: usize,
+        candidate_width: usize,
+        rerank_width: usize,
+        epsilon: f32,
+        workspace: &mut SearchWorkspace,
+    ) -> Vec<i32> {
+        self.query_codes_impl::<false>(
+            tree_query, query, codes, half, k, candidate_width, rerank_width, epsilon, workspace,
+        ).0
+    }
+
+    #[inline]
+    fn query_codes_impl<const DISTANCES: bool>(
+        &self,
+        tree_query: &[f32],
+        query: &AffineQuery,
+        codes: &AffineCodes,
+        half: Option<(&HalfRows, &HalfQuery)>,
+        k: usize,
+        candidate_width: usize,
+        rerank_width: usize,
+        epsilon: f32,
+        workspace: &mut SearchWorkspace,
+    ) -> (Vec<i32>, Vec<f32>) {
         let mut rng = FastRng::new(self.rng_seed);
         let search_k = resolve_quantized_candidate_width(k, candidate_width, rerank_width);
         greedy_search_affine_into(
@@ -356,14 +414,50 @@ impl<D: Distance<f32>> NNDescentIndex<D> {
             &mut rng,
             workspace,
         );
-        workspace.sort_results();
+        self.finish_codes::<DISTANCES>(tree_query, half, k, candidate_width, rerank_width, workspace)
+    }
+
+    /// Experimental graph traversal on packed signs, followed by SQ4 refinement
+    /// and an exact float32 rerank. Requires normalized cosine rows in index order.
+    #[cfg(feature = "bench-internals")]
+    pub fn query_one_binary(
+        &self,
+        tree_query: &[f32],
+        query: &AffineQuery,
+        codes: &AffineCodes,
+        stage: &mut crate::search::BinaryStage<'_>,
+        k: usize,
+        width: usize,
+        epsilon: f32,
+        workspace: &mut SearchWorkspace,
+    ) -> (Vec<i32>, Vec<f32>) {
+        assert!(width >= k && k > 0 && codes.bits == 4);
+        assert_eq!(codes.kind(), crate::distance::affine::AffineKind::Dot);
+        stage.search(
+            tree_query, query, codes, &self.search_graph, self.search_tree.as_slice(),
+            self.search_tree_leaf_budget, width, epsilon, self.min_distance,
+            &mut FastRng::new(self.rng_seed), workspace,
+        );
+        self.finish_codes::<true>(tree_query, None, k, width, width, workspace)
+    }
+
+    #[inline]
+    fn finish_codes<const DISTANCES: bool>(
+        &self,
+        tree_query: &[f32],
+        half: Option<(&HalfRows, &HalfQuery)>,
+        k: usize,
+        candidate_width: usize,
+        rerank_width: usize,
+        workspace: &mut SearchWorkspace,
+    ) -> (Vec<i32>, Vec<f32>) {
         let order = |a: &(f32, i32), b: &(f32, i32)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
         let mut finalists = std::mem::take(&mut workspace.reranked);
         finalists.clear();
         let reranked = should_rerank_quantized(k, candidate_width, rerank_width);
         if reranked {
-            let count = rerank_width.min(workspace.results.len());
-            let candidates = &workspace.results[..count];
+            workspace.select_for_rerank(rerank_width);
+            let candidates = &workspace.results;
             // Request every finalist's row up front so their memory accesses
             // overlap, then score four at a time.
             match half {
@@ -404,17 +498,22 @@ impl<D: Distance<f32>> NNDescentIndex<D> {
             }
             finalists.sort_unstable_by(order);
         } else {
+            workspace.sort_results();
             finalists.extend_from_slice(&workspace.results[..k.min(workspace.results.len())]);
         }
         let correction = if reranked { self.distance_correction } else { None };
         let mut indices = Vec::with_capacity(k);
-        let mut distances = Vec::with_capacity(k);
+        let mut distances = if DISTANCES { Vec::with_capacity(k) } else { Vec::new() };
         for &(distance, idx) in finalists.iter().take(k) {
             indices.push(self.vertex_order[idx as usize] as i32);
-            distances.push(correction.map_or(distance, |correct| correct(distance)));
+            if DISTANCES {
+                distances.push(correction.map_or(distance, |correct| correct(distance)));
+            }
         }
         indices.resize(k, -1);
-        distances.resize(k, f32::INFINITY);
+        if DISTANCES {
+            distances.resize(k, f32::INFINITY);
+        }
         workspace.reranked = finalists;
         (indices, distances)
     }
@@ -467,6 +566,7 @@ impl<D: Distance<f32>> NNDescentIndex<D> {
             self.search_tree_leaf_budget,
             &self.distance,
             k,
+            k.min(self.n_neighbors + 1),
             epsilon,
             self.min_distance,
             &mut rng,
@@ -514,6 +614,7 @@ impl<D: Distance<f32>> NNDescentIndex<D> {
             self.search_tree_leaf_budget,
             &self.distance,
             k,
+            k.min(self.n_neighbors + 1),
             epsilon,
             self.min_distance,
             &mut rng,
@@ -602,6 +703,7 @@ impl<D: Distance<f32>> NNDescentIndex<D> {
             self.search_tree.as_slice(),
             self.search_tree_leaf_budget,
             search_k,
+            search_k.min(self.n_neighbors + 1),
             epsilon,
             self.min_distance,
             &mut rng,
@@ -654,6 +756,7 @@ impl<D: Distance<f32>> NNDescentIndex<D> {
                 self.search_tree.as_slice(),
                 self.search_tree_leaf_budget,
                 search_k,
+                search_k.min(self.n_neighbors + 1),
                 epsilon,
                 self.min_distance,
                 &mut rng,
@@ -763,6 +866,12 @@ pub struct NNDescentBuilder<'a> {
     progressive: ProgressiveBuild,
     code_trees: bool,
     candidate_cap_multiplier: f32,
+    degree_weighting: bool,
+    single_pass_candidates: bool,
+    initial_single_pass_rounds: usize,
+    adaptive_handoff: bool,
+    // Distinguish omitted settings from an explicit request for ordinary retries.
+    sampling_explicit: bool,
     one_sided_updates: bool,
     breadth_first_batch_width: Option<usize>,
 }
@@ -797,8 +906,13 @@ impl<'a> NNDescentBuilder<'a> {
             search_tree_leaf_size: None,
             progressive: ProgressiveBuild::Auto,
             code_trees: true,
-            candidate_cap_multiplier: 0.0,
-            one_sided_updates: false,
+            candidate_cap_multiplier: DEFAULT_CANDIDATE_CAP_MULTIPLIER,
+            degree_weighting: false,
+            single_pass_candidates: false,
+            initial_single_pass_rounds: 0,
+            adaptive_handoff: false,
+            sampling_explicit: false,
+            one_sided_updates: true,
             breadth_first_batch_width: Some(6),
         }
     }
@@ -827,8 +941,13 @@ impl<'a> NNDescentBuilder<'a> {
             search_tree_leaf_size: None,
             progressive: ProgressiveBuild::Auto,
             code_trees: true,
-            candidate_cap_multiplier: 0.0,
-            one_sided_updates: false,
+            candidate_cap_multiplier: DEFAULT_CANDIDATE_CAP_MULTIPLIER,
+            degree_weighting: false,
+            single_pass_candidates: false,
+            initial_single_pass_rounds: 0,
+            adaptive_handoff: false,
+            sampling_explicit: false,
+            one_sided_updates: true,
             breadth_first_batch_width: Some(6),
         }
     }
@@ -887,7 +1006,9 @@ impl<'a> NNDescentBuilder<'a> {
         self
     }
 
-    /// Set the maximum candidates per iteration.
+    /// Set the candidates sampled per point each iteration (default
+    /// `min(60, n_neighbors)`); values above `n_neighbors` admit more reverse
+    /// neighbours, as in pynndescent.
     pub fn max_candidates(mut self, n: usize) -> Self {
         self.max_candidates = Some(n);
         self
@@ -897,6 +1018,12 @@ impl<'a> NNDescentBuilder<'a> {
     pub fn n_iters(mut self, n: usize) -> Self {
         self.n_iters = Some(n);
         self
+    }
+
+    /// The number of NN-descent iterations a build of `n_points` points uses
+    /// when none is set: `max(5, round(log2(n)))`, as in pynndescent.
+    pub fn default_n_iters(n_points: usize) -> usize {
+        ((n_points.max(1) as f64).log2().round() as usize).max(5)
     }
 
     /// Set the convergence delta.
@@ -940,9 +1067,9 @@ impl<'a> NNDescentBuilder<'a> {
         self
     }
 
-    /// Set whether the leaf join and first iterations run on 8-bit codes
-    /// (default: from 512 features up, for euclidean and dot-ordered
-    /// distances; see [`crate::nndescent::progressive`]).
+    /// Select the precision of the leaf join and early iterations
+    /// (default SQ8 for Euclidean and normalized cosine distances with a
+    /// code form, see [`crate::nndescent::progressive`]).
     pub fn progressive_build(mut self, mode: ProgressiveBuild) -> Self {
         self.progressive = mode;
         self
@@ -954,9 +1081,9 @@ impl<'a> NNDescentBuilder<'a> {
         self
     }
 
-    /// Whether the breadth-first forest splits 8-bit codes rather than the
-    /// data, in progressive builds and from
-    /// [`crate::nndescent::CODE_TREE_MIN_DIM`] features (default true).
+    /// Whether a progressive build's breadth-first forest splits its
+    /// codes rather than the data (default true, as pynndescent's
+    /// `tree_codes="auto"`). Other builds always split the data.
     #[doc(hidden)]
     pub fn code_trees(mut self, enabled: bool) -> Self {
         self.code_trees = enabled;
@@ -964,18 +1091,71 @@ impl<'a> NNDescentBuilder<'a> {
     }
 
     /// Keep each point in about `multiplier * max_candidates` new-candidate
-    /// lists per NN-descent iteration at most (default 0: no cap). Points that
-    /// many vertices would sample (hubs, dense clusters) otherwise repeat much
-    /// the same pairs across many local joins. Not applied by the opt-in
-    /// `blocked-candidates` builder.
+    /// lists per NN-descent iteration at most (default
+    /// [`DEFAULT_CANDIDATE_CAP_MULTIPLIER`], as in pynndescent's dense builds;
+    /// 0 disables the cap). Points that many vertices would sample (hubs,
+    /// dense clusters) otherwise repeat much the same pairs across many local
+    /// joins. Not applied by the opt-in `blocked-candidates` builder.
     pub fn candidate_cap_multiplier(mut self, multiplier: f32) -> Self {
         self.candidate_cap_multiplier = multiplier;
         self
     }
 
-    /// Send each local-join update only to the endpoints whose heaps can take
-    /// it (default false: to both endpoints). The opt-in `packed-updates`
-    /// record format always sends updates to both.
+    /// Favor candidates with fewer sampled incoming edges throughout graph
+    /// construction. In rounds two and three, use packed overlap estimates
+    /// to remove redundant old candidates. This changes the graph and can
+    /// increase build time. Off by default for both kinds of index.
+    pub fn degree_weighting(mut self, enabled: bool) -> Self {
+        self.degree_weighting = enabled;
+        self
+    }
+
+    /// Give new edges one round of candidate sampling, with higher priority
+    /// for reverse edges. For progressive builds below 512 dimensions,
+    /// switch to float after at most two rounds. SQ8 halves the candidate
+    /// limit for refinement. SQ4 refreshes the three nearest edges.
+    /// Experimental, off by default. May reduce recall.
+    pub fn single_pass_candidates(mut self, enabled: bool) -> Self {
+        self.single_pass_candidates = enabled;
+        if enabled {
+            self.initial_single_pass_rounds = 0;
+            self.adaptive_handoff = false;
+        }
+        self
+    }
+
+    /// Sample once in the first `rounds` iterations, then restore retries.
+    /// Keeps the regular precision schedule. Short SQ4 builds refresh up to
+    /// three neighbors at rescore. A positive value replaces all-round
+    /// single-pass sampling. Two rounds are the graph-only default on
+    /// short SQ4 builds. Set zero to opt out of graph sampling defaults.
+    pub fn initial_single_pass_rounds(mut self, rounds: usize) -> Self {
+        self.sampling_explicit = true;
+        self.initial_single_pass_rounds = rounds;
+        if rounds > 0 {
+            self.adaptive_handoff = false;
+            self.single_pass_candidates = false;
+        }
+        self
+    }
+
+    /// On progressive builds below 512 dimensions, sample
+    /// once for two rounds and adapt the precision switch and refinement.
+    /// Replaces explicit single-pass sampling options when enabled. Does
+    /// not enable progressive construction by itself. Enabled by default
+    /// for graph-only short SQ8. False opts out of graph sampling defaults.
+    pub fn adaptive_handoff(mut self, enabled: bool) -> Self {
+        self.sampling_explicit = true;
+        self.adaptive_handoff = enabled;
+        if enabled {
+            self.single_pass_candidates = false;
+            self.initial_single_pass_rounds = 0;
+        }
+        self
+    }
+
+    /// Check each endpoint's threshold before queuing updates (default true).
+    /// The opt-in `packed-updates` format keeps local joins two-sided.
     pub fn one_sided_updates(mut self, enabled: bool) -> Self {
         self.one_sided_updates = enabled;
         self
@@ -1008,6 +1188,18 @@ impl<'a> NNDescentBuilder<'a> {
         self.build_with_distance(InnerProduct, None)
     }
 
+    // Raw dot and normalized cosine can use the same code scorer. Only
+    // normalized cosine should opt in automatically on short vectors.
+    fn build_precision(&self) -> ProgressiveBuild {
+        if self.progressive == ProgressiveBuild::Auto && matches!(self.metric, Metric::Dot)
+            && self.dim < crate::nndescent::progressive::MIN_DIMENSION
+        {
+            ProgressiveBuild::Never
+        } else {
+            self.progressive
+        }
+    }
+
     /// Build only the sorted k-NN graph and discard data and RP trees.
     pub fn build_graph_with_distance<D: Distance<f32>>(
         self,
@@ -1015,15 +1207,7 @@ impl<'a> NNDescentBuilder<'a> {
         correction: Option<fn(f32) -> f32>,
     ) -> GraphBuildResult {
         let build_start = Instant::now();
-        let angular = matches!(
-            self.metric,
-            Metric::Cosine
-                | Metric::InnerProduct
-                | Metric::Dot
-                | Metric::Correlation
-                | Metric::TrueAngular
-                | Metric::TSSS
-        );
+        let angular = self.metric.angular_trees();
         let leaf_size = self
             .leaf_size
             .unwrap_or_else(|| (5 * self.n_neighbors).min(256).max(60));
@@ -1032,7 +1216,15 @@ impl<'a> NNDescentBuilder<'a> {
             .unwrap_or_else(|| self.n_neighbors.min(60));
         let n_iters = self
             .n_iters
-            .unwrap_or_else(|| ((self.n_points as f64).log2().ceil() as usize).max(5));
+            .unwrap_or_else(|| Self::default_n_iters(self.n_points));
+        // Only promote the measured short-vector schedules. A build that
+        // falls back to floats or cannot refine must keep ordinary retries.
+        let progressive = self.build_precision();
+        let use_graph_defaults = !self.sampling_explicit && !self.single_pass_candidates
+            && n_iters > 2 && self.dim < crate::nndescent::progressive::MIN_DIMENSION
+            && crate::nndescent::progressive::code_kind(
+                progressive, &distance, self.n_points, self.dim, self.n_neighbors,
+            ).is_some();
         let params = NNDescentParams {
             n_neighbors: self.n_neighbors,
             n_trees: self.n_trees,
@@ -1043,9 +1235,18 @@ impl<'a> NNDescentBuilder<'a> {
             angular,
             max_depth: 200,
             verbose: self.verbose,
-            progressive: self.progressive,
+            progressive,
             code_trees: self.code_trees,
             candidate_cap_multiplier: self.candidate_cap_multiplier,
+            degree_weighting: self.degree_weighting,
+            single_pass_candidates: self.single_pass_candidates,
+            initial_single_pass_rounds: if use_graph_defaults && progressive == ProgressiveBuild::Sq4 {
+                2
+            } else {
+                self.initial_single_pass_rounds
+            },
+            adaptive_handoff: self.adaptive_handoff
+                || (use_graph_defaults && progressive != ProgressiveBuild::Sq4),
             one_sided_updates: self.one_sided_updates,
         };
         let mut rng = FastRng::new(self.random_seed);
@@ -1115,15 +1316,7 @@ impl<'a> NNDescentBuilder<'a> {
         correction: Option<fn(f32) -> f32>,
     ) -> NNDescentIndex<D> {
         let build_start = Instant::now();
-        let angular = matches!(
-            self.metric,
-            Metric::Cosine
-                | Metric::InnerProduct
-                | Metric::Dot
-                | Metric::Correlation
-                | Metric::TrueAngular
-                | Metric::TSSS
-        );
+        let angular = self.metric.angular_trees();
 
         // Compute default parameters based on data size
         let leaf_size = self
@@ -1134,7 +1327,7 @@ impl<'a> NNDescentBuilder<'a> {
             .unwrap_or_else(|| self.n_neighbors.min(60));
         let n_iters = self
             .n_iters
-            .unwrap_or_else(|| ((self.n_points as f64).log2().ceil() as usize).max(5));
+            .unwrap_or_else(|| Self::default_n_iters(self.n_points));
 
         let params = NNDescentParams {
             n_neighbors: self.n_neighbors,
@@ -1146,9 +1339,13 @@ impl<'a> NNDescentBuilder<'a> {
             angular,
             max_depth: 200,
             verbose: self.verbose,
-            progressive: self.progressive,
+            progressive: self.build_precision(),
             code_trees: self.code_trees,
             candidate_cap_multiplier: self.candidate_cap_multiplier,
+            degree_weighting: self.degree_weighting,
+            single_pass_candidates: self.single_pass_candidates,
+            initial_single_pass_rounds: self.initial_single_pass_rounds,
+            adaptive_handoff: self.adaptive_handoff,
             one_sided_updates: self.one_sided_updates,
         };
 
@@ -1171,12 +1368,15 @@ impl<'a> NNDescentBuilder<'a> {
         neighbor_heap.sort_all();
         let sort_seconds = sort_start.elapsed().as_secs_f64();
 
-        // Apply distance correction to stored distances if needed
+        // Keep the original proxy distances for pruning only when the public
+        // graph needs corrected distances. Move the buffer in either case.
         let distance_correction_start = Instant::now();
-        let neighbor_distances = if let Some(corr) = correction {
-            neighbor_heap.distances.iter().map(|&d| corr(d)).collect()
+        drop(neighbor_heap.flags);
+        let (neighbor_distances, construction_distances) = if let Some(corr) = correction {
+            let public = neighbor_heap.distances.iter().map(|&d| corr(d)).collect();
+            (public, Some(neighbor_heap.distances))
         } else {
-            neighbor_heap.distances.clone()
+            (neighbor_heap.distances, None)
         };
         let distance_correction_seconds = distance_correction_start.elapsed().as_secs_f64();
 
@@ -1192,8 +1392,6 @@ impl<'a> NNDescentBuilder<'a> {
             raw_graph_seconds,
             total_seconds: build_start.elapsed().as_secs_f64(),
         };
-
-        let construction_distances = correction.map(|_| neighbor_heap.distances.clone());
 
         NNDescentIndex {
             data: self.data.into_owned(),
@@ -1240,6 +1438,13 @@ mod tests {
     }
 
     #[test]
+    fn dense_builders_cap_candidates_as_pynndescent() {
+        let data = create_test_data(10, 2);
+        assert_eq!(NNDescentBuilder::new(&data, 10, 2).candidate_cap_multiplier, 1.5);
+        assert_eq!(NNDescentBuilder::from_vec(data, 10, 2).candidate_cap_multiplier, 1.5);
+    }
+
+    #[test]
     fn test_builder_basic() {
         let n = 100;
         let dim = 10;
@@ -1254,6 +1459,64 @@ mod tests {
 
         assert_eq!(index.n_points, n);
         assert_eq!(index.dim, dim);
+    }
+
+    #[test]
+    fn deferred_pruning_uses_original_distances_before_and_after_correction() {
+        let data = create_test_data(300, 17);
+        let builder = || NNDescentBuilder::new(&data, 300, 17)
+            .n_neighbors(15).n_trees(3).random_seed(47);
+        let mut raw = builder().build_unprepared_with_distance(SquaredEuclidean, None);
+        let mut corrected = builder().build_unprepared_with_distance(SquaredEuclidean, Some(f32::sqrt));
+        assert!(raw.construction_distances.is_none());
+        assert_eq!(raw.neighbor_indices, corrected.neighbor_indices);
+        let proxy = corrected.construction_distances.as_ref().unwrap();
+        assert_eq!(proxy.len(), raw.neighbor_distances.len());
+        for ((&d, &p), &public) in raw.neighbor_distances.iter().zip(proxy).zip(&corrected.neighbor_distances) {
+            assert_eq!(d.to_bits(), p.to_bits());
+            assert_eq!(d.sqrt().to_bits(), public.to_bits());
+        }
+        raw.prepare();
+        corrected.prepare();
+        assert!(corrected.construction_distances.is_none());
+        assert_eq!(raw.search_graph.indptr, corrected.search_graph.indptr);
+        assert_eq!(raw.search_graph.indices, corrected.search_graph.indices);
+        assert_eq!(raw.min_distance.to_bits(), corrected.min_distance.to_bits());
+    }
+
+    #[cfg(feature = "bench-internals")]
+    #[test]
+    fn binary_refinement_reranks_original_rows_and_resets_state() {
+        use crate::distance::{affine::AffineKind, DirectNormalizedCosine};
+        use crate::search::{BinaryCodes, BinaryStage};
+
+        let (n, dim) = (256, 65);
+        let mut rng = FastRng::new(27);
+        let mut rows: Vec<f32> = (0..n * dim).map(|_| rng.next_float() - 0.5).collect();
+        for row in rows.chunks_exact_mut(dim) {
+            let norm = row.iter().map(|x| x * x).sum::<f32>().sqrt();
+            row.iter_mut().for_each(|x| *x /= norm);
+        }
+        let index = NNDescentBuilder::new(&rows, n, dim).metric(Metric::Cosine)
+            .n_neighbors(15).random_seed(57).build_with_distance(DirectNormalizedCosine, None);
+        let binary = BinaryCodes::encode(&index.data, dim);
+        let codes = AffineCodes::encode_bits(&index.data, dim, AffineKind::Dot, 4, None);
+        let mut prepared = AffineQuery::default();
+        let mut ws = SearchWorkspace::new(n, 5);
+        let mut stage = BinaryStage::new(&binary, 16, 8, 32);
+        for id in [50, 71, 5, 50] {
+            let q = &rows[id * dim..(id + 1) * dim];
+            codes.prepare_query(q, &mut prepared);
+            let (ids, d) = index.query_one_binary(q, &prepared, &codes, &mut stage, 5, 24, 0.01, &mut ws);
+            assert_eq!(ids[0], id as i32);
+            assert!(d.windows(2).all(|w| w[0] <= w[1]));
+            for (j, &neighbor) in ids.iter().enumerate() {
+                assert!(neighbor >= 0 && !ids[..j].contains(&neighbor));
+                let offset = neighbor as usize * dim;
+                let exact = DirectNormalizedCosine.distance(q, &rows[offset..offset + dim]);
+                assert!((d[j] - exact).abs() < 1e-5);
+            }
+        }
     }
 
     #[test]
@@ -1355,6 +1618,10 @@ mod tests {
         };
         let progressive = build(ProgressiveBuild::Always);
         let exact = build(ProgressiveBuild::Never);
+        // Here the second single-pass round leaves most rows without any
+        // fresh edges. The first exact join must have work to do.
+        assert!(progressive.stats.nn_descent.adaptive_handoff);
+        assert_eq!(progressive.stats.nn_descent.rescore_refresh, 3);
         assert!(progressive.stats.nn_descent.approximate_iterations > 0);
         assert_eq!(exact.stats.nn_descent.approximate_iterations, 0);
         let (progressive_recall, exact_recall) = (recall(&progressive.graph), recall(&exact.graph));
@@ -1370,15 +1637,16 @@ mod tests {
                 }
             }
         }
-        // Auto leaves narrow data exact.
-        assert_eq!(build(ProgressiveBuild::Auto).stats.nn_descent.approximate_iterations, 0);
+        let auto = build(ProgressiveBuild::Auto);
+        assert_eq!(auto.stats.nn_descent.progressive_bits, 8);
+        assert_eq!(auto.graph.indices, progressive.graph.indices);
+        assert_eq!(auto.graph.distances, progressive.graph.distances);
     }
 
     #[test]
     fn code_tree_forest_matches_float_forest_quality() {
-        // From CODE_TREE_MIN_DIM features the forest splits 8-bit codes, also
-        // without a progressive build.
-        let (n, dim, k) = (1500, crate::nndescent::CODE_TREE_MIN_DIM, 10);
+        // A progressive build's forest splits its 8-bit codes.
+        let (n, dim, k) = (1500, crate::nndescent::progressive::MIN_DIMENSION, 10);
         let mut rng = FastRng::new(37);
         let centres: Vec<f32> = (0..15 * dim).map(|_| rng.next_float() * 4.0 - 2.0).collect();
         let mut data = Vec::with_capacity(n * dim);
@@ -1391,6 +1659,7 @@ mod tests {
                 .n_neighbors(k)
                 .random_seed(3)
                 .code_trees(code_trees)
+                .progressive_build(ProgressiveBuild::Always)
                 .build_graph_with_distance(SquaredEuclidean, None)
         };
         let row = |i: usize| &data[i * dim..(i + 1) * dim];
@@ -1406,9 +1675,61 @@ mod tests {
             hits as f64 / (n.div_ceil(15) * k) as f64
         };
         let (code, float) = (build(true), build(false));
-        assert_eq!(code.stats.nn_descent.approximate_iterations, 0);
+        assert!(code.stats.nn_descent.approximate_iterations > 0);
         let (code_recall, float_recall) = (recall(&code.graph), recall(&float.graph));
-        assert!(code_recall > 0.97 && code_recall >= float_recall - 0.01, "{code_recall} vs {float_recall}");
+        // Both builds are progressive; the forests should match within 0.01.
+        assert!(code_recall > 0.95 && code_recall >= float_recall - 0.01, "{code_recall} vs {float_recall}");
+    }
+
+    #[test]
+    fn projected_forest_builds_an_accurate_graph() {
+        // From TREE_PROJECTION_MIN_DIMENSION features, a forest that does not
+        // split codes is built on a 128-feature projection, as pynndescent's.
+        let (n, dim, k) = (1500, crate::tree::projection::TREE_PROJECTION_MIN_DIMENSION, 10);
+        let mut rng = FastRng::new(43);
+        let centres: Vec<f32> = (0..15 * dim).map(|_| rng.next_float() * 4.0 - 2.0).collect();
+        let mut data = Vec::with_capacity(n * dim);
+        for _ in 0..n {
+            let centre = rng.next_index(15);
+            data.extend((0..dim).map(|t| centres[centre * dim + t] + rng.next_float() - 0.5));
+        }
+        let graph = NNDescentBuilder::new(&data, n, dim)
+            .n_neighbors(k)
+            .random_seed(3)
+            .code_trees(false)
+            .build_graph_with_distance(SquaredEuclidean, None)
+            .graph;
+        let row = |i: usize| &data[i * dim..(i + 1) * dim];
+        let mut hits = 0;
+        for point in (0..n).step_by(15) {
+            let mut exact: Vec<(f32, usize)> =
+                (0..n).filter(|&q| q != point).map(|q| (SquaredEuclidean.distance(row(point), row(q)), q)).collect();
+            exact.sort_by(|a, b| a.0.total_cmp(&b.0));
+            hits += exact[..k].iter().filter(|&&(_, q)| graph.indices[point * k..(point + 1) * k].contains(&(q as i32))).count();
+        }
+        let recall = hits as f64 / (n.div_ceil(15) * k) as f64;
+        assert!(recall > 0.95, "{recall}");
+    }
+
+    #[test]
+    fn only_progressive_builds_split_codes() {
+        // As pynndescent's tree_codes="auto": a build without a progressive
+        // phase splits the data whatever code_trees says.
+        let (n, dim) = (600, 128);
+        let mut rng = FastRng::new(41);
+        let data: Vec<f32> = (0..n * dim).map(|_| rng.next_float()).collect();
+        let build = |code_trees: bool| {
+            NNDescentBuilder::new(&data, n, dim)
+                .n_neighbors(8)
+                .random_seed(5)
+                .code_trees(code_trees)
+                .progressive_build(ProgressiveBuild::Never)
+                .build_graph_with_distance(SquaredEuclidean, None)
+                .graph
+        };
+        let (with, without) = (build(true), build(false));
+        assert_eq!(with.indices, without.indices);
+        assert_eq!(with.distances, without.distances);
     }
 
     #[test]
@@ -1565,6 +1886,29 @@ mod tests {
     }
 
     #[test]
+    fn graph_sampling_defaults_depend_on_effective_precision() {
+        let data = create_test_data(300, 16);
+        for mode in [ProgressiveBuild::Sq4, ProgressiveBuild::Always, ProgressiveBuild::Auto] {
+            let build = || NNDescentBuilder::new(&data, 300, 16)
+                .n_neighbors(10).n_trees(2).n_iters(5).progressive_build(mode);
+            let graph = build().build_graph_with_distance(SquaredEuclidean, None);
+            let stats = graph.stats.nn_descent;
+            assert_eq!(stats.initial_single_pass_rounds, 2);
+            assert_eq!(stats.adaptive_handoff, mode != ProgressiveBuild::Sq4);
+            let explicit = if mode != ProgressiveBuild::Sq4 {
+                build().adaptive_handoff(true)
+            } else {
+                build().initial_single_pass_rounds(2)
+            }.build_unprepared_with_distance(SquaredEuclidean, None);
+            assert_eq!(graph.graph.indices, explicit.neighbor_indices);
+            assert_eq!(graph.graph.distances, explicit.neighbor_distances);
+            let fallback = build().build_graph_with_distance(crate::distance::Manhattan, None);
+            assert_eq!(fallback.stats.nn_descent.progressive_bits, 0);
+            assert_eq!(fallback.stats.nn_descent.initial_single_pass_rounds, 0);
+        }
+    }
+
+    #[test]
     fn test_build_graph_with_distance_retains_only_graph() {
         let n = 50;
         let dim = 8;
@@ -1615,7 +1959,9 @@ mod tests {
         let data: Vec<f32> = (0..points * dimension).map(|position| (position % 97) as f32 * 100000.0).collect();
         let build = || NNDescentBuilder::new(&data, points, dimension).n_neighbors(10).n_trees(2).n_iters(3);
         let custom = build().build_graph_with_distance(ExactSquared, None);
-        let built_in = build().build_graph_with_distance(SquaredEuclidean, None);
+        assert_eq!(custom.stats.nn_descent.progressive_bits, 0);
+        let built_in = build().progressive_build(ProgressiveBuild::Never)
+            .build_graph_with_distance(SquaredEuclidean, None);
         assert_eq!(custom.graph.indices, built_in.graph.indices);
         assert_eq!(custom.graph.distances, built_in.graph.distances);
     }

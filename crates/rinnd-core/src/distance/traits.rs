@@ -7,6 +7,13 @@
 pub trait Distance<T>: Send + Sync + Clone {
     const USE_DISTANCE_FOUR: bool = false;
 
+    /// Optional exact local join. Score four queries against each target,
+    /// writing out[target][query] with the same bits as individual calls.
+    /// All rows have equal length, at most 512. Metrics opt in explicitly
+    /// because a code approximation need not identify the exact distance.
+    #[doc(hidden)]
+    const JOIN_STRIP: Option<fn([&[T]; 4], &[&[T]], &mut [[f32; 4]])> = None;
+
     /// Compute the distance between two vectors.
     ///
     /// # Arguments
@@ -57,7 +64,7 @@ pub trait Distance<T>: Send + Sync + Clone {
     /// Get the name of this distance metric.
     fn name(&self) -> &'static str;
 
-    /// The distance 8-bit codes approximate for building a k-NN graph
+    /// The distance affine codes approximate for building a k-NN graph
     /// progressively (see `nndescent::progressive`): codes order pairs like this
     /// distance does, or `None` if they cannot.
     fn build_code_kind(&self) -> Option<super::affine::AffineKind> {

@@ -29,6 +29,12 @@ fn scalar_cosine(a: &[f32], b: &[f32]) -> f32 {
         norm_b += b[i] * b[i];
     }
 
+    cosine_from_sums(dot, norm_a, norm_b)
+}
+
+/// Cosine distance from the dot product and both squared norms.
+#[inline]
+fn cosine_from_sums(dot: f32, norm_a: f32, norm_b: f32) -> f32 {
     let denom = (norm_a * norm_b).sqrt();
     if denom < 1e-12 {
         return 1.0;
@@ -109,6 +115,12 @@ impl Distance<f32> for Cosine {
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
             return unsafe { cosine_four_avx2(query, candidates) };
         }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            let (dots, query_norm, norms) = super::neon::dot_and_norms_four(query, candidates);
+            std::array::from_fn(|i| cosine_from_sums(dots[i], query_norm, norms[i]))
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
         candidates.map(|candidate| scalar_cosine(query, candidate))
     }
 

@@ -14,6 +14,10 @@ pub struct SquaredEuclidean;
 impl Distance<f32> for SquaredEuclidean {
     const USE_DISTANCE_FOUR: bool = cfg!(feature = "batched-euclidean");
 
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", feature = "batched-euclidean"))]
+    const JOIN_STRIP: Option<fn([&[f32]; 4], &[&[f32]], &mut [[f32; 4]])> =
+        Some(super::strip::score::<true>);
+
     fn build_code_kind(&self) -> Option<super::affine::AffineKind> {
         Some(super::affine::AffineKind::SquaredEuclidean)
     }
@@ -44,6 +48,9 @@ impl Distance<f32> for SquaredEuclidean {
                 return unsafe { l2_sqr_four_avx2(query, candidates) };
             }
         }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        return super::neon::squared_euclidean_four(query, candidates);
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
         candidates.map(|candidate| scalar_l2_sqr(query, candidate))
     }
 

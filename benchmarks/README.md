@@ -6,6 +6,443 @@ Graph delivery and single-query throughput are separate workloads. The current
 priority is full-corpus graph delivery, especially for large datasets; query timing
 is not an adoption gate for lossless construction changes with identical graphs.
 
+## Benchmark tools
+
+| Task | Tools |
+| --- | --- |
+| Generate exact training neighbors | [Ground truth](ground_truth.py) and [Euclidean workloads](euclidean_workloads.py) |
+| Compare builds across seeds | [Build runner](build_comparison.py) and [paired summaries](summarize_builds.py) |
+| Check recall and build features | [Recall benchmark](benchmark_recall.py) and [feature matrix](feature_matrix.py) |
+| Compare progressive builds and single queries on VIBE | [Construction](progressive_vibe.py) and [serial search](single_query_vibe.py) |
+| Run VIBE MIPS benchmarks | [Adapter instructions](vibe/README.md), [runner](run_mips_public.sh) and [summarizer](summarize_mips_public.py) |
+
+The [earlier experiments](https://github.com/lmcinnes/rinnd/tree/b2e835f2a36dea3b309f8b83d689a82c3b20008a/benchmarks)
+include the original sweep scripts and reports.
+
+## Candidate sampling and update routing
+
+**Keep the default sampler.** The [five additional VIBE datasets](https://github.com/lmcinnes/rinnd/blob/b2e835f2a36dea3b309f8b83d689a82c3b20008a/benchmarks/vibe-joins.md)
+showed that the original CCNews and Yi result did not generalize. On GloVe
+with SQ8, single pass lost 11.45 points of graph recall and 1.24 points
+of query recall. The follow-up also compares register-tiled SQ8 joins,
+skipping empty first-round work, hierarchical e-means and binary search.
+
+On the two tuning datasets below, single-pass sampling reduced graph
+construction time by 9.7–12.5% and searchable build time by 7.5–8.6%
+across four comparisons. It improved sampled graph recall@30 on every
+seed. Query recall@100 increased by 0.006–0.013 percentage points on
+CCNews and fell by 0.010–0.078 points on Yi. These measurements
+predate the SQ8 join changes.
+
+The frequency cap was fastest on Yi SQ4 but lost 0.269 percentage
+points of graph recall. Single-pass sampling was faster than the cap
+on the other three comparisons.
+
+### What the sampler changes
+
+Each vertex gets two bounded lists. A row with `n` new candidates and
+`o` old candidates proposes up to `n(n-1)/2 + n*o` pairs. With k = 30,
+each list holds 30 points even when the progressive heap has 38 or 40
+slots. By default, a new edge i → j that misses i's forward sample
+remains new next round, even if i appeared in j's reverse sample. This
+is particularly expensive when a large old list has filled up by then.
+
+`single_pass_candidates=True` gives each new edge one sampling round.
+Once both lists are built it clears the new flags in bulk. All heap
+entries survive and can still be old partners. Successful insertions
+start the next round. This also removes the row scans used to decide
+which flags to keep. For a uniform forward priority `u`, use
+`(1 - u) / 2` for the reverse offer, on both old and new lists. Smaller
+keys win. A point can have many chances to enter other lists as a
+forward candidate but has only its own heap's worth of reverse offers.
+The complementary draw gives a weak forward offer a strong reverse
+offer without computing global frequencies.
+
+Single-pass sampling changes when short SQ8 builds switch to float32.
+Below 512 features both SQ8 and SQ4 now switch after at most two rounds
+with this option. For SQ8, the float rounds use half the usual candidate
+limit, rounded up. This reduces the cost of scoring many new edges
+with float32 distances. SQ4 keeps the full candidate width and marks
+up to three closest rescored edges per row new for the first float join.
+This restores opportunities for exact refinement that the missed edges
+would otherwise have supplied. Neither change extends the iteration budget.
+At 512 features and above the precision schedule is unchanged. The sampler is experimental and
+off by default.
+
+`candidate_cap_multiplier=1.5` is the existing frequency cap. It counts
+potential new-list occurrences and samples frequent points with a
+deterministic hash. Counting and hashing cost time even on rows where
+little work is removed. The measurements below use the two methods
+separately. The opt-in Rust `blocked-candidates` builder supports
+single-pass sampling and ignores the frequency cap.
+
+### Candidate comparison
+
+Release extension, Apple M2 Max, eight workers, k = 30, seeds 42, 73 and
+101. We rotated strategy order across seeds within each precision on
+both full [VIBE datasets](https://huggingface.co/datasets/vector-index-bench/vibe).
+All arms used the lossless routing below. Times and counts are medians,
+recalls are means. Graph time sums the instrumented build stages.
+Wall time includes search preparation and encoding. Each run searched
+all 1,000 test queries with SQ4, float32 reranking, epsilon 0.01 and
+candidate and rerank widths both set to 200 on CCNews or 400 on Yi.
+Yi used the supplied learn set. A hit is within 0.001 of the supplied
+100th distance or better. `join_pairs` is an upper bound before skipping
+self matches. Records count writes to update buckets, excluding leaf
+initialization. See [the construction method](#method) for further details.
+
+Graph recall is the primary quality check. For each dataset we sampled
+8,192 training rows uniformly without replacement (seed 37139). We
+computed exact top-30 neighbors against **all** training rows in float64,
+excluding self, and averaged the fraction of IDs recovered. CCNews uses
+normalized cosine. For Yi we rebuilt the internal 129-dimensional graph
+using the same float32 augmentation and compared against exact neighbors
+in that Euclidean space. Its query recall measures the separate MIPS
+task on the original 128 features. The graph-only builds for recall ran
+separately from the timers. We checked that per-iteration pair counts,
+queued records and successful insertions matched the timed builds.
+The graph column below is from the 8,192-row comparisons. Smaller pilot
+samples and the searchable runner's optional graph sample are excluded.
+
+| Dataset | Sampling | Graph R@30 | Pairs (M) | Records (M) | Graph (s) | Wall (s) | Query R@100 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| CCNews SQ4 | Default | 0.98015 | 1296.6 | 449.6 | 11.246 | 14.850 | 0.98058 |
+| CCNews SQ4 | Single pass | 0.98092 | 1085.0 | 291.3 | 10.104 | 13.570 | 0.98064 |
+| CCNews SQ4 | Cap 1.5 | 0.98100 | 1110.4 | 305.4 | 10.450 | 13.961 | 0.98027 |
+| CCNews SQ8 | Default | 0.97921 | 1187.2 | 414.9 | 13.432 | 16.944 | 0.98035 |
+| CCNews SQ8 | Single pass | 0.98009 | 995.0 | 269.5 | 12.123 | 15.631 | 0.98048 |
+| CCNews SQ8 | Cap 1.5 | 0.98000 | 1020.3 | 284.0 | 12.360 | 15.889 | 0.98056 |
+| Yi SQ4 | Default | 0.99095 | 361.4 | 123.7 | 2.784 | 4.171 | 0.97145 |
+| Yi SQ4 | Single pass | 0.99134 | 300.0 | 91.0 | 2.476 | 3.848 | 0.97135 |
+| Yi SQ4 | Cap 1.5 | 0.98826 | 275.9 | 76.3 | 2.383 | 3.675 | 0.97102 |
+| Yi SQ8 | Default | 0.92352 | 400.4 | 121.9 | 2.536 | 3.950 | 0.97144 |
+| Yi SQ8 | Single pass | 0.96945 | 259.3 | 71.6 | 2.219 | 3.654 | 0.97066 |
+| Yi SQ8 | Cap 1.5 | 0.92230 | 320.7 | 79.9 | 2.441 | 3.762 | 0.97032 |
+
+The following differences are relative to default sampling in percentage
+points. We averaged each sampled row's paired recall differences across
+build seeds before estimating the standard error over rows, with a
+finite population correction. The normal 95% intervals describe sampling
+uncertainty conditional on these three builds. They do not measure
+variation across new seeds, CPUs or datasets. We used these two datasets
+for tuning. The last column gives the range of the three seed means.
+
+| Dataset | Sampling | Mean delta (pp) | 95% interval (pp) | Per-seed range (pp) |
+| --- | --- | ---: | ---: | ---: |
+| CCNews SQ4 | Single pass | +0.076 | [+0.040, +0.113] | +0.060 to +0.109 |
+| CCNews SQ4 | Cap 1.5 | +0.085 | [+0.047, +0.122] | +0.076 to +0.096 |
+| CCNews SQ8 | Single pass | +0.088 | [+0.051, +0.125] | +0.056 to +0.139 |
+| CCNews SQ8 | Cap 1.5 | +0.078 | [+0.040, +0.116] | +0.040 to +0.108 |
+| Yi SQ4 | Single pass | +0.039 | [+0.015, +0.062] | +0.027 to +0.055 |
+| Yi SQ4 | Cap 1.5 | -0.269 | [-0.295, -0.243] | -0.327 to -0.228 |
+| Yi SQ8 | Single pass | +4.594 | [+4.434, +4.753] | +4.565 to +4.642 |
+| Yi SQ8 | Cap 1.5 | -0.121 | [-0.151, -0.092] | -0.151 to -0.102 |
+
+### Effect of the precision switch
+
+In a separate Yi comparison, just clearing flags and favoring reverse
+offers reduced sampled SQ8 graph recall by 0.212 percentage points with
+the original convergence schedule. Switching to float after two rounds
+with the full candidate budget raised recall from 92.35% to 98.36%,
+but the searchable build took 3.5% longer despite 26% fewer candidate
+pairs. Halving the float candidate limit retained a 4.594-point
+improvement over default sampling. The SQ8 result in the table
+includes **both** the sampler and this change in refinement. For SQ4, restarting two neighbors gave a 0.045-point loss.
+Restarting three gave a 0.039-point gain. All differences use the
+same sampled rows.
+
+### Where candidate work disappears
+
+On CCNews SQ4 the first iteration still had 215.5M candidate pairs.
+The second had 460.6M versus 458.9M by default. The largest reductions
+came in rounds three (433.4M → 318.6M) and four (156.5M → 73.5M).
+All three builds finished in seven rounds versus eight. Median successful
+heap insertions fell only from 26.01M to 25.91M.
+
+A separate squared-L2 diagnostic on the first 20,000 normalized CCNews
+rows (seed 42) sorted the unordered pairs within each iteration.
+On SQ4 the total candidate slots fell from 45.51M to 36.75M, while the
+sum of per-round distinct non-self pairs fell from 24.29M to 22.30M.
+About 77% of the net reduction was repeated pairs or self matches.
+SQ8 showed the same proportion. These counts compare totals, since
+the two algorithms can choose different pairs. To reproduce, build
+`graph_bench` with `--features bench-internals` and set
+`RINND_DISTINCT_PAIRS=1`. Sorting is expensive and was disabled for
+all timing runs.
+
+Several cheaper-looking sampling rules fared worse in a 60k-row CCNews
+SQ4 pilot. Removing overlap between old and new lists saved about 4% of
+pairs, while retiring an edge if either direction was sampled saved 9%.
+Shrinking the old partner budget by half the number of new candidates
+saved 20% but lost 0.51 percentage points of sampled graph recall.
+Ranking by closeness in both lists while retiring missed edges lost
+0.68 points. These one-seed pilot comparisons used 2,048 sampled rows
+and exact neighbors within the prefix.
+
+### Lossless routing
+
+The default now checks each endpoint against the root distance already
+loaded for the block. A distance greater than or equal to the current
+root cannot become eligible as the root only decreases during replay.
+A record names the target first and stores the complemented other ID
+for a single push. Two eligible endpoints
+with one owner share a record. Application keeps producer order and
+rechecks the current root and membership. Wide heaps use a vectorizable
+equality reduction for membership. The optional packed local-join format
+keeps its two-sided replay. The Rust builder's `.one_sided_updates(false)`
+and `RINND_ONE_SIDED=0` in `graph_bench` disable directed routing.
+
+In a separate paired experiment we compared the previous default with
+the new routing and membership check, alternating order across the same
+three seeds. Search graph fingerprints, query IDs and per-iteration
+insertion counts matched in all 12 pairs. CCNews also matched every
+neighbor ID and distance bit. The MIPS API exposes no neighbor graph.
+
+| Dataset and build | Records (millions) | Application (s) | Searchable wall (s) |
+| --- | ---: | ---: | ---: |
+| CCNews SQ4 | 607.8 → 449.6 | 1.680 → 1.116 | 15.341 → 14.820 |
+| CCNews SQ8 | 561.4 → 414.9 | 1.724 → 1.207 | 17.508 → 16.974 |
+| Yi SQ4 | 170.2 → 123.7 | 0.560 → 0.320 | 4.591 → 4.312 |
+| Yi SQ8 | 169.2 → 121.9 | 0.601 → 0.363 | 4.277 → 3.988 |
+
+Checking for already resident neighbors during generation proved costly.
+In a one-seed 60k-row CCNews squared-L2 screen, checking both endpoints
+cut SQ4 records from 49.6M to 15.5M yet raised generation plus application
+from 0.642 to 0.722 s. SQ8 rose from 0.828 to 0.946 s. These timings
+used separate records for eligible endpoints. The resident check was
+discarded.
+
+### Reproducing the comparisons
+
+Use the same release extension and dependencies as in the [SQ4 benchmark](#reproduce).
+
+```sh
+python benchmarks/progressive_vibe.py .data/vibe/ccnews-nomic-768-normalized.hdf5 --sampling default single-pass capped --runs 1
+python benchmarks/progressive_vibe.py .data/vibe/yi-128-ip.hdf5 --learn --cw 400 --rw 400 --sampling default single-pass capped --runs 1
+python benchmarks/progressive_vibe.py .data/vibe/ccnews-nomic-768-normalized.hdf5 --graph-only --sampling default single-pass capped --sample 8192 --sample-seed 37139 --graph-hits
+python benchmarks/progressive_vibe.py .data/vibe/yi-128-ip.hdf5 --graph-only --sampling default single-pass capped --sample 8192 --sample-seed 37139 --graph-hits
+```
+
+`--graph-hits` includes sampled per-row hits in the JSON lines and prints
+paired recall differences and row-sampling intervals to stderr. On IP
+files use `--graph-only` for the internal augmented graph and a separate
+searchable run for inner-product query recall.
+
+For a lossless comparison, omit `--sampling` and supply
+`--baseline-extension /path/to/previous/rinnd.so`. The runner loads
+both extensions, alternating their order, and fails on a different
+insertion history, graph fingerprint, query fingerprint or recall.
+The earlier extension needs SQ4 build support. Rust `graph_bench`
+accepts `RINND_SINGLE_PASS=1` and `RINND_CANDIDATE_CAP=1.5`.
+
+## Packed SQ4 progressive construction
+
+On the [VIBE datasets](https://huggingface.co/datasets/vector-index-bench/vibe)
+tested here, SQ4 helped the wide CCNews build. Forced SQ8 was the fastest
+on the shorter Yi vectors. SQ4 is opt-in. The automatic policy is unchanged.
+
+### Method
+
+Release build on Apple M2 Max, 64 GiB, eight Rayon workers, k = 30.
+Each mode built a fresh index with seeds 42, 73 and 101, reversing the order
+on the middle seed. Wall time covers the Python constructor, including search
+preparation and encoding for searchable indexes. File loading, truth generation,
+graph export and scoring are outside the timers. Times are medians across
+seeds. Recall is the mean across seeds.
+
+The CCNews run used all 495,328 training rows, 768 features and direct
+normalized cosine. Graph recall measures the overlap with exact top-30
+training IDs for a fixed sample of 1,024 training rows against the full
+corpus, excluding self. Yi used all 187,843 rows and the supplied learn
+queries and IDs for MIPS adaptation. Its 128 features become 129 after
+augmentation. The internal augmented graph has a different metric, so
+only query recall is reported for Yi.
+
+| Dataset and build | Graph-only wall | Searchable wall | Graph recall@30 | Query recall@100 | Single-query QPS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CCNews SQ8 (auto) | 14.16 s | 17.16 s | 0.97688 | 0.98035 | 3,776 |
+| CCNews SQ4 | 12.43 s | 15.54 s | 0.97762 | 0.98058 | 3,754 |
+| Yi auto (float distances) | — | 5.41 s | — | 0.97113 | 1,627 |
+| Yi SQ8 | — | 4.36 s | — | 0.97144 | 1,659 |
+| Yi SQ4 | — | 4.70 s | — | 0.97145 | 1,649 |
+
+For all rows the search index used SQ4 and float32 reranking. At epsilon
+0.01 both widths were 200 on CCNews and 400 on Yi. Each trial warmed up
+on 64 queries, then timed three passes of all 1,000 test queries, one at
+a time through Python. QPS is the median of the per-seed medians. A hit
+has distance on the original data within 0.001 of the supplied 100th
+distance or better. At epsilon 0.05 CCNews recall was 0.99521 for SQ8
+builds and 0.99540 for SQ4 builds. These are local comparisons at fixed
+settings. The results give no clear evidence of a search speedup.
+
+### Where the time goes
+
+SQ4 reduced graph-only wall time by 12.2% and searchable-index wall time
+by 9.4% on CCNews. All three paired builds were faster in both workloads.
+For Yi, SQ4 beat the automatic policy by 13.0% and took 7.8% longer than
+forced SQ8. These percentages compare the medians of the unrounded timings.
+
+On CCNews the SQ4 search-ready builds spent a median 5.10 s generating
+updates versus 6.97 s for SQ8. Application rose to 2.14 s from 1.93 s.
+The SQ4 heap keeps 40 entries versus 38 for SQ8 at k = 30. Both cap local
+join candidates at 30. On a preliminary single-seed squared-L2 graph run
+on the same normalized data, widening SQ4 from 38 to 40 to 45 increased
+sampled graph recall from 0.9772 to 0.9797 to 0.9829 while time rose from
+11.83 to 12.45 to 13.90 s. This screen used a separate 768-row sample.
+
+The SQ4 scorer uses two signed weight planes per point. It centers the
+query on the mean decoded row and compensates for candidate quantization
+error along the direction from the center to that candidate. Estimating the
+query at their midpoint for this correction leaves a first-order dot error
+of `(p - (mean + q)/2) · (decoded_q - q)` before rounding the weights.
+The correction is precomputed once per row. On shorter rows the switch to
+float32 after at most two iterations preserves more new edges for refinement.
+
+The CCNews construction buffers for codes, signed weights and row records
+fell from 768.7 to 578.5 MB. For Yi, 64-byte padding makes both modes use
+75.9 MB. These figures exclude the wider heaps and are not peak RSS.
+The Arm SQ4 kernel uses SDOT when available. SQ8 used the existing portable
+loop here. The relative costs of nibble unpacking, dot products and memory
+traffic can change on AVX2 or AVX-512 VNNI machines. Repeat the comparison
+on the target CPU before choosing a policy. These two datasets were also
+used for tuning, so the three seeds measure run variation on those datasets.
+
+### Reproduce
+
+Build and install the release extension from this checkout. Install
+`numpy` and `h5py` in the same environment and place the two HDF5 files
+under `.data/vibe/`. Each JSON line includes timings and the measured
+construction precision. The runner also accepts independent `--cw` and
+`--rw` search widths.
+
+```sh
+python benchmarks/progressive_vibe.py .data/vibe/ccnews-nomic-768-normalized.hdf5 --graph-only
+python benchmarks/progressive_vibe.py .data/vibe/ccnews-nomic-768-normalized.hdf5 --eps 0.01 0.05
+python benchmarks/progressive_vibe.py .data/vibe/yi-128-ip.hdf5 --learn --modes auto sq8 sq4 --cw 400 --rw 400
+```
+
+For squared-L2 raw dumps, the Rust `graph_bench` example accepts
+`RINND_PROGRESSIVE=sq4` or `sq8` in addition to `auto`, `1` and `0`.
+
+## Sparse input vs pynndescent (2026-12-15)
+
+**These results are invalid and await a rerun.** rinnd was built with
+`n_neighbors=14` against pynndescent's 15. pynndescent keeps 15 neighbours
+internally, so it had a wider NN-descent heap, a larger forest leaf size and
+a search graph built from 15 neighbours. The script now builds rinnd with 15
+and keeps the first 14. In a newsgroups probe at that setting, rinnd's graph
+recall@14 was 0.8859 (pynndescent 0.8816) and its recall@90 was 0.8578
+(pynndescent 0.8578). The timings and recalls below are from the old
+setting.
+
+`sparse_vs_pynndescent.py` times scipy sparse input at openTSNE's settings for 90
+neighbours (perplexity 30).
+- Build settings: a 15-NN graph (14 for rinnd, which excludes the point itself),
+  `n_trees = 5 + round(sqrt(n)/20)`, `n_iters = max(5, round(log2 n))`,
+  `max_candidates = 60`.
+- Query: every point for 91 neighbours, at epsilon 0.1 unless stated.
+- Recall@90 counts a returned neighbour when its exact distance is at most the
+  exact 90th-neighbour distance. Graph recall@14 does the same for the build's
+  graph against the exact 14th neighbour, excluding the point itself. Both are
+  measured on 2000 sampled points.
+- Machine: M1 Pro, 8 threads, rinnd 0.5.2 at 4411fe4, pynndescent 0.8.0.
+- Repeats: two interleaved repeats, shown as ranges. Both libraries are
+  deterministic for a fixed seed and thread count, and the recalls were
+  identical across repeats.
+- pynndescent's numba warm-up (a first call on 2000 rows) took 9.7–10.1 s. It is
+  excluded from the timings.
+- Load: the 1-minute load average before and after each run was 2.9–12.3. It
+  counts the benchmark's own threads. The 5-minute average reached 18.4 during
+  the second power-law cosine repeat at epsilon 0.15. That run's time is within
+  1% of the first repeat's.
+- pynndescent was not rerun on the power-law matrix, where one query takes about
+  an hour. Its rows come from an earlier run on this machine the same day, with
+  the same data, settings and pynndescent install. Its recalls are deterministic.
+  Its timings are from that run, at load 2.5–22.
+
+| data | method | build s | query s | recall@90 | graph recall@14 |
+|---|---|---|---|---|---|
+| 20 Newsgroups TF-IDF, 18,846 × 130,107, 2.9M nnz, cosine | rinnd sparse | 4.54–4.80 | 6.25–6.92 | 0.8457 | 0.8693 |
+| | rinnd sparse, eps 0.05 / 0.15 / 0.2 | 4.54–4.80 | 4.19–4.37 / 8.67–9.00 / 11.15–11.32 | 0.7954 / 0.8776 / 0.8983 | |
+| | pynndescent | 7.32–7.37 | 62.47–62.83 | 0.8578 | 0.8816 |
+| MNIST 70,000 × 784 as CSR, 10.5M nnz, euclidean | rinnd sparse | 4.77–4.83 | 4.02–4.03 | 0.9940 | 0.9928 |
+| | rinnd sparse, eps 0.15 | 4.77–4.83 | 5.25–5.26 | 0.9983 | |
+| | rinnd dense | 1.15–1.17 | 3.52–3.68 | 0.9944 | 0.9972 |
+| | rinnd dense, eps 0.15 | 1.15–1.17 | 4.52–4.54 | 0.9983 | |
+| | pynndescent | 7.33 | 38.23–39.26 | 0.9948 | 0.9953 |
+| power-law counts, 200,000 × 20,000, 24.4M nnz, cosine | rinnd sparse | 49.0–50.3 | 424–433 | 0.9416 | 0.6748 |
+| | rinnd sparse, eps 0.05 / 0.15 | 49.0–50.3 | 112–117 / 1078–1085 | 0.8342 / 0.9768 | |
+| | pynndescent (earlier run) | 67–83 | 3379–3841 | 0.950 | not measured |
+| same, euclidean | rinnd sparse | 43.8–43.9 | 132 | 0.4520 | 0.4669 |
+| | rinnd sparse, eps 0.15 | 43.8–43.9 | 245 | 0.4809 | |
+| | pynndescent (earlier run) | 76–77 | 1209–1231 | 0.466 | not measured |
+
+At epsilon 0.1, rinnd's sparse queries take 7.8–10.1× less time than
+pynndescent's, and its builds 1.3–1.8× less.
+
+Recall@90 at epsilon 0.1 is 0.1–1.4 points below pynndescent's:
+
+| data | rinnd | pynndescent |
+|---|---|---|
+| newsgroups | 0.846 | 0.858 |
+| power-law cosine | 0.942 | 0.950 |
+| power-law euclidean | 0.452 | 0.466 |
+| MNIST | 0.994 | 0.995 |
+
+Epsilon 0.15 passes pynndescent's recall:
+- on newsgroups (0.878), in 13.2–13.8 s in total against 69.8–70.2 s;
+- on power-law cosine (0.977), in 1127–1136 s against 3450–3920 s.
+
+The sparse path follows pynndescent 0.8 in:
+- NN-descent candidates (`max_candidates` as given);
+- the search bound `(1 + epsilon) · top`;
+- seeding (tree-leaf points, topped up with random points to
+  `min(k, n_neighbors + 1)`);
+- the hub search tree.
+
+The same epsilon therefore searches as far as in pynndescent. On power-law
+cosine, epsilon 0.1 now takes 424–433 s for 0.942 recall. Before these changes
+it took 115–132 s for 0.827.
+
+The remaining recall gap follows the graphs. On newsgroups, rinnd's graph recall
+is 0.869 against pynndescent's 0.882; the cause has not been isolated. The sparse
+MNIST graph (0.993) is also below the dense one (0.997). This was not
+investigated.
+
+The power-law matrix is synthetic (`powerlaw_counts`: 60 cell types, power-law
+gene popularity, log-normal library sizes, log1p counts). Euclidean distance on
+it is near-uniform, so both libraries have low recall there.
+
+### Dense regression
+
+The dense changes on this branch follow pynndescent 0.8 in:
+- seeding;
+- hub-tree planes;
+- which metrics get angular trees;
+- default `n_iters`;
+- `max_candidates` as given;
+- a search-tree leaf size of 30.
+
+They were checked against the base commit 49d948e on two datasets:
+- MNIST: 60,000 × 784 with 10,000 held-out queries;
+- mouse250k: 240,000 × 50 with 10,000 queries.
+
+The runs built a 14-NN graph and queried for 91 neighbours at epsilon 0.1. Each
+cell gives the median of 4 ABBA rounds (8 threads, load 3.3–9.1). Recalls and
+output hashes were identical across rounds.
+
+| settings | data | graph s, base → branch | query s | graph recall@14 | query recall@90 |
+|---|---|---|---|---|---|
+| defaults | MNIST | 0.724 → 0.641 | 0.524 → 0.528 | 0.9922 → 0.9922 | 0.9886 → 0.9885 |
+| defaults | mouse250k | 1.674 → 1.583 | 0.263 → 0.267 | 0.9432 → 0.9432 | 0.9761 → 0.9760 |
+| openTSNE's (`max_candidates=60`) | MNIST | 0.671 → 0.762 | 0.517 → 0.513 | 0.9942 → 0.9971 | 0.9889 → 0.9890 |
+| openTSNE's (`max_candidates=60`) | mouse250k | 2.444 → 2.684 | 0.280 → 0.279 | 0.9705 → 0.9858 | 0.9782 → 0.9786 |
+
+Query time and recall are unchanged within noise. With an explicit
+`max_candidates=60`, builds take 10–14% longer and graph recall@14 rises by
+0.3–1.5 points. Before this branch, candidates were capped at `n_neighbors`
+(14).
+
 ## Leaf-join update routing (2026-12-01)
 
 The last part of lmcinnes/pynndescent#309, for the RP-forest leaf join, which
@@ -79,9 +516,16 @@ application time fell by 73%; the other datasets write the same records. It is
 lossless and was faster everywhere; recommendation: make it the default
 together with the candidate cap and one-sided updates.
 
-## Candidate cap and one-sided updates (2026-12-01, opt-in, not default)
+## Candidate cap and one-sided updates (2026-12-01)
 
-Ports of two build changes from lmcinnes/pynndescent#309, both off by default:
+Since 2026-12-15 dense builds default to a cap of 1.5, as pynndescent's do
+(`DEFAULT_CANDIDATE_CAP_MULTIPLIER`); sparse builds stay uncapped, as in
+pynndescent. `graph_bench` follows the builder default unless
+`RINND_CANDIDATE_CAP` is set.
+
+This earlier experiment ported two build changes from lmcinnes/pynndescent#309.
+Both were off by default at the time. The current default enables one-sided
+updates as described in [the newer measurements](#candidate-sampling-and-update-routing).
 
 - **Candidate cap** (`NNDescentParams::candidate_cap_multiplier`, builder
   `.candidate_cap_multiplier(m)`, `RINND_CANDIDATE_CAP` in `graph_bench`). Each
@@ -146,7 +590,9 @@ QPS at 0.95 recall@100, 5000 queries, two replicates):
 - **SQ8 forests.** The breadth-first forest splits 8-bit codes (one code row
   against four trees' int8 weights) in progressive builds and from 128 features in
   any build. Forest time fell 37-53% at 128-384 features and 66-76% at 768-4096,
-  with graph recall within +-0.002.
+  with graph recall within +-0.002. Since 2026-12-15 only progressive builds
+  split codes, as pynndescent's do, so builds at 128-511 features no longer get
+  the faster forest.
 - **Hub search trees.** Searches start from a single tree that `prepare()` builds
   from the k-NN graph (pynndescent's hub tree, 48-point leaves); the build keeps
   only forest leaves, and `search_tree`/`n_search_trees` are gone (API break).

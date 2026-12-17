@@ -15,6 +15,7 @@ crate-type = ["cdylib"]
 
 [features]
 default = ["rinnd-core/default"]
+bench-internals = ["rinnd-core/bench-internals"]
 packed-updates = ["rinnd-core/packed-updates"]
 candidate-membership = ["rinnd-core/candidate-membership"]
 candidate-workspace = ["rinnd-core/candidate-workspace"]
@@ -22,13 +23,16 @@ active-candidates = ["rinnd-core/active-candidates"]
 blocked-candidates = ["rinnd-core/blocked-candidates"]
 hybrid-forest = ["rinnd-core/hybrid-forest"]
 tiled-leaves = ["rinnd-core/tiled-leaves"]
+x86-tiles = ["rinnd-core/x86-tiles"]
 generation-prefetch = ["rinnd-core/generation-prefetch"]
 
 [dependencies]
-rinnd-core = { path = "../rinnd-core", default-features = false, features = ["std", "rayon"] }
+rinnd-core = { path = "../rinnd-core", default-features = false, features = ["std", "rayon", "serde"] }
 rinnd-simd = { path = "../rinnd-simd" }
 pyo3 = { workspace = true }
 numpy = { workspace = true }
 rayon = { workspace = true }
+serde = { workspace = true }
+rmp-serde = { workspace = true }
 
 [dev-dependencies]

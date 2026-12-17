@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CandidateBuildStats {
     /// Counting new-candidate occurrences for the candidate cap (zero without one).
     pub occurrence_seconds: f64,
@@ -134,6 +135,15 @@ pub(crate) fn count_new_occurrences(graph: &NeighborHeap) -> Vec<AtomicU32> {
     occurrences
 }
 
+/// A point in many rows has many chances to be sampled as a forward
+/// candidate. Reverse offers come from its own bounded heap. Give these
+/// offers a smaller (better) key and complement the forward draw so a poor
+/// draw in one direction is a good one in the other. No incidence counts.
+#[inline]
+fn reverse_priority(forward: f32, single_pass: bool) -> f32 {
+    if single_pass { (1.0 - forward) * 0.5 } else { forward }
+}
+
 /// Candidate sets using flat arrays for cache efficiency.
 ///
 /// This separation is crucial for NN-Descent performance:
@@ -145,7 +155,7 @@ pub struct CandidateSets {
     /// New candidate indices, flat array shape (n_vertices × max_candidates)
     /// -1 indicates empty slot
     pub new_indices: Vec<i32>,
-    /// Old candidate indices, flat array shape (n_vertices × max_candidates)
+    /// Old candidates, flat like new_indices. Empty on the internal all-new leaf round.
     pub old_indices: Vec<i32>,
     /// Number of vertices
     pub n_vertices: usize,
@@ -155,6 +165,11 @@ pub struct CandidateSets {
 
 #[derive(Default)]
 pub(crate) struct CandidateWorkspace {
+    pub(super) sampling: super::degree::Sampling,
+    #[cfg(feature = "bench-internals")]
+    pub(super) incoming: super::exposure::Incoming,
+    #[cfg(feature = "bench-internals")]
+    pub(super) sampler: super::priority::Sampler,
     new_indices: Vec<i32>,
     old_indices: Vec<i32>,
     new_priority: Vec<f32>,
@@ -165,58 +180,61 @@ pub(crate) struct CandidateWorkspace {
 }
 
 impl CandidateWorkspace {
+    fn reset<T: Clone>(stored: &mut Vec<T>, size: usize, value: T) -> Vec<T> {
+        let mut values = std::mem::take(stored);
+        values.truncate(size);
+        values.fill(value.clone());
+        values.resize(size, value);
+        values
+    }
+
     fn take_arrays(&mut self, size: usize) -> (Vec<i32>, Vec<f32>, Vec<i32>, Vec<f32>) {
         #[cfg(feature = "active-candidates")]
         {
             self.dirty_rows = None;
         }
-        fn reset<T: Clone>(stored: &mut Vec<T>, size: usize, value: T) -> Vec<T> {
-            let mut values = std::mem::take(stored);
-            values.truncate(size);
-            values.fill(value.clone());
-            values.resize(size, value);
-            values
-        }
         (
-            reset(&mut self.new_indices, size, -1),
-            reset(&mut self.new_priority, size, f32::INFINITY),
-            reset(&mut self.old_indices, size, -1),
-            reset(&mut self.old_priority, size, f32::INFINITY),
+            Self::reset(&mut self.new_indices, size, -1),
+            Self::reset(&mut self.new_priority, size, f32::INFINITY),
+            Self::reset(&mut self.old_indices, size, -1),
+            Self::reset(&mut self.old_priority, size, f32::INFINITY),
         )
     }
 
-    /// Like `take_arrays`, but only resets rows written by the previous active-set build.
+    /// The active builder finishes the new heaps before starting the old
+    /// heaps, so both passes can use one priority array.
     #[cfg(feature = "active-candidates")]
-    fn take_arrays_active(&mut self, size: usize, width: usize) -> (Vec<i32>, Vec<f32>, Vec<i32>, Vec<f32>) {
+    fn take_arrays_active(&mut self, size: usize, width: usize) -> (Vec<i32>, Vec<f32>, Vec<i32>) {
         let reusable = |dirty: &Vec<bool>| {
             width > 0
                 && dirty.len() * width == size
                 && self.new_indices.len() == size
                 && self.new_priority.len() == size
                 && self.old_indices.len() == size
-                && self.old_priority.len() == size
         };
         let Some(dirty) = self.dirty_rows.take().filter(reusable) else {
-            return self.take_arrays(size);
+            self.old_priority = Vec::new();
+            return (
+                Self::reset(&mut self.new_indices, size, -1),
+                Self::reset(&mut self.new_priority, size, f32::INFINITY),
+                Self::reset(&mut self.old_indices, size, -1),
+            );
         };
         let mut new_indices = std::mem::take(&mut self.new_indices);
         let mut new_priority = std::mem::take(&mut self.new_priority);
         let mut old_indices = std::mem::take(&mut self.old_indices);
-        let mut old_priority = std::mem::take(&mut self.old_priority);
         new_indices
             .par_chunks_mut(width)
             .zip(new_priority.par_chunks_mut(width))
             .zip(old_indices.par_chunks_mut(width))
-            .zip(old_priority.par_chunks_mut(width))
             .zip(dirty.par_iter())
             .filter(|(_, dirty)| **dirty)
-            .for_each(|((((new_index, new_rank), old_index), old_rank), _)| {
+            .for_each(|(((new_index, new_rank), old_index), _)| {
                 new_index.fill(-1);
                 new_rank.fill(f32::INFINITY);
                 old_index.fill(-1);
-                old_rank.fill(f32::INFINITY);
             });
-        (new_indices, new_priority, old_indices, old_priority)
+        (new_indices, new_priority, old_indices)
     }
 
     #[cfg(any(feature = "candidate-workspace", test))]
@@ -251,6 +269,9 @@ impl CandidateSets {
     /// Get old candidates for a vertex as a slice.
     #[inline]
     pub fn get_old(&self, vertex: usize) -> &[i32] {
+        if self.old_indices.is_empty() {
+            return &[];
+        }
         let start = vertex * self.max_candidates;
         &self.old_indices[start..start + self.max_candidates]
     }
@@ -267,7 +288,7 @@ impl CandidateSets {
         max_candidates: usize,
         rng: &mut FastRng,
     ) -> Self {
-        Self::build_from_graph_impl::<false, false>(graph, max_candidates, rng, &mut CandidateWorkspace::default(), 0.0).0
+        Self::build_from_graph_impl::<false, false>(graph, max_candidates, rng, &mut CandidateWorkspace::default(), 0.0, false, false).0
     }
 
     /// Like [`build_from_graph`](Self::build_from_graph), with each point kept
@@ -280,16 +301,18 @@ impl CandidateSets {
         rng: &mut FastRng,
         cap_multiplier: f32,
     ) -> Self {
-        Self::build_from_graph_impl::<false, false>(graph, max_candidates, rng, &mut CandidateWorkspace::default(), cap_multiplier).0
+        Self::build_from_graph_impl::<false, false>(graph, max_candidates, rng, &mut CandidateWorkspace::default(), cap_multiplier, false, false).0
     }
 
     pub(crate) fn build_from_graph_profiled(
+        workspace: &mut CandidateWorkspace,
         graph: &mut NeighborHeap,
         max_candidates: usize,
         rng: &mut FastRng,
         cap_multiplier: f32,
+        single_pass: bool,
     ) -> (Self, CandidateBuildStats) {
-        Self::build_from_graph_impl::<true, false>(graph, max_candidates, rng, &mut CandidateWorkspace::default(), cap_multiplier)
+        Self::build_from_graph_impl::<true, false>(graph, max_candidates, rng, workspace, cap_multiplier, single_pass, false)
     }
 
     #[cfg(any(feature = "candidate-workspace", test))]
@@ -299,8 +322,10 @@ impl CandidateSets {
         rng: &mut FastRng,
         workspace: &mut CandidateWorkspace,
         cap_multiplier: f32,
+        single_pass: bool,
+        after_leaves: bool,
     ) -> (Self, CandidateBuildStats) {
-        Self::build_from_graph_impl::<true, true>(graph, max_candidates, rng, workspace, cap_multiplier)
+        Self::build_from_graph_impl::<true, true>(graph, max_candidates, rng, workspace, cap_multiplier, single_pass, after_leaves)
     }
 
     fn build_from_graph_impl<const PROFILE: bool, const REUSE: bool>(
@@ -309,13 +334,21 @@ impl CandidateSets {
         rng: &mut FastRng,
         workspace: &mut CandidateWorkspace,
         cap_multiplier: f32,
+        single_pass: bool,
+        after_leaves: bool,
     ) -> (Self, CandidateBuildStats) {
+        #[cfg(not(feature = "active-candidates"))]
+        let _ = after_leaves;
         let n_vertices = graph.n_points;
         let n_threads = rayon::current_num_threads().max(1);
 
         #[cfg(feature = "blocked-candidates")]
         if blocked::enabled() {
-            return blocked::build::<PROFILE, REUSE>(graph, max_candidates, rng, workspace);
+            let (mut lists, stats) = blocked::build::<PROFILE, REUSE>(
+                graph, max_candidates, rng, workspace, single_pass,
+            );
+            workspace.sampling.packed.finish_lists(graph, &mut lists);
+            return (lists, stats);
         }
 
         // The cap draws its seed only when enabled, so uncapped builds keep
@@ -328,18 +361,22 @@ impl CandidateSets {
         let cap = cap.as_ref();
 
         // Use the parallel version if we have enough vertices
-        let (candidates, mut stats) = if n_vertices >= 256 && n_threads > 1 {
+        let parallel = n_vertices >= 256 && n_threads > 1;
+        let (mut candidates, mut stats) = if parallel {
             #[cfg(feature = "active-candidates")]
             {
-                Self::build_from_graph_parallel_active::<PROFILE, REUSE>(graph, max_candidates, rng, n_threads, workspace, cap)
+                Self::build_from_graph_parallel_active::<PROFILE, REUSE>(graph, max_candidates, rng, n_threads, workspace, cap, single_pass, after_leaves)
             }
             #[cfg(not(feature = "active-candidates"))]
             {
-                Self::build_from_graph_parallel::<PROFILE, REUSE>(graph, max_candidates, rng, n_threads, workspace, cap)
+                Self::build_from_graph_parallel::<PROFILE, REUSE>(graph, max_candidates, rng, n_threads, workspace, cap, single_pass)
             }
         } else {
-            Self::build_from_graph_sequential::<PROFILE, REUSE>(graph, max_candidates, rng, workspace, cap)
+            Self::build_from_graph_sequential::<PROFILE, REUSE>(graph, max_candidates, rng, workspace, cap, single_pass)
         };
+        if !parallel || !cfg!(feature = "active-candidates") {
+            workspace.sampling.packed.finish_lists(graph, &mut candidates);
+        }
         stats.occurrence_seconds = occurrence_seconds;
         (candidates, stats)
     }
@@ -351,6 +388,7 @@ impl CandidateSets {
         rng: &mut FastRng,
         workspace: &mut CandidateWorkspace,
         cap: Option<&CandidateCap>,
+        single_pass: bool,
     ) -> (Self, CandidateBuildStats) {
         let mut stats = CandidateBuildStats::default();
         let started = PROFILE.then(Instant::now);
@@ -379,7 +417,8 @@ impl CandidateSets {
                 }
                 let neighbor_idx = neighbor as usize;
                 let is_new = graph.flags[row_start + j] != 0;
-                let priority = rng.next_float();
+                let draw = rng.next_float();
+                let priority = workspace.sampling.key(neighbor_idx, draw);
                 let keep_forward = !is_new || cap.map_or(true, |cap| cap.keep(i, neighbor_idx));
                 let keep_reverse = !is_new || cap.map_or(true, |cap| cap.keep(neighbor_idx, i));
 
@@ -404,7 +443,13 @@ impl CandidateSets {
                 }
 
                 // Add reverse edge (neighbor -> i) - i is candidate for neighbor
-                let reverse_priority = rng.next_float();
+                // The sequential sampler historically uses an independent draw.
+                let reverse_draw = if single_pass {
+                    reverse_priority(draw, true)
+                } else {
+                    rng.next_float()
+                };
+                let reverse_priority = workspace.sampling.key(i, reverse_draw);
                 let offset_n = neighbor_idx * max_candidates;
                 if is_new {
                     if keep_reverse {
@@ -429,7 +474,7 @@ impl CandidateSets {
         stats.forward_seconds = started.map_or(0.0, |time| time.elapsed().as_secs_f64());
         let started = PROFILE.then(Instant::now);
         // Mark neighbors that appear in new_candidates as old (flag=0) in the graph
-        Self::mark_old_flags(graph, &new_indices, max_candidates, cap);
+        Self::mark_old_flags(graph, &new_indices, max_candidates, cap, single_pass);
         stats.mark_seconds = started.map_or(0.0, |time| time.elapsed().as_secs_f64());
         let started = PROFILE.then(Instant::now);
         if REUSE {
@@ -464,6 +509,7 @@ impl CandidateSets {
         n_threads: usize,
         workspace: &mut CandidateWorkspace,
         cap: Option<&CandidateCap>,
+        single_pass: bool,
     ) -> (Self, CandidateBuildStats) {
         let mut stats = CandidateBuildStats::default();
         let started = PROFILE.then(Instant::now);
@@ -525,7 +571,8 @@ impl CandidateSets {
                         }
                         let neighbor_idx = neighbor as usize;
                         let is_new = graph_flags[flat_idx] != 0;
-                        let priority = local_rng.next_float();
+                        let draw = local_rng.next_float();
+                        let priority = workspace.sampling.key(neighbor_idx, draw);
                         let keep_forward = !is_new || cap.map_or(true, |cap| cap.keep(i, neighbor_idx));
                         let keep_reverse = !is_new || cap.map_or(true, |cap| cap.keep(neighbor_idx, i));
 
@@ -563,6 +610,7 @@ impl CandidateSets {
                         // Bucket by which block the neighbor belongs to
                         let dest_block = neighbor_idx / block_size;
                         if dest_block < n_threads && keep_reverse {
+                            let priority = workspace.sampling.key(i, reverse_priority(draw, single_pass));
                             if dest_block == thread_idx {
                                 // Neighbor is in our own block - handle directly
                                 let n_offset = neighbor_idx * max_candidates;
@@ -663,7 +711,7 @@ impl CandidateSets {
         stats.reverse_seconds = started.map_or(0.0, |time| time.elapsed().as_secs_f64());
         let started = PROFILE.then(Instant::now);
         // Mark neighbors that appear in new_candidates as old (flag=0) in the graph
-        Self::mark_old_flags(graph, &new_indices, max_candidates, cap);
+        Self::mark_old_flags(graph, &new_indices, max_candidates, cap, single_pass);
         stats.mark_seconds = started.map_or(0.0, |time| time.elapsed().as_secs_f64());
         let started = PROFILE.then(Instant::now);
         drop(reverse_buckets);
@@ -698,128 +746,79 @@ impl CandidateSets {
         n_threads: usize,
         workspace: &mut CandidateWorkspace,
         cap: Option<&CandidateCap>,
+        single_pass: bool,
+        after_leaves: bool,
     ) -> (Self, CandidateBuildStats) {
         let mut stats = CandidateBuildStats::default();
         let started = PROFILE.then(Instant::now);
         let n_vertices = graph.n_points;
-        let k = graph.k;
         let block_size = (n_vertices + n_threads - 1) / n_threads;
 
         let size = n_vertices * max_candidates;
-        let (mut new_indices, mut new_priority, mut old_indices, mut old_priority) = if REUSE {
+        let (mut new_indices, mut priorities, mut old_indices) = if after_leaves {
+            // Every valid leaf insertion is new. Avoid allocating the two
+            // old arrays or replaying the per-thread RNG for an empty pass.
+            debug_assert!(graph.flags.iter().zip(&graph.indices).all(|(&f, &i)| i < 0 || f != 0));
+            (vec![-1; size], vec![f32::INFINITY; size], Vec::new())
+        } else if REUSE {
             workspace.take_arrays_active(size, max_candidates)
         } else {
-            (vec![-1; size], vec![f32::INFINITY; size], vec![-1; size], vec![f32::INFINITY; size])
+            (vec![-1; size], vec![f32::INFINITY; size], vec![-1; size])
         };
         let thread_seeds: Vec<u64> = (0..n_threads).map(|_| rng.next_u64()).collect();
-        let graph_indices = &graph.indices;
-        let graph_flags = &graph.flags;
-        let new_heaps = RawHeaps::new(&mut new_indices, &mut new_priority, max_candidates);
-        let old_heaps = RawHeaps::new(&mut old_indices, &mut old_priority, max_candidates);
-
         stats.initialization_seconds = started.map_or(0.0, |time| time.elapsed().as_secs_f64());
-
-        // Scan this thread's rows, replaying its RNG; push edges with the requested flag
-        // whose destination passes `active`, bucketing cross-block reverse edges.
-        let scan = |thread_idx: usize, want_new: bool, active: &(dyn Fn(usize) -> bool + Sync)| {
-            let block_start = thread_idx * block_size;
-            let block_end = ((thread_idx + 1) * block_size).min(n_vertices);
-            let mut buckets: Vec<Vec<ReverseCandidate>> = vec![Vec::new(); n_threads];
-            if block_start >= n_vertices {
-                return buckets;
-            }
-            let heaps = if want_new { new_heaps } else { old_heaps };
-            let mut local_rng = FastRng::new(thread_seeds[thread_idx]);
-            for i in block_start..block_end {
-                let source_active = active(i);
-                let row_start = i * k;
-                for j in 0..k {
-                    let neighbor = graph_indices[row_start + j];
-                    if neighbor < 0 {
-                        continue;
-                    }
-                    let priority = local_rng.next_float();
-                    if (graph_flags[row_start + j] != 0) != want_new {
-                        continue;
-                    }
-                    // SAFETY: rows in [block_start, block_end) are written only by this thread.
-                    let neighbor_idx = neighbor as usize;
-                    let capped = want_new && cap.is_some();
-                    if source_active && (!capped || cap.is_some_and(|cap| cap.keep(i, neighbor_idx))) {
-                        unsafe { heaps.push(i, priority, neighbor) };
-                    }
-                    if !active(neighbor_idx) || (capped && !cap.is_some_and(|cap| cap.keep(neighbor_idx, i))) {
-                        continue;
-                    }
-                    let dest_block = neighbor_idx / block_size;
-                    if dest_block == thread_idx {
-                        unsafe { heaps.push(neighbor_idx, priority, i as i32) };
-                    } else {
-                        buckets[dest_block].push(reverse_candidate(neighbor, i as i32, priority, want_new));
-                    }
-                }
-            }
-            buckets
+        let pass = CandidatePass {
+            graph, seeds: &thread_seeds, width: max_candidates, block_size, cap, single_pass,
+            #[cfg(feature = "bench-internals")]
+            incoming: &workspace.incoming,
+            sampling: &workspace.sampling,
+            new_rows: None,
+            #[cfg(feature = "bench-internals")]
+            weights: workspace.sampler.weights(true),
         };
-        let apply = |buckets: &[Vec<Vec<ReverseCandidate>>], want_new: bool| {
-            let heaps = if want_new { new_heaps } else { old_heaps };
-            (0..n_threads).into_par_iter().for_each(|thread_idx| {
-                for (src_thread, source) in buckets.iter().enumerate() {
-                    if src_thread == thread_idx {
-                        continue;
-                    }
-                    for &record in &source[thread_idx] {
-                        let (dest_vertex, candidate, priority, _) = unpack_reverse_candidate(record);
-                        // SAFETY: bucket `thread_idx` only holds rows owned by this thread.
-                        unsafe { heaps.push(dest_vertex, priority, candidate) };
-                    }
-                }
-            });
-        };
+        pass.run::<PROFILE>(&mut new_indices, &mut priorities, None, &mut stats);
 
-        let started = PROFILE.then(Instant::now);
-        let new_buckets: Vec<_> = (0..n_threads)
-            .into_par_iter()
-            .map(|thread_idx| scan(thread_idx, true, &|_| true))
-            .collect();
-        let mut forward_seconds = started.map_or(0.0, |time| time.elapsed().as_secs_f64());
-
-        let started = PROFILE.then(Instant::now);
-        apply(&new_buckets, true);
-        drop(new_buckets);
-        let mut reverse_seconds = started.map_or(0.0, |time| time.elapsed().as_secs_f64());
-
+        // The new lists are complete. Inactive rows are still empty and
+        // cannot receive old candidates, so only reset active priorities.
         let started = PROFILE.then(Instant::now);
         let active: Vec<bool> = new_indices
             .par_chunks(max_candidates.max(1))
-            .map(|row| row.iter().any(|&candidate| candidate >= 0))
+            .zip(priorities.par_chunks_mut(max_candidates.max(1)))
+            .map(|(row, ranks)| {
+                let active = row.iter().any(|&candidate| candidate >= 0);
+                if active && !after_leaves {
+                    ranks.fill(f32::INFINITY);
+                }
+                active
+            })
             .collect();
         stats.active_vertices = active.iter().filter(|&&value| value).count();
-        let old_buckets: Vec<_> = (0..n_threads)
-            .into_par_iter()
-            .map(|thread_idx| scan(thread_idx, false, &|vertex| active[vertex]))
-            .collect();
-        forward_seconds += started.map_or(0.0, |time| time.elapsed().as_secs_f64());
+        stats.forward_seconds += started.map_or(0.0, |time| time.elapsed().as_secs_f64());
+        #[cfg(feature = "bench-internals")]
+        workspace.sampler.observe_new(&new_indices, max_candidates, after_leaves);
+        if !after_leaves && stats.active_vertices != 0 {
+            let pass = CandidatePass {
+                new_rows: Some(&new_indices),
+                #[cfg(feature = "bench-internals")]
+                weights: workspace.sampler.weights(false),
+                #[cfg(feature = "bench-internals")]
+                incoming: &workspace.incoming,
+                sampling: &workspace.sampling,
+                graph, seeds: &thread_seeds, width: max_candidates, block_size, cap, single_pass,
+            };
+            pass.run::<PROFILE>(&mut old_indices, &mut priorities, Some(&active), &mut stats);
+        }
 
         let started = PROFILE.then(Instant::now);
-        apply(&old_buckets, false);
-        reverse_seconds += started.map_or(0.0, |time| time.elapsed().as_secs_f64());
-        stats.forward_seconds = forward_seconds;
-        stats.reverse_seconds = reverse_seconds;
-
-        let started = PROFILE.then(Instant::now);
-        Self::mark_old_flags(graph, &new_indices, max_candidates, cap);
+        Self::mark_old_flags(graph, &new_indices, max_candidates, cap, single_pass);
         stats.mark_seconds = started.map_or(0.0, |time| time.elapsed().as_secs_f64());
         let started = PROFILE.then(Instant::now);
-        drop(old_buckets);
         if REUSE {
-            workspace.new_priority = new_priority;
-            workspace.old_priority = old_priority;
+            workspace.new_priority = priorities;
             // Every push lands in an active row, so only those rows need resetting next time.
             workspace.dirty_rows = Some(active);
         } else {
-            drop(new_priority);
-            drop(old_priority);
+            drop(priorities);
         }
         stats.release_seconds = started.map_or(0.0, |time| time.elapsed().as_secs_f64());
 
@@ -831,80 +830,37 @@ impl CandidateSets {
         }, stats)
     }
 
-    /// Mark flags in graph as old for neighbors that appear in new_indices,
-    /// and for new entries the candidate cap dropped (they are not retried).
-    fn mark_old_flags(graph: &mut NeighborHeap, new_indices: &[i32], max_candidates: usize, cap: Option<&CandidateCap>) {
-        let n_vertices = graph.n_points;
+    /// Retire sampled and capped new entries, or all entries in single-pass mode.
+    fn mark_old_flags(
+        graph: &mut NeighborHeap, new_indices: &[i32], max_candidates: usize,
+        cap: Option<&CandidateCap>, single_pass: bool,
+    ) {
+        if single_pass {
+            // Both lists are complete. Only insertions during the upcoming
+            // join will be new next round. Keep every edge in the graph.
+            graph.flags.fill(0);
+            return;
+        }
         let k = graph.k;
-        let n_threads = rayon::current_num_threads().max(1);
-
-        if n_vertices < 256 || n_threads <= 1 {
-            // Sequential version
-            for i in 0..n_vertices {
-                let row_offset = i * k;
-                let new_offset = i * max_candidates;
-
-                for j in 0..k {
-                    let neighbor = graph.indices[row_offset + j];
-                    if neighbor < 0 || graph.flags[row_offset + j] == 0 {
-                        continue;
-                    }
-                    if cap.is_some_and(|cap| !cap.keep(i, neighbor as usize)) {
-                        graph.flags[row_offset + j] = 0;
-                        continue;
-                    }
-
-                    for nc_idx in 0..max_candidates {
-                        if new_indices[new_offset + nc_idx] == neighbor {
-                            graph.flags[row_offset + j] = 0;
-                            break;
-                        }
-                    }
+        if k == 0 {
+            return;
+        }
+        let mark_row = |(i, flags): (usize, &mut [u8])| {
+            let sampled = &new_indices[i * max_candidates..(i + 1) * max_candidates];
+            let neighbors = &graph.indices[i * k..(i + 1) * k];
+            for (&neighbor, flag) in neighbors.iter().zip(flags) {
+                if *flag != 0 && neighbor >= 0
+                    && (cap.is_some_and(|c| !c.keep(i, neighbor as usize))
+                        || contains_candidate::<{ cfg!(feature = "candidate-membership") }>(sampled, neighbor))
+                {
+                    *flag = 0;
                 }
             }
+        };
+        if graph.n_points < 256 || rayon::current_num_threads() <= 1 {
+            graph.flags.chunks_mut(k).enumerate().for_each(mark_row);
         } else {
-            // Parallel version - each thread handles a disjoint range of vertices
-            // SAFETY: Each thread writes to a disjoint range of flags (different rows).
-            // We use a usize wrapper to pass the pointer safely across threads.
-            let flags_base = graph.flags.as_mut_ptr() as usize;
-            let indices_ref = &graph.indices;
-
-            (0..n_threads).into_par_iter().for_each(|t| {
-                let block_size = (n_vertices + n_threads - 1) / n_threads;
-                let start = t * block_size;
-                let end = ((t + 1) * block_size).min(n_vertices);
-                let flags_ptr = flags_base as *mut u8;
-
-                for i in start..end {
-                    let row_offset = i * k;
-                    let new_offset = i * max_candidates;
-
-                    for j in 0..k {
-                        let neighbor = indices_ref[row_offset + j];
-                        if neighbor < 0 {
-                            continue;
-                        }
-                        if unsafe { *flags_ptr.add(row_offset + j) } == 0 {
-                            continue;
-                        }
-                        if cap.is_some_and(|cap| !cap.keep(i, neighbor as usize)) {
-                            unsafe {
-                                *flags_ptr.add(row_offset + j) = 0;
-                            }
-                            continue;
-                        }
-
-                        for nc_idx in 0..max_candidates {
-                            if new_indices[new_offset + nc_idx] == neighbor {
-                                unsafe {
-                                    *flags_ptr.add(row_offset + j) = 0;
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
+            graph.flags.par_chunks_mut(k).enumerate().with_min_len(256).for_each(mark_row);
         }
     }
 
@@ -914,8 +870,9 @@ impl CandidateSets {
         let width = self.max_candidates.max(1);
         self.new_indices
             .par_chunks(width)
-            .zip(self.old_indices.par_chunks(width))
-            .map(|(new, old)| {
+            .enumerate()
+            .map(|(vertex, new)| {
+                let old = self.get_old(vertex);
                 let n_new = new.iter().filter(|&&x| x >= 0).count();
                 if n_new == 0 {
                     return 0;
@@ -936,8 +893,9 @@ impl CandidateSets {
         let mut pairs: Vec<u64> = self
             .new_indices
             .par_chunks(width)
-            .zip(self.old_indices.par_chunks(width))
-            .flat_map_iter(|(new, old)| {
+            .enumerate()
+            .flat_map_iter(|(vertex, new)| {
+                let old = self.get_old(vertex);
                 let mut row = Vec::new();
                 for (j, &p) in new.iter().enumerate().filter(|(_, &p)| p >= 0) {
                     for &q in new[j + 1..].iter().chain(old).filter(|&&q| q >= 0 && q != p) {
@@ -964,37 +922,194 @@ impl CandidateSets {
     }
 }
 
-/// Shared raw view of flat candidate heaps for row-disjoint parallel writes.
+/// A reverse bucket is specific to a producer, a destination range and a
+/// new/old pass. Only offsets within those first two ranges need encoding.
+/// The priority is always stored as an unmodified f32.
 #[cfg(feature = "active-candidates")]
-#[derive(Clone, Copy)]
-struct RawHeaps {
-    indices: *mut i32,
-    priorities: *mut f32,
-    width: usize,
+trait ReverseOffsets: Copy + Send + Sync {
+    fn bucket_rows(producer_rows: usize) -> usize;
+    fn pack(source: usize, destination: usize) -> Self;
+    fn unpack(self) -> (usize, usize);
 }
 
 #[cfg(feature = "active-candidates")]
-unsafe impl Send for RawHeaps {}
+const BUCKET_BITS: u32 = 12;
 #[cfg(feature = "active-candidates")]
-unsafe impl Sync for RawHeaps {}
+const BUCKET_ROWS: usize = 1 << BUCKET_BITS;
+#[cfg(feature = "active-candidates")]
+const MAX_PRODUCER_ROWS: usize = 1 << (32 - BUCKET_BITS);
 
 #[cfg(feature = "active-candidates")]
-impl RawHeaps {
-    fn new(indices: &mut [i32], priorities: &mut [f32], width: usize) -> Self {
-        debug_assert_eq!(indices.len(), priorities.len());
-        Self { indices: indices.as_mut_ptr(), priorities: priorities.as_mut_ptr(), width }
+impl ReverseOffsets for u32 {
+    fn bucket_rows(_: usize) -> usize { BUCKET_ROWS }
+
+    #[inline(always)]
+    fn pack(source: usize, destination: usize) -> Self {
+        debug_assert!(source < MAX_PRODUCER_ROWS && destination < BUCKET_ROWS);
+        ((source as u32) << BUCKET_BITS) | destination as u32
     }
 
-    /// SAFETY: the caller must have exclusive access to `row` and `row` must be in bounds.
     #[inline(always)]
-    unsafe fn push(self, row: usize, priority: f32, index: i32) {
-        let offset = row * self.width;
-        checked_heap_push_flat(
-            std::slice::from_raw_parts_mut(self.priorities.add(offset), self.width),
-            std::slice::from_raw_parts_mut(self.indices.add(offset), self.width),
-            priority,
-            index,
-        );
+    fn unpack(self) -> (usize, usize) {
+        ((self >> BUCKET_BITS) as usize, self as usize & (BUCKET_ROWS - 1))
+    }
+}
+
+// Keep one bucket per owner on small graphs, and full offsets if a
+// producer's range is too large to pack.
+#[cfg(feature = "active-candidates")]
+impl ReverseOffsets for (u32, u32) {
+    fn bucket_rows(producer_rows: usize) -> usize { producer_rows }
+
+    #[inline(always)]
+    fn pack(source: usize, destination: usize) -> Self {
+        (source as u32, destination as u32)
+    }
+
+    #[inline(always)]
+    fn unpack(self) -> (usize, usize) { (self.0 as usize, self.1 as usize) }
+}
+
+#[cfg(feature = "active-candidates")]
+struct CandidatePass<'a> {
+    #[cfg(feature = "bench-internals")]
+    incoming: &'a super::exposure::Incoming,
+    sampling: &'a super::degree::Sampling,
+    new_rows: Option<&'a [i32]>,
+    #[cfg(feature = "bench-internals")]
+    weights: super::priority::Weights<'a>,
+    graph: &'a NeighborHeap,
+    seeds: &'a [u64],
+    width: usize,
+    block_size: usize,
+    cap: Option<&'a CandidateCap>,
+    single_pass: bool,
+}
+
+#[cfg(feature = "active-candidates")]
+impl CandidatePass<'_> {
+    fn run<const PROFILE: bool>(
+        &self, indices: &mut [i32], priorities: &mut [f32],
+        active: Option<&[bool]>, stats: &mut CandidateBuildStats,
+    ) {
+        if self.width == 0 {
+            return;
+        }
+        if cfg!(feature = "compact-candidates")
+            && (BUCKET_ROWS..=MAX_PRODUCER_ROWS).contains(&self.block_size)
+        {
+            self.fill::<u32, PROFILE>(indices, priorities, active, stats);
+        } else {
+            self.fill::<(u32, u32), PROFILE>(indices, priorities, active, stats);
+        }
+    }
+
+    fn fill<R: ReverseOffsets, const PROFILE: bool>(
+        &self, indices: &mut [i32], priorities: &mut [f32],
+        active: Option<&[bool]>, stats: &mut CandidateBuildStats,
+    ) {
+        let started = PROFILE.then(Instant::now);
+        let graph = self.graph;
+        let width = self.width;
+        let block = self.block_size;
+        let bucket_rows = R::bucket_rows(block);
+        let want_new = active.is_none();
+        let cap = if want_new { self.cap } else { None };
+        let enabled = |row: usize| active.is_none_or(|mask| mask[row]);
+        let push = |ids: &mut [i32], ranks: &mut [f32], row: usize, priority, id| {
+            let slots = row * width..(row + 1) * width;
+            checked_heap_push_flat(&mut ranks[slots.clone()], &mut ids[slots], priority, id);
+        };
+
+        // Preserve the original producer partition and RNG draw order. Local
+        // reverse pushes must still be interleaved with the forward pushes.
+        let remote: Vec<_> = indices.par_chunks_mut(block * width)
+            .zip(priorities.par_chunks_mut(block * width))
+            .enumerate()
+            .map(|(producer, (ids, ranks))| {
+                let start = producer * block;
+                let mut rng = FastRng::new(self.seeds[producer]);
+                let mut buckets = vec![Vec::new(); graph.n_points.div_ceil(bucket_rows)];
+                let end = (start + block).min(graph.n_points);
+                #[cfg(feature = "bench-internals")]
+                let mut local = self.weights.producer(producer, want_new, graph.n_points);
+                for i in start..end {
+                    let source_active = enabled(i);
+                    let row = i * graph.k..(i + 1) * graph.k;
+                    #[cfg(feature = "bench-internals")]
+                    let norm = if local.is_some() {
+                        let seen = if want_new { i - start } else { end - start };
+                        self.weights.normalizer(seen, graph.k, graph.n_points)
+                    } else {
+                        1.0
+                    };
+                    for (_slot, (&neighbor, &flag)) in graph.indices[row.clone()].iter().zip(&graph.flags[row]).enumerate() {
+                        if neighbor < 0 {
+                            continue;
+                        }
+                        let priority = rng.next_float();
+                        let dest = neighbor as usize;
+                        // Count every valid edge during the new scan,
+                        // including old edges skipped by this pass.
+                        #[cfg(feature = "bench-internals")]
+                        let online = local.as_mut().map(|counts| self.weights.online_pair(
+                            counts, want_new, norm, i, dest, priority, reverse_priority(priority, self.single_pass),
+                        ));
+                        if (flag != 0) != want_new {
+                            continue;
+                        }
+                        #[cfg(feature = "bench-internals")]
+                        let (priority, reverse) = online.unwrap_or_else(|| self.weights.pair(
+                            i, dest, || graph.distances[i * graph.k + _slot],
+                            priority, reverse_priority(priority, self.single_pass),
+                        ));
+                        #[cfg(not(feature = "bench-internals"))]
+                        let reverse = reverse_priority(priority, self.single_pass);
+                        // Complement before scaling. Forward and reverse offers
+                        // compete as different candidates in different heaps.
+                        let priority = self.sampling.key(dest, priority);
+                        if source_active && cap.is_none_or(|c| c.keep(i, dest)) {
+                            push(ids, ranks, i - start, priority, neighbor);
+                        }
+                        if !enabled(dest) || cap.is_some_and(|c| !c.keep(dest, i)) {
+                            continue;
+                        }
+                        let priority = self.sampling.key(i, reverse);
+                        if dest.wrapping_sub(start) < block {
+                            #[cfg(feature = "bench-internals")]
+                            self.incoming.record(dest, i);
+                            push(ids, ranks, dest - start, priority, i as i32);
+                        } else {
+                            let offsets = R::pack(i - start, dest % bucket_rows);
+                            buckets[dest / bucket_rows].push((offsets, priority));
+                        }
+                    }
+                }
+                buckets
+            })
+            .collect();
+        stats.forward_seconds += started.map_or(0.0, |time| time.elapsed().as_secs_f64());
+
+        // All local writes have finished. Repartition the destinations for
+        // cache locality, preserving producer order within every row.
+        let started = PROFILE.then(Instant::now);
+        indices.par_chunks_mut(bucket_rows * width)
+            .zip(priorities.par_chunks_mut(bucket_rows * width))
+            .enumerate()
+            .for_each(|(bucket, (ids, ranks))| {
+                for (producer, source) in remote.iter().enumerate() {
+                    let start = producer * block;
+                    for &(record, priority) in &source[bucket] {
+                        let (offset, row) = record.unpack();
+                        #[cfg(feature = "bench-internals")]
+                        self.incoming.record(bucket * bucket_rows + row, start + offset);
+                        push(ids, ranks, row, priority, (start + offset) as i32);
+                    }
+                }
+                self.sampling.packed.finish_bucket(graph, bucket * bucket_rows, ids, width, self.new_rows);
+            });
+        drop(remote);
+        stats.reverse_seconds += started.map_or(0.0, |time| time.elapsed().as_secs_f64());
     }
 }
 
@@ -1057,9 +1172,10 @@ pub(crate) mod blocked {
         max_candidates: usize,
         rng: &mut FastRng,
         workspace: &mut CandidateWorkspace,
+        single_pass: bool,
     ) -> (CandidateSets, CandidateBuildStats) {
         let rows_per_block = block_rows(max_candidates);
-        build_with_block_rows::<PROFILE, REUSE>(graph, max_candidates, rng, workspace, rows_per_block)
+        build_with_block_rows::<PROFILE, REUSE>(graph, max_candidates, rng, workspace, rows_per_block, single_pass)
     }
 
     pub(crate) fn build_with_block_rows<const PROFILE: bool, const REUSE: bool>(
@@ -1068,6 +1184,7 @@ pub(crate) mod blocked {
         rng: &mut FastRng,
         workspace: &mut CandidateWorkspace,
         rows_per_block: usize,
+        single_pass: bool,
     ) -> (CandidateSets, CandidateBuildStats) {
         let mut stats = CandidateBuildStats::default();
         let started = PROFILE.then(Instant::now);
@@ -1142,6 +1259,7 @@ pub(crate) mod blocked {
                     new_priority[..rows * mc].fill(f32::INFINITY);
                     old_priority[..rows * mc].fill(f32::INFINITY);
                     let mut push = |row: usize, candidate: i32, prio: f32, is_new: bool| {
+                        let prio = workspace.sampling.key(candidate as usize, prio);
                         let range = row * mc..(row + 1) * mc;
                         if is_new {
                             checked_heap_push_flat(&mut new_priority[range.clone()], &mut new_rows[range], prio, candidate);
@@ -1167,9 +1285,13 @@ pub(crate) mod blocked {
                             let destination = (record >> 32) as u32;
                             let source = record as u32;
                             let candidate = source & !NEW_BIT;
-                            let p = priority(seed, candidate, destination);
+                            let p = super::reverse_priority(priority(seed, candidate, destination), single_pass);
                             push(destination as usize - first_row, candidate as i32, p, source & NEW_BIT != 0);
                         }
+                    }
+                    if single_pass {
+                        block_flags.fill(0);
+                        return;
                     }
                     // Mark sampled new neighbours as old.
                     for r in 0..rows {
@@ -1233,7 +1355,7 @@ pub(crate) mod blocked {
                         a[nb as usize].insert(i as i32);
                     }
                 }
-                let (c, _) = build_with_block_rows::<false, false>(&mut graph, mc, &mut FastRng::new(1), &mut CandidateWorkspace::default(), block);
+                let (c, _) = build_with_block_rows::<false, false>(&mut graph, mc, &mut FastRng::new(1), &mut CandidateWorkspace::default(), block, false);
                 for i in 0..n {
                     for (row, expected) in [(c.get_new(i), &expected_new[i]), (c.get_old(i), &expected_old[i])] {
                         let got: Vec<i32> = row.iter().copied().filter(|&x| x >= 0).collect();
@@ -1261,7 +1383,7 @@ pub(crate) mod blocked {
                 let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
                 pool.install(|| {
                     let mut g = base.clone();
-                    let (c, _) = build_with_block_rows::<false, false>(&mut g, 10, &mut FastRng::new(5), &mut CandidateWorkspace::default(), 256);
+                    let (c, _) = build_with_block_rows::<false, false>(&mut g, 10, &mut FastRng::new(5), &mut CandidateWorkspace::default(), 256, false);
                     (c.new_indices, c.old_indices, g.flags)
                 })
             };
@@ -1280,62 +1402,38 @@ fn checked_heap_push_flat(priorities: &mut [f32], indices: &mut [i32], priority:
 }
 
 #[inline(always)]
+pub(super) fn contains_candidate<const VECTOR: bool>(indices: &[i32], index: i32) -> bool {
+    if VECTOR && indices.len() >= 16 {
+        indices.iter().fold(0u32, |found, &candidate| found | u32::from(candidate == index)) != 0
+    } else {
+        indices.contains(&index)
+    }
+}
+
+#[inline(always)]
 fn checked_heap_push_flat_with<const VECTOR: bool>(priorities: &mut [f32], indices: &mut [i32], priority: f32, index: i32) {
-    // Early exit if priority is worse than current max
-    // SAFETY: We know priorities is non-empty (max_candidates > 0)
-    if priority >= unsafe { *priorities.get_unchecked(0) } {
+    let n = priorities.len();
+    if n == 0 || priority >= priorities[0] || contains_candidate::<VECTOR>(indices, index) {
         return;
     }
 
-    // Check for duplicate (linear scan - OK since max_size is small ~30-60)
-    let n = priorities.len();
-    if VECTOR && n >= 16 {
-        if indices.iter().fold(0u32, |found, &candidate| found | u32::from(candidate == index)) != 0 {
-            return;
+    // Move the larger child up into the hole. With ties the left child
+    // wins, as in the original swap loop. Write the incoming pair once.
+    let mut pos = 0;
+    while 2 * pos + 1 < n {
+        let mut child = 2 * pos + 1;
+        if child + 1 < n && priorities[child + 1] > priorities[child] {
+            child += 1;
         }
-    } else {
-        for position in 0..n {
-            if unsafe { *indices.get_unchecked(position) } == index {
-                return;
-            }
-        }
-    }
-
-    // Insert at root and sift down using shift technique
-    unsafe {
-        *priorities.get_unchecked_mut(0) = priority;
-        *indices.get_unchecked_mut(0) = index;
-    }
-
-    let mut pos = 0usize;
-    loop {
-        let left = 2 * pos + 1;
-        let right = 2 * pos + 2;
-        let mut largest = pos;
-
-        unsafe {
-            if left < n && *priorities.get_unchecked(left) > *priorities.get_unchecked(largest) {
-                largest = left;
-            }
-            if right < n && *priorities.get_unchecked(right) > *priorities.get_unchecked(largest) {
-                largest = right;
-            }
-        }
-
-        if largest != pos {
-            unsafe {
-                let child_pri = *priorities.get_unchecked(largest);
-                let child_idx = *indices.get_unchecked(largest);
-                *priorities.get_unchecked_mut(pos) = child_pri;
-                *indices.get_unchecked_mut(pos) = child_idx;
-                *priorities.get_unchecked_mut(largest) = priority;
-                *indices.get_unchecked_mut(largest) = index;
-            }
-            pos = largest;
-        } else {
+        if priorities[child] <= priority {
             break;
         }
+        priorities[pos] = priorities[child];
+        indices[pos] = indices[child];
+        pos = child;
     }
+    priorities[pos] = priority;
+    indices[pos] = index;
 }
 
 #[cfg(test)]
@@ -1368,7 +1466,7 @@ mod tests {
                         }
                         let fresh = CandidateSets::build_from_graph(&mut fresh_graph, width, &mut fresh_rng);
                         let (reused, _) = CandidateSets::build_from_graph_reusing(
-                            &mut reused_graph, width, &mut reused_rng, &mut workspace, 0.0,
+                            &mut reused_graph, width, &mut reused_rng, &mut workspace, 0.0, false, false,
                         );
                         assert_eq!(fresh.new_indices, reused.new_indices);
                         assert_eq!(fresh.old_indices, reused.old_indices);
@@ -1382,6 +1480,37 @@ mod tests {
                     }
                 }
             });
+        }
+    }
+
+    #[test]
+    fn shifting_preserves_candidate_ties_and_holes() {
+        let mut rng = FastRng::new(149);
+        for width in [1, 2, 3, 15, 16, 30, 31, 38, 40, 60] {
+            let mut ranks = vec![f32::INFINITY; width];
+            let mut ids = vec![-1; width];
+            let mut reference = vec![(f32::INFINITY, -1); width];
+            for _ in 0..512 {
+                let rank = rng.next_index(11) as f32;
+                let id = rng.next_index(3 * width) as i32;
+                checked_heap_push_flat(&mut ranks, &mut ids, rank, id);
+                if rank < reference[0].0 && reference.iter().all(|&(_, x)| x != id) {
+                    reference[0] = (rank, id);
+                    let mut pos = 0;
+                    loop {
+                        let mut largest = pos;
+                        for child in [2 * pos + 1, 2 * pos + 2] {
+                            if child < width && reference[child].0 > reference[largest].0 {
+                                largest = child;
+                            }
+                        }
+                        if largest == pos { break; }
+                        reference.swap(pos, largest);
+                        pos = largest;
+                    }
+                }
+                assert!(ranks.iter().copied().zip(ids.iter().copied()).eq(reference.iter().copied()));
+            }
         }
     }
 
@@ -1433,7 +1562,7 @@ mod tests {
                         let mut timed_rng = FastRng::new(42);
                         let plain = CandidateSets::build_from_graph(&mut plain_graph, width, &mut plain_rng);
                         let started = Instant::now();
-                        let (timed, stats) = CandidateSets::build_from_graph_profiled(&mut timed_graph, width, &mut timed_rng, 0.0);
+                        let (timed, stats) = CandidateSets::build_from_graph_profiled(&mut CandidateWorkspace::default(), &mut timed_graph, width, &mut timed_rng, 0.0, false);
                         let elapsed = started.elapsed().as_secs_f64();
                         assert_eq!(plain.new_indices, timed.new_indices);
                         assert_eq!(plain.old_indices, timed.old_indices);
@@ -1453,6 +1582,49 @@ mod tests {
 
     #[cfg(feature = "active-candidates")]
     #[test]
+    fn reverse_offsets_preserve_boundaries_and_priority_bits() {
+        assert_eq!(std::mem::size_of::<(u32, f32)>(), 8);
+        for src in [0, MAX_PRODUCER_ROWS - 1] {
+            for dst in [0, BUCKET_ROWS - 1] {
+                let packed = u32::pack(src, dst);
+                assert_eq!(packed.unpack(), (src, dst));
+            }
+        }
+        let large = (MAX_PRODUCER_ROWS + 1, BUCKET_ROWS + 1);
+        assert_eq!(<(u32, u32)>::pack(large.0, large.1).unpack(), large);
+
+        // Misalign producer boundaries with destination buckets. Compare
+        // every priority and ID after both local and remote insertions.
+        let mut graph = hub_graph(3 * BUCKET_ROWS + 11, 17, BUCKET_ROWS);
+        for (i, flag) in graph.flags.iter_mut().enumerate() {
+            *flag = u8::from(i % 3 == 0);
+        }
+        let cap = CandidateCap::new(&graph, 7.5, 39);
+        let mask: Vec<_> = (0..graph.n_points).map(|i| i % 5 == 0).collect();
+        for active in [None, Some(mask.as_slice())] {
+            let pass = CandidatePass {
+                #[cfg(feature = "bench-internals")]
+                incoming: &super::super::exposure::Incoming::default(),
+                sampling: &super::super::degree::Sampling::default(),
+                new_rows: None,
+                #[cfg(feature = "bench-internals")]
+                weights: super::super::priority::Weights::default(),
+                graph: &graph, seeds: &[17, 44, 93], width: 9, block_size: graph.n_points.div_ceil(3),
+                cap: Some(&cap), single_pass: true,
+            };
+            let mut full = vec![-1; graph.n_points * pass.width];
+            let mut ranks = vec![f32::INFINITY; full.len()];
+            let mut compact = full.clone();
+            let mut packed_ranks = ranks.clone();
+            pass.fill::<(u32, u32), false>(&mut full, &mut ranks, active, &mut CandidateBuildStats::default());
+            pass.fill::<u32, false>(&mut compact, &mut packed_ranks, active, &mut CandidateBuildStats::default());
+            assert_eq!(full, compact);
+            assert!(ranks.iter().zip(&packed_ranks).all(|(x, y)| x.to_bits() == y.to_bits()));
+        }
+    }
+
+    #[cfg(feature = "active-candidates")]
+    #[test]
     fn active_candidates_match_default_for_active_rows() {
         for threads in [2, 4, 8] {
             rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
@@ -1466,19 +1638,27 @@ mod tests {
                             }
                         }
                     }
-                    for capped in [false, true] {
+                    for (capped, single_pass, weighted) in [
+                        (false, false, false), (true, false, false), (false, true, false), (true, true, false),
+                        (false, false, true), (false, true, true), (true, true, true),
+                    ] {
                         let cap = capped.then(|| CandidateCap::new(&initial, 0.5 * width as f64, 99));
                         let mut default_graph = initial.clone();
                         let mut active_graph = initial.clone();
                         let mut default_rng = FastRng::new(42);
                         let mut active_rng = FastRng::new(42);
                         let mut workspace = CandidateWorkspace::default();
-                        let (expected, _) = CandidateSets::build_from_graph_parallel::<false, false>(
-                            &mut default_graph, width, &mut default_rng, threads, &mut workspace, cap.as_ref(),
+                        if weighted {
+                            workspace.sampling.begin(&initial, 2);
+                        }
+                        let (mut expected, _) = CandidateSets::build_from_graph_parallel::<false, false>(
+                            &mut default_graph, width, &mut default_rng, threads, &mut workspace, cap.as_ref(), single_pass,
                         );
                         let (actual, stats) = CandidateSets::build_from_graph_parallel_active::<true, false>(
-                            &mut active_graph, width, &mut active_rng, threads, &mut workspace, cap.as_ref(),
+                            &mut active_graph, width, &mut active_rng, threads, &mut workspace, cap.as_ref(), single_pass, false,
                         );
+                        // The reference materializes every old list before filtering.
+                        workspace.sampling.packed.finish_lists(&initial, &mut expected);
                         assert_eq!(expected.new_indices, actual.new_indices);
                         assert_eq!(default_graph.flags, active_graph.flags);
                         assert_eq!(default_rng.next_u64(), active_rng.next_u64());
@@ -1596,6 +1776,80 @@ mod tests {
             }
         }
         graph
+    }
+
+    #[cfg(feature = "active-candidates")]
+    #[test]
+    fn leaf_round_omits_only_empty_work() {
+        for threads in [2, 5] {
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+                for single_pass in [false, true] {
+                    let mut graph = hub_graph(501, 15, 14);
+                    graph.indices[0] = -1;
+                    graph.flags[0] = 0;
+                    let mut reference = graph.clone();
+                    let mut reused = CandidateWorkspace::default();
+                    let mut rng = FastRng::new(77);
+                    let mut expected_rng = rng.clone();
+                    for round in 0..3 {
+                        let cap = CandidateCap::new(&graph, 15.0, 11);
+                        let (expected, _) = CandidateSets::build_from_graph_parallel_active::<true, false>(
+                            &mut reference, 12, &mut expected_rng, threads, &mut CandidateWorkspace::default(),
+                            Some(&cap), single_pass, false,
+                        );
+                        let (lists, _) = CandidateSets::build_from_graph_parallel_active::<true, true>(
+                            &mut graph, 12, &mut rng, threads, &mut reused, Some(&cap), single_pass, round == 0,
+                        );
+                        assert_eq!(lists.new_indices, expected.new_indices);
+                        assert_eq!(lists.join_pairs(), expected.join_pairs());
+                        assert_eq!(graph.flags, reference.flags);
+                        assert_eq!(rng.clone().next_u64(), expected_rng.clone().next_u64());
+                        if round == 0 {
+                            assert!(lists.old_indices.is_empty() && reused.old_priority.is_empty());
+                            assert_eq!(expected.total_old(), 0);
+                        } else {
+                            assert_eq!(lists.old_indices, expected.old_indices);
+                        }
+                        reused.recycle(lists);
+                        graph.flags[5] = 1;
+                        reference.flags[5] = 1;
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn single_pass_retires_unsampled_edges_without_deleting_neighbors() {
+        for threads in [1, 4] {
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+                let mut graph = hub_graph(513, 12, 17);
+                let initial = graph.clone();
+                let mut rng = FastRng::new(42);
+                let mut scratch = CandidateWorkspace::default();
+                // More edges per heap than the sample can hold.
+                let mut sample = |graph: &mut NeighborHeap| {
+                    let (lists, _) = CandidateSets::build_from_graph_reusing(
+                        graph, 5, &mut rng, &mut scratch, 0.0, true, false,
+                    );
+                    let count = lists.total_new();
+                    scratch.recycle(lists);
+                    count
+                };
+                assert_eq!(sample(&mut graph), 513 * 5);
+                assert_eq!(graph.indices, initial.indices);
+                assert_eq!(graph.distances, initial.distances);
+                assert!(graph.flags.iter().all(|&flag| flag == 0));
+                assert_eq!(sample(&mut graph), 0);
+
+                // Only fresh insertions can restart a join. Both orientations
+                // of a new edge must still be offered to the sampler.
+                let neighbor = (1..513).find(|&q| !graph.contains(0, q)).unwrap();
+                assert!(graph.checked_flagged_push(0, neighbor, 0.0, true));
+                assert_eq!(sample(&mut graph), 2);
+                assert_eq!(sample(&mut graph), 0);
+            });
+        }
     }
 
     #[test]

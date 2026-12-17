@@ -35,8 +35,8 @@ accuracy, and builds indexes in about the same time:
 </p>
 
 It is compiled ahead of time, with hand-tuned SIMD distance computations (AVX2
-and AVX-512, chosen at run time), so there is no waiting for code to compile. It
-supports a wide variety of distance metrics:
+and AVX-512 on x86-64, NEON on AArch64, chosen at run time), so there is no
+waiting for code to compile. It supports a wide variety of distance metrics:
 
 **Minkowski style metrics**
 
@@ -118,9 +118,22 @@ the indices of their nearest neighbors in `data`, the index can adapt to them:
 index = RINND(data, query_sample=sample_queries, query_neighbors=sample_neighbors)
 ```
 
+The data can also be a scipy sparse matrix, and an index can be saved and
+loaded with `pickle`:
+
+```python
+import pickle
+import scipy.sparse
+
+sparse_data = scipy.sparse.random(10000, 50000, density=0.001, format="csr")
+index = RINND(sparse_data, metric="cosine")
+index = pickle.loads(pickle.dumps(index))
+```
+
 You can find much more in the [documentation](docs/), including tutorials on
-distances, building k-nearest neighbor graphs, quantization and
-out-of-distribution queries, and a guide for those coming from PyNNDescent.
+distances, building k-nearest neighbor graphs, quantization,
+out-of-distribution queries, sparse data and saving indexes, and a guide for
+those coming from PyNNDescent.
 
 ## Installing
 

@@ -16,7 +16,7 @@ use rinnd_core::sparse::distance::*;
 use rinnd_core::sparse::{CsrMatrix, SparseNNDescentBuilder, SparseNNDescentIndex};
 use rinnd_core::tree::FlatTree;
 use serde::Serialize;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, PoisonError, RwLock};
 
 /// Whether `object` is a scipy sparse matrix or array (duck typed, so scipy
 /// is never imported).
@@ -245,12 +245,17 @@ impl<D: SparseDistance + Serialize> SparseIndex<D> {
         self.prepare();
         let index = self.read();
         let row = CsrMatrix::from_dense(query, 1, index.n_cols());
-        let mut workspace = self.workspace.lock().expect("query workspace mutex poisoned");
+        let mut workspace = self.workspace.lock().unwrap_or_else(PoisonError::into_inner);
         index.query_one_with_workspace(row.row(0), 0, k, epsilon, &mut workspace)
     }
 }
 
 impl<D: SparseDistance + Serialize> AnyIndex for SparseIndex<D> {
+    fn shape(&self) -> (usize, Option<usize>) {
+        let index = self.index.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        (index.n_points, Some(index.data.n_cols))
+    }
+
     fn prepare(&self) {
         if !self.is_prepared() {
             self.index.write().expect("index lock poisoned").prepare();
@@ -334,8 +339,11 @@ fn load<D: SparseDistance + Serialize + serde::de::DeserializeOwned>(
 ) -> PyResult<Box<dyn AnyIndex>> {
     let mut index: SparseNNDescentIndex<D> = reader.get()?;
     let n_points = index.n_points;
-    let graph_len = n_points * index.n_neighbors;
-    let consistent = index.data.validate().is_ok()
+    let Some(graph_len) = n_points.checked_mul(index.n_neighbors) else {
+        return Err(corrupt("sparse index shape is out of range"));
+    };
+    let consistent = n_points <= i32::MAX as usize
+        && index.data.validate().is_ok()
         && index.data.n_rows() == n_points
         && index.aux.len() == n_points
         && index.vertex_order.len() == n_points
@@ -349,6 +357,7 @@ fn load<D: SparseDistance + Serialize + serde::de::DeserializeOwned>(
                 && tree.hyperplanes.validate().is_ok()
                 && tree.hyperplanes.n_rows() == tree.children.len()
                 && tree.offsets.len() == tree.children.len()
+                && rinnd_core::tree::validate_tree_topology(&tree.children, tree.indices.len()).is_ok()
         });
     if !consistent {
         return Err(corrupt("sparse index arrays do not match its shape"));

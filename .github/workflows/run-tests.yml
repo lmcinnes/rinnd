@@ -62,7 +62,7 @@ jobs:
     - name: Install package and dependencies
       run: |-
         uv venv
-        uv pip install pytest -e ./crates/rinnd
+        uv pip install pytest scipy msgpack -e ./crates/rinnd
     - name: Run tests
       run: uv run --no-project python -m pytest tests -v --junitxml=test-results/test-results.xml
     - name: Upload test results

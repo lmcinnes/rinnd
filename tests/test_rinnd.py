@@ -1372,8 +1372,12 @@ def test_unpickling_rejects_foreign_corrupt_and_other_format_states():
 
 # ---- Sparse input ----
 
-sp = pytest.importorskip("scipy.sparse")
-scipy_distance = pytest.importorskip("scipy.spatial.distance")
+try:
+    import scipy.sparse as sp
+    import scipy.spatial.distance as scipy_distance
+except ModuleNotFoundError:  # the sparse tests need scipy; the rest do not
+    sp = scipy_distance = None
+requires_scipy = pytest.mark.skipif(sp is None, reason="needs scipy")
 
 # Each sparse metric: the data it is tested on ("real" signed values,
 # "positive" values for the distribution metrics, "binary" 0/1 values), and
@@ -1435,6 +1439,7 @@ def all_distances(index, queries, n_points):
     }
 
 
+@requires_scipy
 @pytest.mark.parametrize("metric", sorted(SPARSE_METRICS))
 def test_sparse_metrics_match_dense_index_and_scipy(metric):
     kind, scipy_name = SPARSE_METRICS[metric]
@@ -1465,6 +1470,7 @@ def test_sparse_metrics_match_dense_index_and_scipy(metric):
         )
 
 
+@requires_scipy
 def test_sparse_zero_row_conventions_match_dense():
     data = sp.csr_matrix(np.array([[0, 0, 0], [0, 0, 0], [1, 2, 0], [-1, -2, 0]], dtype=np.float32))
     index = rinnd.RINND(data, metric="cosine", n_neighbors=3, random_state=1)
@@ -1531,6 +1537,7 @@ def assert_same_sparse_results(index, other, queries):
         np.testing.assert_array_equal(got, want)
 
 
+@requires_scipy
 @pytest.mark.parametrize("metric", ["euclidean", "cosine"])
 def test_sparse_formats_and_noncanonical_input_give_identical_results(metric):
     csr = canonical_test_matrix()
@@ -1556,6 +1563,7 @@ def test_sparse_formats_and_noncanonical_input_give_identical_results(metric):
     )
 
 
+@requires_scipy
 def test_sparse_input_is_not_modified():
     csr = canonical_test_matrix()
     unsorted = equivalent_inputs(csr)[0]["unsorted"]
@@ -1581,6 +1589,7 @@ def sparse_clusters(n_points=3000, n_queries=100, n_features=2000, seed=0):
     return data[:n_points], data[n_points:]
 
 
+@requires_scipy
 @pytest.mark.parametrize("metric", ["euclidean", "cosine", "manhattan", "jaccard"])
 def test_sparse_graph_and_queries_have_high_recall(metric):
     data, queries = sparse_clusters()
@@ -1618,6 +1627,7 @@ def test_sparse_graph_and_queries_have_high_recall(metric):
     assert np.all(np.diff(distances, axis=1) >= 0)
 
 
+@requires_scipy
 def test_sparse_query_forms_and_padding():
     data, queries = sparse_clusters(n_points=500, n_queries=20, n_features=300)
     index = rinnd.RINND(data, n_neighbors=10, random_state=4)
@@ -1640,6 +1650,7 @@ def test_sparse_query_forms_and_padding():
     assert sorted(indices[0, :20]) == list(range(20))
 
 
+@requires_scipy
 def test_sparse_options_and_graph_only():
     data, queries = sparse_clusters(n_points=800, n_queries=10, n_features=300)
     graph_only = rinnd.RINND(data, n_neighbors=10, random_state=5, graph_only=True, n_jobs=1)
@@ -1658,12 +1669,14 @@ def test_sparse_options_and_graph_only():
     assert not np.array_equal(other.neighbor_graph[0], full.neighbor_graph[0])
 
 
+@requires_scipy
 def test_sparse_verbose_reports_progress(capfd):
     data, _ = sparse_clusters(n_points=300, n_queries=1, n_features=200)
     rinnd.RINND(data, n_neighbors=5, verbose=True)
     assert "sparse RP forest" in capfd.readouterr().out
 
 
+@requires_scipy
 def test_sparse_pickling_gives_identical_results():
     data, queries = sparse_clusters(n_points=600, n_queries=20, n_features=300)
     for metric in ["euclidean", "cosine", "jaccard"]:
@@ -1677,6 +1690,7 @@ def test_sparse_pickling_gives_identical_results():
     np.testing.assert_array_equal(restored.neighbor_graph[0], graph_only.neighbor_graph[0])
 
 
+@requires_scipy
 def test_sparse_indexes_keep_their_arguments():
     data, _ = sparse_clusters(n_points=600, n_queries=1, n_features=300)
     index = rinnd.RINND(data, metric="cosine", n_neighbors=8, random_state=7, leaf_size=40)
@@ -1687,6 +1701,7 @@ def test_sparse_indexes_keep_their_arguments():
     assert argument_attributes(pickle.loads(pickle.dumps(index))) == argument_attributes(index)
 
 
+@requires_scipy
 def test_sparse_pickle_corruption_is_rejected():
     data, _ = sparse_clusters(n_points=200, n_queries=1, n_features=100)
     state = pickle_state(rinnd.RINND(data, n_neighbors=5, random_state=1))
@@ -1694,6 +1709,7 @@ def test_sparse_pickle_corruption_is_rejected():
         rinnd.RINND._from_pickle(state[: len(state) // 2])
 
 
+@requires_scipy
 @pytest.mark.parametrize(
     "options, message",
     [
@@ -1708,12 +1724,14 @@ def test_sparse_pickle_corruption_is_rejected():
         (dict(metric="nonsense"), "Unknown metric"),
     ],
 )
+@requires_scipy
 def test_sparse_rejects_unsupported_metrics_and_options(options, message):
     data = canonical_test_matrix()
     with pytest.raises(ValueError, match=re.escape(message)):
         rinnd.RINND(data, **options)
 
 
+@requires_scipy
 def test_sparse_query_errors():
     data = canonical_test_matrix()
     sparse_index = rinnd.RINND(data, n_neighbors=5)
@@ -1735,6 +1753,7 @@ def test_sparse_query_errors():
         rinnd.RINND(data.toarray().astype(np.float64))
 
 
+@requires_scipy
 @pytest.mark.parametrize("sparse_input", [False, True])
 def test_max_candidates_is_used_as_given(sparse_input):
     """As in pynndescent, max_candidates above n_neighbors samples more
@@ -1749,3 +1768,161 @@ def test_max_candidates_is_used_as_given(sparse_input):
     wider = rinnd.RINND(data, max_candidates=40, **options).neighbor_graph[0]
     np.testing.assert_array_equal(default, explicit_default)
     assert not np.array_equal(default, wider)
+
+
+# ---- Robustness: corrupt pickles, query widths and degenerate inputs ----
+
+
+def _pickle_values(index):
+    """The pickle state of `index` as its header bytes and MessagePack values."""
+    msgpack = pytest.importorskip("msgpack")
+    state = index.__reduce__()[1][0]
+    unpacker = msgpack.Unpacker(raw=False, strict_map_key=False)
+    unpacker.feed(state[12:])
+    return state[:12], list(unpacker)
+
+
+def _forge(prefix, values):
+    msgpack = pytest.importorskip("msgpack")
+    return prefix + b"".join(msgpack.packb(value, use_bin_type=True) for value in values)
+
+
+def _assert_rejected(prefix, values):
+    with pytest.raises(ValueError, match="corrupt RINND pickle"):
+        rinnd.RINND._from_pickle(_forge(prefix, values))
+
+
+def _small_data(n=500, dim=16, seed=0):
+    return np.random.default_rng(seed).standard_normal((n, dim)).astype(np.float32)
+
+
+def test_forged_pickles_with_inconsistent_shapes_are_rejected():
+    data = _small_data()
+    index = rinnd.RINND(data, n_neighbors=10, random_state=1)
+    prefix, values = _pickle_values(index)
+    # the untouched values still load
+    loaded = rinnd.RINND._from_pickle(_forge(prefix, values))
+    np.testing.assert_array_equal(loaded.query(data[:3], k=5)[0], index.query(data[:3], k=5)[0])
+
+    def corrupted(edit):
+        forged = copy.deepcopy(values)
+        edit(forged[1], forged[3])
+        return forged
+
+    # header shape disagreeing with the index (queries are checked against the header)
+    for dim in (64, 1 << 22):
+        _assert_rejected(prefix, corrupted(lambda header, ix: header.update(dim=dim)))
+    _assert_rejected(prefix, corrupted(lambda header, ix: header.update(n_points=499)))
+    _assert_rejected(prefix, corrupted(lambda header, ix: header.update(mips=True)))
+    # search tree of the wrong dimension, or with truncated hyperplanes
+    _assert_rejected(prefix, corrupted(lambda header, ix: ix["search_tree"].update(dim=1)))
+    _assert_rejected(prefix, corrupted(
+        lambda header, ix: ix["search_tree"].update(hyperplanes=ix["search_tree"]["hyperplanes"][:-4])))
+
+    # a tree node pointing back at itself would make descents loop forever
+    def cycle(header, ix):
+        children = ix["search_tree"]["children"]
+        internal = next(i for i, (left, _) in enumerate(children) if left > 0)
+        children[internal][0] = internal
+    _assert_rejected(prefix, corrupted(cycle))
+
+    def leaf_out_of_range(header, ix):
+        children = ix["search_tree"]["children"]
+        leaf = next(i for i, (left, _) in enumerate(children) if left <= 0)
+        children[leaf][1] = -(len(ix["search_tree"]["indices"]) // 4 + 5)
+    _assert_rejected(prefix, corrupted(leaf_out_of_range))
+
+    # graph entries and the vertex order must refer to indexed points
+    def neighbor_out_of_range(header, ix):
+        ix["neighbor_indices"] = np.int32(500).tobytes() + ix["neighbor_indices"][4:]
+    _assert_rejected(prefix, corrupted(neighbor_out_of_range))
+
+    def duplicate_vertex(header, ix):
+        ix["vertex_order"][0] = ix["vertex_order"][1]
+    _assert_rejected(prefix, corrupted(duplicate_vertex))
+
+
+def test_forged_pickles_with_huge_sizes_are_rejected_not_aborted():
+    prefix, values = _pickle_values(rinnd.RINND(_small_data(), n_neighbors=10, random_state=1))
+    forged = copy.deepcopy(values)
+    forged[1].update(n_points=1 << 46, dim=0)
+    forged[3].update(n_points=1 << 46, dim=0, n_neighbors=0, data=b"", neighbor_indices=b"",
+                     neighbor_distances=b"", prepared=False, vertex_order=[])
+    _assert_rejected(prefix, forged)
+    forged = copy.deepcopy(values)
+    forged[1].update(n_jobs=10**6)
+    with pytest.raises(ValueError, match="n_jobs"):
+        rinnd.RINND._from_pickle(_forge(prefix, forged))
+
+
+def test_forged_mips_and_quantized_pickles_are_rejected():
+    data = _small_data()
+    prefix, values = _pickle_values(rinnd.RINND(data, metric="mips", n_neighbors=10, random_state=1))
+    forged = copy.deepcopy(values)
+    forged[1]["dim"] = forged[3]["dim"] = 1 << 22  # header and wrapper agree, the points do not
+    _assert_rejected(prefix, forged)
+
+    index = rinnd.RINND(data, n_neighbors=10, random_state=1, quantization="sq4", rerank_precision="float16")
+    prefix, values = _pickle_values(index)
+    assert rinnd.RINND._from_pickle(_forge(prefix, values)).query(data[:2], k=3)[0].shape == (2, 3)
+    for field, value in (("stride", 32), ("n_rows", 499), ("dim", 8)):
+        forged = copy.deepcopy(values)
+        forged[4]["codes"][field] = value
+        _assert_rejected(prefix, forged)
+    forged = copy.deepcopy(values)
+    forged[4]["half"]["stride"] = 16
+    _assert_rejected(prefix, forged)
+    forged = copy.deepcopy(values)
+    forged[4]["features"] = 17
+    _assert_rejected(prefix, forged)
+
+
+@pytest.mark.parametrize("widths", [
+    dict(quantized_rerank_width=5),
+    dict(quantized_candidate_width=8),
+    dict(quantized_candidate_width=40, quantized_rerank_width=5),
+])
+def test_constructor_quantized_widths_adapt_to_k(widths):
+    data = _small_data(n=2000, dim=16)
+    index = rinnd.RINND(data, n_neighbors=10, random_state=2, quantization="sq8", **widths)
+    for k in (10, 5, 12):
+        ids, distances = index.query(data[:4], k=k)
+        assert ids.shape == (4, k) and (ids >= 0).all()
+    # earlier queries leave the index usable
+    ids, distances = index.query_quantized(data[:4], k=5, candidate_width=20, rerank_width=20)
+    exact = np.linalg.norm(data[ids] - data[:4, None], axis=2)
+    np.testing.assert_allclose(distances, exact, rtol=1e-4, atol=1e-4)
+
+
+def test_quantized_cosine_constructor_widths_adapt_to_k():
+    data = _small_data(n=2000, dim=16)
+    index = rinnd.RINND(data, metric="cosine", normalize=True, cosine_distance_mode="int8",
+                        quantized_candidate_width=5, n_neighbors=10, random_state=2)
+    for k in (10, 3):
+        assert index.query(data[:4], k=k)[0].shape == (4, k)
+
+
+def test_query_quantized_rerank_width_without_candidate_width_reranks():
+    data = _small_data(n=2000, dim=32)
+    queries = _small_data(n=20, dim=32, seed=5)
+    index = rinnd.RINND(data, n_neighbors=10, random_state=3, quantization="sq8")
+    ids, distances = index.query_quantized(queries, k=5, rerank_width=5)
+    exact = np.linalg.norm(data[ids] - queries[:, None], axis=2)
+    np.testing.assert_allclose(distances, exact, rtol=1e-4, atol=1e-4)
+    explicit = index.query_quantized(queries, k=5, candidate_width=5, rerank_width=5)
+    np.testing.assert_array_equal(ids, explicit[0])
+    for widths in (dict(rerank_width=3), dict(candidate_width=10, rerank_width=3)):
+        with pytest.raises(ValueError, match="rerank_width"):
+            index.query_quantized(queries, k=5, **widths)
+
+
+@pytest.mark.parametrize("shape, options, message", [
+    ((0, 5), {}, "no rows"),
+    ((0, 5), {"graph_only": True}, "no rows"),
+    ((10, 0), {}, "no features"),
+    ((10, 4), {"n_neighbors": 0}, "n_neighbors"),
+    ((10, 4), {"n_jobs": 10**6}, "n_jobs"),
+])
+def test_degenerate_inputs_are_rejected(shape, options, message):
+    with pytest.raises(ValueError, match=message):
+        rinnd.RINND(np.zeros(shape, dtype=np.float32), **options)

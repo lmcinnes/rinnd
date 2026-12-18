@@ -10,7 +10,7 @@ use pyo3::types::{PyBytes, PyDict, PyType};
 use serde::{Deserialize, Serialize};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::num::NonZeroUsize;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, PoisonError, RwLock};
 use std::time::Instant;
 
 use rinnd_core::distance::affine::{
@@ -34,6 +34,9 @@ use rinnd_core::sparse::CsrMatrix;
 
 mod sparse;
 
+/// The most threads `n_jobs` may ask for (it also bounds unpickled values).
+const MAX_N_JOBS: isize = 4096;
+
 fn thread_pool_for_n_jobs(n_jobs: Option<isize>) -> PyResult<Option<ThreadPool>> {
     let Some(n_jobs) = n_jobs else {
         return Ok(None);
@@ -42,7 +45,12 @@ fn thread_pool_for_n_jobs(n_jobs: Option<isize>) -> PyResult<Option<ThreadPool>>
         -1 => std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1),
-        1.. => n_jobs as usize,
+        1..=MAX_N_JOBS => n_jobs as usize,
+        n if n > MAX_N_JOBS => {
+            return Err(PyValueError::new_err(format!(
+                "n_jobs must be at most {MAX_N_JOBS}"
+            )))
+        }
         _ => {
             return Err(PyValueError::new_err(
                 "n_jobs must be -1 or a positive integer",
@@ -399,6 +407,13 @@ fn default_n_trees(n_points: usize) -> usize {
 
 /// Trait for type-erased index operations.
 trait AnyIndex: Send + Sync {
+    /// The number of indexed points, and the number of features a query has
+    /// (`None` when the index cannot be queried).
+    fn shape(&self) -> (usize, Option<usize>);
+    /// Whether this is a maximum inner product search index.
+    fn is_mips(&self) -> bool {
+        false
+    }
     fn prepare(&self);
     fn is_prepared(&self) -> bool;
     fn search_enabled(&self) -> bool;
@@ -778,12 +793,9 @@ impl QuantizedI8Index {
     }
 
     #[inline]
-    fn exact_rerank_requested(k: usize, candidate_width: usize, rerank_width: usize) -> bool {
-        if candidate_width == 0 {
-            rerank_width > k
-        } else {
-            rerank_width > 0
-        }
+    fn exact_rerank_requested(_k: usize, _candidate_width: usize, rerank_width: usize) -> bool {
+        // Matches the core's width resolution: any positive rerank width reranks.
+        rerank_width > 0
     }
 
     fn ensure_rerank_available(
@@ -876,12 +888,12 @@ impl QuantizedI8Index {
         let mut quantized_query = self
             .query_scratch
             .lock()
-            .expect("quantized query mutex poisoned");
+            .unwrap_or_else(PoisonError::into_inner);
         let query_inv_norm = self.quantize_query(query, &mut quantized_query);
         let mut workspace = self
             .workspace
             .lock()
-            .expect("query workspace mutex poisoned");
+            .unwrap_or_else(PoisonError::into_inner);
         self.index.query_one_quantized_i8_with_workspace(
             query,
             &quantized_query,
@@ -900,6 +912,10 @@ impl QuantizedI8Index {
 }
 
 impl AnyIndex for QuantizedI8Index {
+    fn shape(&self) -> (usize, Option<usize>) {
+        (self.index.n_points, Some(self.index.dim))
+    }
+
     fn prepare(&self) {}
 
     fn is_prepared(&self) -> bool {
@@ -1243,7 +1259,7 @@ impl<D: Distance<f32> + Send + Sync> QuantizedSqIndex<D> {
         rerank_width: usize,
         expansion_budget: Option<NonZeroUsize>,
     ) -> (Vec<i32>, Vec<f32>) {
-        let mut scratch = self.scratch.lock().expect("quantized query mutex poisoned");
+        let mut scratch = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
         let (workspace, prepared, projected, half_query) = &mut *scratch;
         // Always set the option under the same lock as the search. No
         // budget carries over to a subsequent caller, including query().
@@ -1278,6 +1294,10 @@ impl<D: Distance<f32> + Send + Sync> QuantizedSqIndex<D> {
 }
 
 impl<D: Distance<f32> + Send + Sync> AnyIndex for QuantizedSqIndex<D> {
+    fn shape(&self) -> (usize, Option<usize>) {
+        (self.index.n_points, Some(self.index.dim))
+    }
+
     fn prepare(&self) {}
 
     fn is_prepared(&self) -> bool {
@@ -1380,7 +1400,7 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for QuantizedSqIndex<D> {
         if !matches!(self.codes.kind(), AffineKind::Mips { .. }) {
             return Err(PyValueError::new_err("requires a quantized MIPS index"));
         }
-        let mut scratch = self.scratch.lock().expect("quantized query mutex poisoned");
+        let mut scratch = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
         if !scratch.0.mips_visits(limit, batch) {
             return Err(PyValueError::new_err("expected positive limit and batch in 1..=32"));
         }
@@ -1391,7 +1411,7 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for QuantizedSqIndex<D> {
         if !matches!(self.codes.kind(), AffineKind::Mips { .. }) {
             return Err(PyValueError::new_err("requires a quantized MIPS index"));
         }
-        let mut scratch = self.scratch.lock().expect("quantized query mutex poisoned");
+        let mut scratch = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
         scratch.0.mips_bound(config).ok_or_else(|| {
             PyValueError::new_err("expected graph, norm or spread and a finite nonnegative rate")
         })
@@ -1513,6 +1533,14 @@ impl MipsIndex {
 }
 
 impl AnyIndex for MipsIndex {
+    fn shape(&self) -> (usize, Option<usize>) {
+        (self.inner.shape().0, Some(self.dim))
+    }
+
+    fn is_mips(&self) -> bool {
+        true
+    }
+
     fn prepare(&self) {
         self.inner.prepare()
     }
@@ -1656,6 +1684,10 @@ fn mips_augment(data: numpy::ndarray::ArrayView2<'_, f32>) -> (Vec<f32>, f32) {
 }
 
 impl AnyIndex for GraphOnlyIndex {
+    fn shape(&self) -> (usize, Option<usize>) {
+        (self.graph.n_points, None)
+    }
+
     fn prepare(&self) {}
 
     fn is_prepared(&self) -> bool {
@@ -1739,6 +1771,11 @@ impl<D: Distance<f32> + Send + Sync> AnyIndexWithWorkspace<D> {
 }
 
 impl<D: Distance<f32> + Send + Sync> AnyIndex for AnyIndexWithWorkspace<D> {
+    fn shape(&self) -> (usize, Option<usize>) {
+        let index = self.index.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        (index.n_points, Some(index.dim))
+    }
+
     fn prepare(&self) {
         if !self.is_prepared() {
             self.index.write().expect("index lock poisoned").prepare();
@@ -1775,7 +1812,7 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for AnyIndexWithWorkspace<D> {
         let mut workspace = self
             .workspace
             .lock()
-            .expect("query workspace mutex poisoned");
+            .unwrap_or_else(PoisonError::into_inner);
         index.query_one_with_workspace(query, k, epsilon, &mut workspace)
     }
     fn query_one_indices(&self, query: &[f32], k: usize, epsilon: f32) -> Vec<i32> {
@@ -1784,7 +1821,7 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for AnyIndexWithWorkspace<D> {
         let mut workspace = self
             .workspace
             .lock()
-            .expect("query workspace mutex poisoned");
+            .unwrap_or_else(PoisonError::into_inner);
         index.query_one_indices_with_workspace(query, k, epsilon, &mut workspace)
     }
     fn neighbor_graph(&self) -> (Vec<i32>, Vec<f32>) {
@@ -1954,6 +1991,9 @@ impl PyNNDescent {
             Some(data.extract().map_err(|error| argument_extraction_error(data.py(), "data", error))?)
         };
         let thread_pool = thread_pool_for_n_jobs(n_jobs)?;
+        if n_neighbors == 0 {
+            return Err(PyValueError::new_err("n_neighbors must be at least 1"));
+        }
 
         if quantized_candidate_width > 0 && quantized_rerank_width > quantized_candidate_width {
             return Err(PyValueError::new_err(
@@ -2070,6 +2110,9 @@ impl PyNNDescent {
             if n_points == 0 {
                 return Err(PyValueError::new_err("sparse input has no rows"));
             }
+            if dim == 0 {
+                return Err(PyValueError::new_err("sparse input has no columns"));
+            }
             args.resolve(n_points);
             let options = sparse::SparseBuild {
                 metric: parsed_metric,
@@ -2107,6 +2150,12 @@ impl PyNNDescent {
         let shape = data.shape();
         let n_points = shape[0];
         let dim = shape[1];
+        if n_points == 0 {
+            return Err(PyValueError::new_err("data has no rows"));
+        }
+        if dim == 0 {
+            return Err(PyValueError::new_err("data has no features"));
+        }
         args.resolve(n_points);
 
         // For cosine, optional pre-normalization lets query-time distance use a dot-only path.
@@ -3488,6 +3537,11 @@ fn validate_quantized_widths(
     candidate_width: usize,
     rerank_width: usize,
 ) -> PyResult<()> {
+    if rerank_width > 0 && rerank_width < k {
+        return Err(PyValueError::new_err(format!(
+            "rerank_width {rerank_width} must be zero or at least k ({k})"
+        )));
+    }
     if candidate_width == 0 {
         return Ok(());
     }
@@ -3499,11 +3553,6 @@ fn validate_quantized_widths(
     if rerank_width > candidate_width {
         return Err(PyValueError::new_err(format!(
             "rerank_width {rerank_width} must not exceed candidate_width {candidate_width}"
-        )));
-    }
-    if rerank_width > 0 && rerank_width < k {
-        return Err(PyValueError::new_err(format!(
-            "rerank_width {rerank_width} must be zero or at least k ({k})"
         )));
     }
     Ok(())
@@ -3589,7 +3638,7 @@ impl PyNNDescent {
             if self.normalize {
                 // Drop the guard before reattaching to Python. A concurrent
                 // caller must never block on it while holding the GIL.
-                let mut scratch = self.query_scratch.lock().expect("query scratch mutex poisoned");
+                let mut scratch = self.query_scratch.lock().unwrap_or_else(PoisonError::into_inner);
                 scratch.resize(qdim, 0.0);
                 scratch.copy_from_slice(values);
                 normalize_row(&mut scratch);
@@ -4063,19 +4112,10 @@ fn corrupt(what: &str) -> PyErr {
     PyValueError::new_err(format!("corrupt RINND pickle: {what}"))
 }
 
-/// Check the array sizes of an unpickled index agree with its shape.
+/// Check an unpickled index's arrays agree with its shape and each other, so
+/// that searching it stays in bounds (see `NNDescentIndex::validate`).
 fn check_index<D: Distance<f32>>(index: &NNDescentIndex<D>, data_released: bool) -> PyResult<()> {
-    let data_len = if data_released { 0 } else { index.n_points * index.dim };
-    let graph_len = index.n_points * index.n_neighbors;
-    let consistent = index.data.len() == data_len
-        && index.neighbor_indices.len() == graph_len
-        && index.neighbor_distances.len() == graph_len
-        && (!index.is_prepared() || index.search_graph.n_vertices == index.n_points);
-    if consistent {
-        Ok(())
-    } else {
-        Err(corrupt("index arrays do not match its shape"))
-    }
+    index.validate(data_released).map_err(corrupt)
 }
 
 fn load_fp32<D: Distance<f32> + Default + 'static>(
@@ -4100,6 +4140,28 @@ fn load_sq<D: Distance<f32> + Default + 'static>(
     let (n_points, initial_k) = (index.n_points, index.n_neighbors.max(1));
     let QuantizedSqLoaded { codes, projection, half, features, candidate_width, rerank_width, encode_seconds } =
         reader.get()?;
+    // Queries have `index.dim` features (mips appends one), of which the first
+    // `features` are coded, possibly after a projection.
+    codes.validate().map_err(corrupt)?;
+    if features == 0 || features > index.dim || codes.n_rows() != n_points {
+        return Err(corrupt("codes do not match the index shape"));
+    }
+    match &projection {
+        Some(projection) => {
+            projection.validate().map_err(corrupt)?;
+            if projection.dim != features || projection.n_components != codes.dim {
+                return Err(corrupt("projection does not match the codes"));
+            }
+        }
+        None if codes.dim != features => return Err(corrupt("codes do not match the index shape")),
+        None => {}
+    }
+    if let Some(half) = &half {
+        half.validate().map_err(corrupt)?;
+        if half.dim != features || half.n_rows() != n_points {
+            return Err(corrupt("float16 rows do not match the index shape"));
+        }
+    }
     Ok(Box::new(QuantizedSqIndex {
         index,
         distance,
@@ -4122,7 +4184,11 @@ fn load_index(reader: &mut StateReader<'_>) -> PyResult<Box<dyn AnyIndex>> {
     Ok(match reader.get::<StoredIndex>()? {
         StoredIndex::GraphOnly => {
             let GraphOnlyLoaded { graph, stats } = reader.get()?;
-            if graph.indices.len() != graph.n_points * graph.k || graph.distances.len() != graph.indices.len() {
+            let consistent = graph.n_points <= i32::MAX as usize
+                && graph.n_points.checked_mul(graph.k) == Some(graph.indices.len())
+                && graph.distances.len() == graph.indices.len()
+                && graph.indices.iter().all(|&i| i >= -1 && i < graph.n_points as i32);
+            if !consistent {
                 return Err(corrupt("neighbor graph arrays do not match its shape"));
             }
             Box::new(GraphOnlyIndex { graph, stats })
@@ -4150,6 +4216,9 @@ fn load_index(reader: &mut StateReader<'_>) -> PyResult<Box<dyn AnyIndex>> {
             if quantized_data.len() != index.n_points * index.dim || inv_norms.len() != index.n_points {
                 return Err(corrupt("quantized arrays do not match the index shape"));
             }
+            for tree in &quantized_trees {
+                tree.validate(index.dim, index.n_points).map_err(corrupt)?;
+            }
             let (n_points, initial_k, dim) = (index.n_points, index.n_neighbors.max(1), index.dim);
             Box::new(QuantizedI8Index {
                 index,
@@ -4171,7 +4240,12 @@ fn load_index(reader: &mut StateReader<'_>) -> PyResult<Box<dyn AnyIndex>> {
         }
         StoredIndex::Mips => {
             let MipsLoaded { dim, norm2 } = reader.get()?;
-            Box::new(MipsIndex { inner: load_index(reader)?, dim, norm2 })
+            let inner = load_index(reader)?;
+            // The wrapped index holds the points with one augmenting feature.
+            if inner.is_mips() || inner.shape().1 != dim.checked_add(1) {
+                return Err(corrupt("maximum inner product index does not match its points"));
+            }
+            Box::new(MipsIndex { inner, dim, norm2 })
         }
         StoredIndex::Sparse(distance) => sparse::load_index(reader, distance)?,
     })
@@ -4224,6 +4298,11 @@ impl PyNNDescent {
         let Header { n_points, dim, normalize, mips, n_neighbors, n_jobs, args } = reader.get()?;
         let index_data = load_index(&mut reader)?;
         reader.finish()?;
+        // Queries are checked against the header's shape, so it must be the index's.
+        let (index_points, index_dim) = index_data.shape();
+        if n_points != index_points || index_dim.is_some_and(|index_dim| index_dim != dim) || mips != index_data.is_mips() {
+            return Err(corrupt("header does not match the index"));
+        }
         let query_scratch = if index_data.search_enabled() { vec![0.0; dim] } else { Vec::new() };
         Ok(Self {
             n_points,

@@ -28,6 +28,8 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest",
+    "scipy",
+    "msgpack",
     "pynndescent",
 ]
 

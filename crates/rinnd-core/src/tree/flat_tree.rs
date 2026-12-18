@@ -48,6 +48,73 @@ pub struct QuantizedFlatTree {
     pub n_nodes: usize,
 }
 
+/// Check that flattened tree links can be followed safely: internal nodes
+/// (positive `children`) point to two later nodes, so every descent ends, and
+/// leaves (`[-start, -end]`) are ranges of the `n_leaf_indices` leaf entries.
+/// Used to validate deserialized trees.
+pub fn validate_tree_topology(children: &[[i32; 2]], n_leaf_indices: usize) -> Result<(), &'static str> {
+    for (node, &[left, right]) in children.iter().enumerate() {
+        if left > 0 {
+            let later = |child: i32| child > 0 && (child as usize) > node && (child as usize) < children.len();
+            if !later(left) || !later(right) {
+                return Err("tree internal node does not point to two later nodes");
+            }
+        } else {
+            if right > 0 {
+                return Err("tree leaf has an internal child");
+            }
+            let (start, end) = (-i64::from(left), -i64::from(right));
+            if start > end || end as u64 > n_leaf_indices as u64 {
+                return Err("tree leaf range is out of bounds");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_leaf_indices(indices: &[i32], n_points: usize) -> Result<(), &'static str> {
+    if indices.iter().all(|&index| index >= 0 && (index as usize) < n_points) {
+        Ok(())
+    } else {
+        Err("tree leaf indices are out of range")
+    }
+}
+
+impl FlatTree {
+    /// Check a (deserialized) tree over `n_points` points of `dim` features
+    /// can be searched safely.
+    pub fn validate(&self, dim: usize, n_points: usize) -> Result<(), &'static str> {
+        let n_nodes = self.children.len();
+        if self.dim != dim
+            || self.n_nodes != n_nodes
+            || self.offsets.len() != n_nodes
+            || Some(self.hyperplanes.len()) != n_nodes.checked_mul(dim)
+        {
+            return Err("tree arrays do not match its shape");
+        }
+        validate_leaf_indices(&self.indices, n_points)?;
+        validate_tree_topology(&self.children, self.indices.len())
+    }
+}
+
+impl QuantizedFlatTree {
+    /// Check a (deserialized) tree over `n_points` points of `dim` features
+    /// can be searched safely.
+    pub fn validate(&self, dim: usize, n_points: usize) -> Result<(), &'static str> {
+        let n_nodes = self.children.len();
+        if self.dim != dim
+            || self.n_nodes != n_nodes
+            || self.offsets.len() != n_nodes
+            || self.scales.len() != n_nodes
+            || Some(self.hyperplanes.len()) != n_nodes.checked_mul(dim)
+        {
+            return Err("tree arrays do not match its shape");
+        }
+        validate_leaf_indices(&self.indices, n_points)?;
+        validate_tree_topology(&self.children, self.indices.len())
+    }
+}
+
 impl QuantizedFlatTree {
     fn quantize_hyperplanes(tree: &FlatTree) -> (Vec<i8>, Vec<f32>) {
         let mut hyperplanes = Vec::with_capacity(tree.hyperplanes.len());
@@ -381,6 +448,24 @@ pub fn select_side(hyperplane: &[f32], offset: f32, point: &[f32], rng: &mut Fas
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tree_topology_validation() {
+        use super::validate_tree_topology;
+        // root with two leaves over 4 points
+        assert!(validate_tree_topology(&[[1, 2], [0, -2], [-2, -4]], 4).is_ok());
+        assert!(validate_tree_topology(&[[0, -4]], 4).is_ok()); // a single leaf
+        assert!(validate_tree_topology(&[], 0).is_ok());
+        assert!(validate_tree_topology(&[[0, -2], [-2, -4]], 4).is_ok());
+        // a child pointing back (cycle), past the end, or a mixed node
+        assert!(validate_tree_topology(&[[1, 2], [1, 2], [-2, -4]], 4).is_err());
+        assert!(validate_tree_topology(&[[1, 3], [0, -2], [-2, -4]], 4).is_err());
+        assert!(validate_tree_topology(&[[1, -2], [0, -2]], 4).is_err());
+        // leaf ranges out of bounds or reversed
+        assert!(validate_tree_topology(&[[1, 2], [0, -2], [-2, -5]], 4).is_err());
+        assert!(validate_tree_topology(&[[1, 2], [-3, -2], [-2, -4]], 4).is_err());
+        assert!(validate_tree_topology(&[[i32::MIN, i32::MIN]], 4).is_err());
+    }
+
     use super::*;
     use crate::tree::build_rp_tree;
 

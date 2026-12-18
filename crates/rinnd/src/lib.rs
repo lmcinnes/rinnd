@@ -4,8 +4,10 @@
 
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyValueError};
+use pyo3::impl_::extract_argument::argument_extraction_error;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyBytes, PyDict, PyType};
+use serde::{Deserialize, Serialize};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::num::NonZeroUsize;
 use std::sync::{Mutex, RwLock};
@@ -28,6 +30,9 @@ use rinnd_core::ProgressiveBuild;
 use rinnd_core::query_sample::{QuerySample, QuerySampleOptions};
 use rinnd_core::search::SearchWorkspace;
 use rinnd_core::tree::{FlatTree, QuantizedFlatTree};
+use rinnd_core::sparse::CsrMatrix;
+
+mod sparse;
 
 fn thread_pool_for_n_jobs(n_jobs: Option<isize>) -> PyResult<Option<ThreadPool>> {
     let Some(n_jobs) = n_jobs else {
@@ -61,121 +66,219 @@ fn install_in_pool<R: Send>(
     }
 }
 
-/// NNDescent index for approximate nearest neighbor search.
+/// Approximate nearest neighbor index built with nearest neighbor descent.
 ///
-/// This is the main class for building and querying k-NN graphs.
+/// Constructing a ``RINND`` builds an approximate k-nearest neighbor graph of
+/// ``data`` (available as :attr:`neighbor_graph`). Unless ``graph_only=True``
+/// the index can also be searched for the nearest neighbors of new points with
+/// :meth:`query`; the extra search structures are built by :meth:`prepare`,
+/// or automatically by the first query.
 ///
 /// Parameters
 /// ----------
-/// data : numpy.ndarray
-///     2D array of shape (n_samples, n_features) containing the data points.
+/// data : numpy.ndarray of float32 or scipy sparse matrix, shape (n_samples, n_features)
+///     The data to index: a float32 numpy array, or any scipy sparse matrix
+///     or array (see the notes on sparse input below). It is copied, so the
+///     array can be modified or freed afterwards.
 /// metric : str, default='euclidean'
-///     Distance metric to use. Options: 'euclidean', 'l2', 'cosine',
-///     'inner_product', 'dot', 'mips'. 'mips' (maximum inner product search)
-///     indexes each point augmented to the largest data norm and returns
-///     negative inner products as distances; it supports quantization but
-///     not quantization_dims or graph_only, and has no neighbor_graph.
-/// normalize : bool, optional
-///     With ``metric='cosine'``, whether the data (and queries) are scaled to
-///     unit length so cosine distances are computed with dot products. The
-///     distances are the same either way, but normalized builds and searches
-///     are much faster, and quantization and progressive builds require it.
-///     ``None`` (the default) normalizes cosine data; pass ``False`` to keep
-///     the unnormalized cosine path. Ignored for other metrics.
+///     The distance to use. Any key of :data:`rinnd.named_distances` is
+///     accepted, such as 'euclidean', 'manhattan', 'cosine', 'dot',
+///     'correlation', 'hamming', 'jaccard' or 'hellinger'. 'mips' gives
+///     maximum inner product search: it finds the points with the largest
+///     inner product with each query, and returns negative inner products as
+///     distances. 'mips' indexes do not support ``graph_only`` or
+///     ``quantization_dims``, and have no ``neighbor_graph``.
 /// n_neighbors : int, default=30
-///     Number of neighbors to compute.
-/// n_trees : int, default=8
-///     Number of random projection trees to build.
+///     The number of neighbors of each point in the k-nearest neighbor
+///     graph. Larger values give a more accurate graph and search index, at
+///     the cost of longer build times and slower queries.
+/// n_trees : int, optional
+///     The number of random projection trees used to initialize the graph.
+///     By default ``max(3, min(12, round(2 * log10(n_samples))))``.
 /// leaf_size : int, optional
-///     Maximum leaf size for RP trees.
+///     The largest random projection tree leaf. By default
+///     ``max(60, min(256, 5 * n_neighbors))``.
 /// max_candidates : int, optional
-///     Maximum number of candidates per iteration.
+///     The number of candidate neighbors of each point considered in an
+///     iteration of nearest neighbor descent, used as given. By default
+///     ``min(60, n_neighbors)``, as in PyNNDescent.
 /// n_iters : int, optional
-///     Number of NN-descent iterations.
+///     The maximum number of nearest neighbor descent iterations. By default
+///     ``max(5, round(log2(n_samples)))``, as in PyNNDescent.
 /// delta : float, default=0.001
-///     Convergence threshold (early stopping if fewer than delta*n*k updates).
+///     Nearest neighbor descent stops early once an iteration changes fewer
+///     than ``delta * n_neighbors * n_samples`` graph entries.
 /// random_state : int, optional
-///     Random seed for reproducibility.
-/// verbose : bool, default=False
-///     Whether to print progress information.
-/// n_jobs : int, optional
-///     Maximum number of worker threads for this index. Use -1 for all
-///     available cores. Positive values select an exact thread count. If
-///     omitted, RINND uses Rayon's global thread pool configuration.
+///     Seed for the random number generator, for reproducible results.
+/// diversify_prob : float, default=1.0
+///     Accepted for compatibility with PyNNDescent. Below 1.0 each edge that
+///     diversification would prune is kept with probability
+///     ``1 - diversify_prob``; this is not seeded by ``random_state``. Use
+///     ``diversify_alpha`` to keep more edges instead.
+/// pruning_degree_multiplier : float, default=1.5
+///     The search graph keeps at most ``pruning_degree_multiplier *
+///     n_neighbors`` edges per point. Larger values give more accurate but
+///     slower searches.
 /// diversify_alpha : float, default=1.0
-///     Search graph diversification drops an edge to a neighbour when a
-///     closer retained neighbour is nearer to it by a factor of
-///     ``diversify_alpha`` (alpha-pruning). Values above 1.0 keep more long
-///     edges, giving a denser graph that can help harder (e.g.
-///     out-of-distribution) queries.
+///     How strongly the search graph is diversified. An edge to a neighbor is
+///     dropped when a closer, already retained neighbor is nearer to it by a
+///     factor of ``diversify_alpha``. Values above 1.0 keep more long edges,
+///     giving a denser graph that can help harder (for example
+///     out-of-distribution) queries. Must be at least 1.0.
+/// verbose : bool, default=False
+///     Whether to print progress information during the build.
+/// normalize : bool, default=False
+///     With ``metric='cosine'``, normalize the data (and queries) to unit
+///     length, so that cosine distances can be computed with dot products.
+///     This is faster, and is required for quantization and progressive
+///     builds with cosine distance. Distances are unchanged, except between
+///     two all-zero vectors: 0 without normalizing (as in PyNNDescent), but 1
+///     with it. A zero vector is at distance 1 from any other vector either
+///     way.
+/// input_normalized : bool, default=False
+///     With ``metric='cosine'`` and ``normalize=True``, declare that ``data``
+///     already has unit length rows, so it is not normalized again. Queries
+///     are still normalized.
+/// graph_only : bool, default=False
+///     Build only the k-nearest neighbor graph. The data and search structures
+///     are not kept, which saves memory, but the index cannot be queried.
+/// n_jobs : int, optional
+///     The number of threads to use for this index's build, preparation and
+///     queries; -1 uses all available cores. By default RINND uses the global
+///     thread pool, whose size can be set with the ``RAYON_NUM_THREADS``
+///     environment variable.
+/// quantization : {None, 'sq8', 'sq4'}, optional
+///     Search with compact 8-bit ('sq8') or 4-bit ('sq4') codes of the data
+///     instead of the full float32 vectors, then rerank the best candidates
+///     with exact distances. Quantized searches are usually much faster.
+///     Supported with euclidean metrics, 'mips', and 'cosine' with
+///     ``normalize=True``. See :meth:`query_quantized` for the search widths.
+/// quantization_dims : int or float, optional
+///     With ``quantization``, code a PCA projection of the data rather than
+///     every feature: an integer gives the number of components, a float in
+///     (0, 1) the fraction of variance to keep. Reranking still uses every
+///     feature.
+/// rerank_precision : {'float32', 'float16'}, default='float32'
+///     With ``quantization``, the precision of the copy of the data used to
+///     rerank candidates. 'float16' halves the memory reranking reads.
+/// quantization_clip : float, optional
+///     With ``quantization``, each feature's codes span its
+///     ``quantization_clip`` to ``1 - quantization_clip`` quantiles. Must be
+///     in [0, 0.5). By default 0.003 for 'sq4' and 0 (the full range) for
+///     'sq8'.
+/// query_sample : numpy.ndarray of float32, shape (n_sample_queries, n_features), optional
+///     A sample of the queries the index will be searched with. When queries
+///     are distributed differently from the data, the search index adapts to
+///     the sample. Requires ``query_neighbors``.
+/// query_neighbors : numpy.ndarray of int32, shape (n_sample_queries, n_query_neighbors), optional
+///     For each query in ``query_sample``, the indices (into ``data``) of its
+///     nearest neighbors, nearest first.
 /// progressive_build : {'auto', 'sq8', 'sq4', True, False}, optional
-///     Whether the RP-tree leaf join and the first NN-descent iterations run
-///     on affine codes (8-bit by default, packed 4-bit for 'sq4'),
-///     with wider heaps, before every candidate is re-scored exactly and
-///     NN-descent finishes with float32 distances. ``None`` or 'auto' uses
-///     SQ8 for Euclidean metrics and normalized cosine at all dimensions.
-///     MIPS uses SQ8 from 512 dimensions including the extra coordinate.
-///     True or 'sq8' forces SQ8 on supported metrics. 'sq4' is opt-in
-///     and independent of the search-time quantization setting.
-/// single_pass_candidates : bool, default=False
-///     Sample each new edge for one iteration, favoring reverse candidates.
-///     Below 512 features both progressive modes switch to float after at
-///     most two iterations. SQ8 halves the candidate limit for refinement.
-///     SQ4 seeds it with the three closest rescored edges. Experimental,
-///     may change recall.
-/// adaptive_handoff : bool, optional
-///     With SQ4 or SQ8 on short vectors, sample
-///     once for two rounds, then adapt the handoff and exact refinement.
-///     Default for graph-only SQ8 below 512 dimensions with at least
-///     three iterations. Set False to disable automatic sampling.
-/// initial_single_pass_rounds : int, optional
-///     Give each new edge one sampling round for this many
-///     initial iterations, then resume retries. Preserves the standard SQ8
-///     precision schedule. Short SQ4 builds refresh three rescored edges.
-///     Defaults to two for graph-only SQ4 below 512 dimensions with at
-///     least three iterations. Set zero to disable automatic sampling.
-///     Searchable indexes use ordinary retries unless opted in.
-/// degree_weighting : bool, default=False
-///     Favor less frequent candidates throughout construction and filter
-///     overlapping old candidates in rounds two and three. This can improve
-///     graph recall at the cost of additional sampling work.
-/// candidate_cap_multiplier : float, default=1.5
-///     Limit the expected number of new lists containing a point to this
-///     multiple of max_candidates. Zero disables frequency capping.
+///     Whether the early phases of the build use compact codes of the data
+///     (8-bit, or packed 4-bit for 'sq4') before every neighbor is re-scored
+///     with exact distances. This speeds up builds with little effect on
+///     accuracy. ``None`` or 'auto' uses 8-bit codes for euclidean metrics
+///     and 'cosine' with ``normalize=True`` at any dimension, and for 'mips'
+///     from 512 features (counting its extra coordinate) up. ``True`` or
+///     'sq8' forces 8-bit codes on those metrics; 'sq4' is experimental.
+///     ``False`` uses float32 distances throughout. No build is progressive
+///     above 65,793 features. This is independent of ``quantization``.
 /// vertex_order : {'tree', 'rcm'}, default='tree'
 ///     How the search index numbers (and lays out) the points: in the leaf
-///     order of the first search tree, or by reverse Cuthill-McKee on the
-///     search graph, which places graph neighbours close together in memory.
+///     order of the search tree, or by reverse Cuthill-McKee on the search
+///     graph, which places graph neighbors close together in memory.
 /// search_tree_leaf_size : int, optional
-///     Leaf size of the search tree (default 48): the number of points a
-///     search starts from. ``prepare()`` builds the tree from the k-NN graph,
-///     splitting each node between two of its highest in-degree points
-///     ("hubs"), as pynndescent does; it also sets the 'tree' vertex order. A
-///     query sample's tree (``query_sample``) replaces it for searches.
-/// mips_entry_points : int, default=0
-///     For SQ4 or SQ8 MIPS search, score this many peripheral data points
-///     in addition to the hub tree leaf. The best point per four starts
-///     another route in the same beam. Zero keeps tree-only seeding.
-/// query_aware_sq4 : bool, default=False
-///     Fit SQ4 rounding to query_sample for metric="mips". The 8 to 512
-///     feature case uses eight directions, other widths use the mean.
-///     Supply query_neighbors as well to adapt the graph and search tree.
+///     The number of points in each leaf of the search tree, from which a
+///     search starts (default 48). :meth:`prepare` builds the tree from the
+///     k-nearest neighbor graph.
 /// search_tree_leaf_budget : int, default=1
-///     Search tree leaves visited to start a search.
+///     The number of search tree leaves visited to start a search.
+/// mips_entry_points : int, default=0
+///     For quantized ``metric='mips'`` searches, also start each search from
+///     the best of this many points on the periphery of the data, in
+///     addition to the search tree leaf. 0 starts from the tree alone.
+/// query_aware_sq4 : bool, default=False
+///     With ``metric='mips'`` and ``quantization='sq4'``, fit the rounding of
+///     the 4-bit codes to ``query_sample``. Supply ``query_neighbors`` as
+///     well to also adapt the search graph and tree to the sample.
+///
+/// Other Parameters
+/// ----------------
+/// single_pass_candidates : bool, default=False
+///     Sample each new edge for one iteration only, favoring reverse
+///     candidates. Below 512 features both progressive modes then switch to
+///     float32 after at most two iterations. Experimental; may change recall.
+/// adaptive_handoff : bool, optional
+///     In a progressive build of data with fewer than 512 features, sample
+///     each new edge once for two rounds, then adapt the switch to float32
+///     and the exact refinement. The default for ``graph_only`` 8-bit
+///     builds below 512 features with at least three iterations; ``False``
+///     disables it.
+/// initial_single_pass_rounds : int, optional
+///     Give each new edge one sampling round for this many initial
+///     iterations, then resume retries. By default 2 for ``graph_only``
+///     'sq4' progressive builds below 512 features with at least three
+///     iterations, and 0 otherwise; 0 disables it. Not with
+///     ``single_pass_candidates``.
+/// degree_weighting : bool, default=False
+///     Favor candidates with fewer sampled incoming edges throughout the
+///     build, and filter overlapping old candidates in rounds two and three.
+///     This can improve graph recall at the cost of more sampling work.
+/// candidate_cap_multiplier : float, default=1.5
+///     Limit the expected number of new candidate lists containing a point
+///     to this multiple of ``max_candidates``. 0 disables the cap.
 ///
 /// Attributes
 /// ----------
-/// neighbor_graph : tuple of (indices, distances)
-///     The k-NN graph as a tuple of 2D arrays.
+/// dim : int
+///     The number of features of the indexed data.
+///
+/// Notes
+/// -----
+/// Every parameter except ``data``, ``query_sample`` and ``query_neighbors``
+/// is also a read-only attribute holding the value given, as in PyNNDescent:
+/// ``n_trees`` and ``n_iters`` hold the values the build used when they were
+/// left as None, and ``pruning_degree_multiplier`` is also available as
+/// ``prune_degree_multiplier``. Pickles keep them.
+///
+/// **Sparse input.** ``data`` may be any scipy sparse matrix or array (CSR,
+/// CSC, COO, ...; scipy itself is not required for dense input). It is
+/// converted to CSR with float32 values, sorted column indices, duplicate
+/// entries summed and zeros dropped; the caller's object is not modified.
+/// Distances are those of the dense index on the densified data, with the
+/// same conventions: binary metrics count any nonzero value as set, 'cosine'
+/// is 0 between two all-zero rows and 1 between an all-zero row and any
+/// other, and negatively correlated rows have cosine distance 1 (scipy
+/// reports up to 2). 'russellrao' is ``(n_features - n_shared) / n_features``
+/// for all rows, as for dense data; PyNNDescent's sparse version instead
+/// returns 0 for two rows with the same nonzero columns.
+///
+/// Sparse input supports the metrics 'euclidean'/'l2', 'sqeuclidean',
+/// 'manhattan', 'chebyshev', 'canberra', 'braycurtis', 'cosine',
+/// 'correlation', 'inner_product', 'hellinger', 'jensen-shannon',
+/// 'symmetric-kl', 'hamming', 'jaccard', 'matching', 'dice', 'kulsinski',
+/// 'rogerstanimoto', 'russellrao', 'sokalmichener', 'sokalsneath' and
+/// 'yule' (other metrics raise ``ValueError``), and the options
+/// ``n_neighbors``, ``n_trees``, ``leaf_size``, ``max_candidates``,
+/// ``n_iters``, ``delta``, ``random_state``, ``verbose``, ``n_jobs``,
+/// ``graph_only``, ``diversify_prob``, ``diversify_alpha``,
+/// ``pruning_degree_multiplier``, ``vertex_order``, ``search_tree_leaf_size``
+/// and ``search_tree_leaf_budget``. Quantization, normalization, query
+/// samples, progressive builds and breadth-first tree builds raise
+/// ``ValueError``. As in PyNNDescent, searches start from a hub search tree
+/// and expand while candidates are within ``(1 + epsilon)`` times the
+/// current k-th distance. ``export_search_tree`` raises ``ValueError``. A
+/// sparse index takes sparse or dense queries (dense ones are converted); a
+/// dense index raises ``TypeError`` for sparse queries.
 ///
 /// Examples
 /// --------
-/// >>> from rinnd import RINND
 /// >>> import numpy as np
+/// >>> from rinnd import RINND
 /// >>> data = np.random.randn(1000, 128).astype(np.float32)
 /// >>> index = RINND(data, n_neighbors=15)
 /// >>> indices, distances = index.query(data[:10], k=5)
-#[pyclass(name = "RINND")]
+#[pyclass(name = "RINND", module = "rinnd")]
 pub struct PyNNDescent {
     n_points: usize,
     dim: usize,
@@ -191,6 +294,110 @@ pub struct PyNNDescent {
     query_scratch: Mutex<Vec<f32>>,
     /// Optional per-index pool for explicit Python thread limits.
     thread_pool: Option<ThreadPool>,
+    /// The `n_jobs` the pool was made for, kept for pickling.
+    n_jobs: Option<isize>,
+    /// The other constructor arguments, exposed as attributes.
+    args: ConstructorArgs,
+}
+
+/// The constructor arguments an index keeps as read-only attributes and in
+/// its pickles, as pynndescent's `NNDescent` keeps its own: each as given,
+/// except `n_trees` and `n_iters`, which [`Self::resolve`] sets to the values
+/// the build uses before the index is made.
+/// `n_neighbors` and `n_jobs` are fields of the index itself; the arrays
+/// (`data`, `query_sample`, `query_neighbors`) are not kept.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ConstructorArgs {
+    metric: String,
+    n_trees: Option<usize>,
+    search_tree_leaf_budget: usize,
+    leaf_size: Option<usize>,
+    max_candidates: Option<usize>,
+    n_iters: Option<usize>,
+    delta: f64,
+    random_state: Option<u64>,
+    diversify_prob: f64,
+    /// pynndescent's attribute name for `pruning_degree_multiplier`.
+    prune_degree_multiplier: f64,
+    verbose: bool,
+    normalize: bool,
+    cosine_distance_mode: String,
+    quantized_candidate_width: usize,
+    quantized_rerank_width: usize,
+    tree_quantization: String,
+    retain_fp32_data: Option<bool>,
+    input_normalized: bool,
+    graph_only: bool,
+    tree_build_strategy: String,
+    tree_batch_width: usize,
+    quantization: Option<String>,
+    quantization_dims: Option<QuantizationDims>,
+    rerank_precision: String,
+    quantization_clip: Option<f64>,
+    /// In the order given.
+    query_sample_options: Option<Vec<(String, usize)>>,
+    diversify_alpha: f64,
+    vertex_order: String,
+    progressive_build: Option<ProgressiveBuildArg>,
+    search_tree_leaf_size: Option<usize>,
+    single_pass_candidates: bool,
+    candidate_cap_multiplier: f64,
+    initial_single_pass_rounds: Option<usize>,
+    adaptive_handoff: Option<bool>,
+    mips_entry_points: usize,
+    degree_weighting: bool,
+    query_aware_sq4: bool,
+}
+
+impl ConstructorArgs {
+    /// Fill in the `n_trees` and `n_iters` a build of `n_points` points uses
+    /// when they were not given.
+    fn resolve(&mut self, n_points: usize) {
+        self.n_trees.get_or_insert_with(|| default_n_trees(n_points));
+        self.n_iters.get_or_insert_with(|| NNDescentBuilder::default_n_iters(n_points));
+    }
+}
+
+/// `quantization_dims` as the constructor reads it: a whole number of
+/// dimensions, or a fraction of variance in (0, 1).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+enum QuantizationDims {
+    Count(usize),
+    Fraction(f64),
+}
+
+impl QuantizationDims {
+    fn new(value: f64) -> Self {
+        if value >= 1.0 && value.fract() == 0.0 && value <= usize::MAX as f64 {
+            Self::Count(value as usize)
+        } else {
+            Self::Fraction(value)
+        }
+    }
+}
+
+/// `progressive_build` as given: a flag or a name.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum ProgressiveBuildArg {
+    Flag(bool),
+    Name(String),
+}
+
+impl ProgressiveBuildArg {
+    /// `None` for a value the constructor rejects, which is never kept.
+    fn new(value: &Bound<'_, PyAny>) -> Option<Self> {
+        if let Ok(flag) = value.extract::<bool>() {
+            Some(Self::Flag(flag))
+        } else {
+            value.extract::<String>().ok().map(Self::Name)
+        }
+    }
+}
+
+/// The number of random projection trees a build of `n_points` points uses
+/// when none is given: `max(3, min(12, round(2 * log10(n))))`, as in pynndescent.
+fn default_n_trees(n_points: usize) -> usize {
+    ((2.0 * (n_points as f64).log10()).round() as usize).clamp(3, 12)
 }
 
 /// Trait for type-erased index operations.
@@ -221,8 +428,21 @@ trait AnyIndex: Send + Sync {
         _expansion_budget: Option<NonZeroUsize>,
     ) -> PyResult<(Vec<i32>, Vec<f32>)> {
         Err(PyValueError::new_err(
-            "query-time quantized widths require a quantized cosine_distance_mode or SQ4/SQ8 index",
+            "query-time quantized widths require an index built with quantization='sq8' or 'sq4'",
         ))
+    }
+    /// Whether this index was built from sparse data and takes sparse queries.
+    fn is_sparse(&self) -> bool {
+        false
+    }
+    /// Query rows of sparse data; only indexes built from sparse data can.
+    fn query_sparse(
+        &self,
+        _queries: &CsrMatrix,
+        _k: usize,
+        _epsilon: f32,
+    ) -> PyResult<(Vec<i32>, Vec<f32>)> {
+        Err(sparse::dense_index_error())
     }
     fn query_one(&self, query: &[f32], k: usize, epsilon: f32) -> (Vec<i32>, Vec<f32>);
     fn query_one_indices(&self, query: &[f32], k: usize, epsilon: f32) -> Vec<i32>;
@@ -236,7 +456,7 @@ trait AnyIndex: Send + Sync {
         _expansion_budget: Option<NonZeroUsize>,
     ) -> PyResult<(Vec<i32>, Vec<f32>)> {
         Err(PyValueError::new_err(
-            "query-time quantized widths require a quantized cosine_distance_mode or SQ4/SQ8 index",
+            "query-time quantized widths require an index built with quantization='sq8' or 'sq4'",
         ))
     }
     fn query_one_quantized_indices(
@@ -277,11 +497,131 @@ trait AnyIndex: Send + Sync {
     fn released_fp32_data_bytes(&self) -> usize {
         0
     }
+    /// Append this index's pickle state (see `load_index`).
+    fn save_state(&self, out: &mut Vec<u8>) -> PyResult<()>;
+}
+
+/// A distance correction: maps the distance an index searches by to the
+/// distance it reports.
+type Correction = Option<fn(f32) -> f32>;
+
+fn sqrt_correction(distance: f32) -> f32 {
+    distance.sqrt()
+}
+
+/// The concrete distance (and correction) an index searches by. Pickles store
+/// it by variant position: append new variants, never reorder them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum DistanceKind {
+    /// Squared euclidean distance, reported after a square root.
+    Euclidean,
+    SquaredEuclidean,
+    Manhattan,
+    Chebyshev,
+    Canberra,
+    BrayCurtis,
+    DirectNormalizedCosine,
+    AlternativeDot,
+    AlternativeCosine,
+    AlternativeInnerProduct,
+    Correlation,
+    TrueAngular,
+    TSSS,
+    Hamming,
+    Jaccard,
+    Dice,
+    Matching,
+    Kulsinski,
+    RogersTanimoto,
+    RussellRao,
+    SokalMichener,
+    SokalSneath,
+    Yule,
+    Hellinger,
+    JensenShannon,
+    SymmetricKL,
+}
+
+impl DistanceKind {
+    /// The distance a full-precision index of `metric` searches by.
+    fn for_metric(metric: Metric, normalize_cosine: bool, direct_cosine: bool) -> Self {
+        match metric {
+            Metric::Euclidean | Metric::L2 => Self::Euclidean,
+            Metric::SquaredEuclidean => Self::SquaredEuclidean,
+            Metric::Manhattan => Self::Manhattan,
+            Metric::Chebyshev => Self::Chebyshev,
+            Metric::Canberra => Self::Canberra,
+            Metric::BrayCurtis => Self::BrayCurtis,
+            Metric::Cosine if normalize_cosine && direct_cosine => Self::DirectNormalizedCosine,
+            Metric::Cosine if normalize_cosine => Self::AlternativeDot,
+            Metric::Cosine => Self::AlternativeCosine,
+            Metric::Dot => Self::AlternativeDot,
+            Metric::InnerProduct => Self::AlternativeInnerProduct,
+            Metric::Correlation => Self::Correlation,
+            Metric::TrueAngular => Self::TrueAngular,
+            Metric::TSSS => Self::TSSS,
+            Metric::Hamming => Self::Hamming,
+            Metric::Jaccard => Self::Jaccard,
+            Metric::Dice => Self::Dice,
+            Metric::Matching => Self::Matching,
+            Metric::Kulsinski => Self::Kulsinski,
+            Metric::RogersTanimoto => Self::RogersTanimoto,
+            Metric::RussellRao => Self::RussellRao,
+            Metric::SokalMichener => Self::SokalMichener,
+            Metric::SokalSneath => Self::SokalSneath,
+            Metric::Yule => Self::Yule,
+            Metric::Hellinger => Self::Hellinger,
+            Metric::JensenShannon => Self::JensenShannon,
+            Metric::SymmetricKL => Self::SymmetricKL,
+        }
+    }
+}
+
+/// Call the generic function `$func::<D>(args..., correction)` with the
+/// concrete distance type `D` and correction of a [`DistanceKind`]. This is
+/// the one table from kinds to types, shared by building and unpickling.
+macro_rules! dispatch_distance {
+    ($distance:expr, $func:ident($($arg:expr),* $(,)?)) => {{
+        let sqrt: Correction = Some(sqrt_correction);
+        let cosine: Correction = Some(correct_alternative_cosine);
+        let inner_product: Correction = Some(correct_alternative_inner_product);
+        match $distance {
+            DistanceKind::Euclidean => $func::<SquaredEuclidean>($($arg,)* sqrt),
+            DistanceKind::SquaredEuclidean => $func::<SquaredEuclidean>($($arg,)* None),
+            DistanceKind::Manhattan => $func::<Manhattan>($($arg,)* None),
+            DistanceKind::Chebyshev => $func::<Chebyshev>($($arg,)* None),
+            DistanceKind::Canberra => $func::<Canberra>($($arg,)* None),
+            DistanceKind::BrayCurtis => $func::<BrayCurtis>($($arg,)* None),
+            DistanceKind::DirectNormalizedCosine => $func::<DirectNormalizedCosine>($($arg,)* None),
+            DistanceKind::AlternativeDot => $func::<AlternativeDot>($($arg,)* cosine),
+            DistanceKind::AlternativeCosine => $func::<AlternativeCosine>($($arg,)* cosine),
+            DistanceKind::AlternativeInnerProduct => {
+                $func::<AlternativeInnerProduct>($($arg,)* inner_product)
+            }
+            DistanceKind::Correlation => $func::<Correlation>($($arg,)* None),
+            DistanceKind::TrueAngular => $func::<TrueAngular>($($arg,)* None),
+            DistanceKind::TSSS => $func::<TSSS>($($arg,)* None),
+            DistanceKind::Hamming => $func::<Hamming>($($arg,)* None),
+            DistanceKind::Jaccard => $func::<Jaccard>($($arg,)* None),
+            DistanceKind::Dice => $func::<Dice>($($arg,)* None),
+            DistanceKind::Matching => $func::<Matching>($($arg,)* None),
+            DistanceKind::Kulsinski => $func::<Kulsinski>($($arg,)* None),
+            DistanceKind::RogersTanimoto => $func::<RogersTanimoto>($($arg,)* None),
+            DistanceKind::RussellRao => $func::<RussellRao>($($arg,)* None),
+            DistanceKind::SokalMichener => $func::<SokalMichener>($($arg,)* None),
+            DistanceKind::SokalSneath => $func::<SokalSneath>($($arg,)* None),
+            DistanceKind::Yule => $func::<Yule>($($arg,)* None),
+            DistanceKind::Hellinger => $func::<Hellinger>($($arg,)* None),
+            DistanceKind::JensenShannon => $func::<JensenShannon>($($arg,)* None),
+            DistanceKind::SymmetricKL => $func::<SymmetricKL>($($arg,)* None),
+        }
+    }};
 }
 
 struct AnyIndexWithWorkspace<D: Distance<f32> + Send + Sync> {
     index: RwLock<NNDescentIndex<D>>,
     workspace: Mutex<SearchWorkspace>,
+    distance: DistanceKind,
 }
 
 struct GraphOnlyIndex {
@@ -316,7 +656,7 @@ struct QuantizedI8Index {
     encode_seconds: f64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 enum QuantizedI8Encoding {
     PerVectorCosine,
     GlobalSymmetric,
@@ -732,6 +1072,28 @@ impl AnyIndex for QuantizedI8Index {
     fn released_fp32_data_bytes(&self) -> usize {
         self.released_fp32_data_bytes
     }
+
+    fn save_state(&self, out: &mut Vec<u8>) -> PyResult<()> {
+        put(out, &StoredIndex::QuantizedI8)?;
+        put(out, &self.index)?;
+        put(
+            out,
+            &QuantizedI8Saved {
+                quantized_data: &self.quantized_data,
+                inv_norms: &self.inv_norms,
+                candidate_width: &self.candidate_width,
+                rerank_width: &self.rerank_width,
+                encoding: &self.encoding,
+                global_multiplier: &self.global_multiplier,
+                global_dequant_scale: &self.global_dequant_scale,
+                quantized_trees: &self.quantized_trees,
+                released_fp32_tree_bytes: &self.released_fp32_tree_bytes,
+                released_fp32_data_bytes: &self.released_fp32_data_bytes,
+                exact_rerank_available: &self.exact_rerank_available,
+                encode_seconds: &self.encode_seconds,
+            },
+        )
+    }
 }
 
 /// Sample queries and their nearest data points (`query_sample=...`), owned.
@@ -799,6 +1161,7 @@ impl SqScratch {
 
 struct QuantizedSqIndex<D: Distance<f32> + Send + Sync> {
     index: NNDescentIndex<D>,
+    distance: DistanceKind,
     codes: AffineCodes,
     /// When set, the codes are of the data projected onto its top principal
     /// axes (`quantization_dims`); reranking still uses every feature.
@@ -819,6 +1182,7 @@ struct QuantizedSqIndex<D: Distance<f32> + Send + Sync> {
 impl<D: Distance<f32> + Send + Sync> QuantizedSqIndex<D> {
     fn new(
         index: NNDescentIndex<D>,
+        distance: DistanceKind,
         kind: AffineKind,
         options: SqOptions,
         candidate_width: usize,
@@ -881,6 +1245,7 @@ impl<D: Distance<f32> + Send + Sync> QuantizedSqIndex<D> {
         let initial_k = index.n_neighbors.max(1);
         Ok(Self {
             index,
+            distance,
             codes,
             projection,
             half,
@@ -1167,6 +1532,23 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for QuantizedSqIndex<D> {
             self.encode_seconds,
         )
     }
+
+    fn save_state(&self, out: &mut Vec<u8>) -> PyResult<()> {
+        put(out, &StoredIndex::QuantizedSq(self.distance))?;
+        put(out, &self.index)?;
+        put(
+            out,
+            &QuantizedSqSaved {
+                codes: &self.codes,
+                projection: &self.projection,
+                half: &self.half,
+                features: &self.features,
+                candidate_width: &self.candidate_width,
+                rerank_width: &self.rerank_width,
+                encode_seconds: &self.encode_seconds,
+            },
+        )
+    }
 }
 
 /// `metric="mips"`: the wrapped index searches points augmented with
@@ -1323,6 +1705,11 @@ impl AnyIndex for MipsIndex {
     fn mips_bound(&self, config: Option<(&str, f32)>) -> PyResult<(usize, usize, bool)> {
         self.inner.mips_bound(config)
     }
+    fn save_state(&self, out: &mut Vec<u8>) -> PyResult<()> {
+        put(out, &StoredIndex::Mips)?;
+        put(out, &MipsSaved { dim: &self.dim, norm2: &self.norm2 })?;
+        self.inner.save_state(out)
+    }
 }
 
 /// Points augmented for [`MipsIndex`], and the squared norm they all have.
@@ -1408,10 +1795,19 @@ impl AnyIndex for GraphOnlyIndex {
             0.0,
         )
     }
+
+    fn save_state(&self, out: &mut Vec<u8>) -> PyResult<()> {
+        put(out, &StoredIndex::GraphOnly)?;
+        put(out, &GraphOnlySaved { graph: &self.graph, stats: &self.stats })
+    }
 }
 
 impl<D: Distance<f32> + Send + Sync> AnyIndexWithWorkspace<D> {
-    fn new(mut index: NNDescentIndex<D>, min_distance_override: Option<f32>) -> Self {
+    fn new(
+        mut index: NNDescentIndex<D>,
+        distance: DistanceKind,
+        min_distance_override: Option<f32>,
+    ) -> Self {
         if let Some(v) = min_distance_override {
             index.min_distance = v;
         }
@@ -1419,6 +1815,7 @@ impl<D: Distance<f32> + Send + Sync> AnyIndexWithWorkspace<D> {
         Self {
             workspace: Mutex::new(SearchWorkspace::new(index.n_points, initial_k)),
             index: RwLock::new(index),
+            distance,
         }
     }
 }
@@ -1514,14 +1911,19 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for AnyIndexWithWorkspace<D> {
             0.0,
         )
     }
+
+    fn save_state(&self, out: &mut Vec<u8>) -> PyResult<()> {
+        put(out, &StoredIndex::Fp32(self.distance))?;
+        put(out, &*self.index.read().expect("index lock poisoned"))
+    }
 }
 
 #[pymethods]
 impl PyNNDescent {
     #[new]
-    #[pyo3(signature = (data, metric="euclidean", n_neighbors=30, n_trees=None, search_tree_leaf_budget=1, leaf_size=None, max_candidates=None, n_iters=None, delta=0.001, random_state=None, diversify_prob=1.0, pruning_degree_multiplier=1.5, verbose=false, normalize=None, cosine_distance_mode="log", quantized_candidate_width=0, quantized_rerank_width=0, tree_quantization="none", retain_fp32_data=None, input_normalized=false, graph_only=false, tree_build_strategy="auto", tree_batch_width=6, n_jobs=None, quantization=None, quantization_dims=None, rerank_precision="float32", quantization_clip=None, query_sample=None, query_neighbors=None, query_sample_options=None, diversify_alpha=1.0, vertex_order="tree", progressive_build=None, search_tree_leaf_size=None, single_pass_candidates=false, candidate_cap_multiplier=1.5, initial_single_pass_rounds=None, adaptive_handoff=None, mips_entry_points=0, degree_weighting=false, query_aware_sq4=false))]
+    #[pyo3(signature = (data, metric="euclidean", n_neighbors=30, n_trees=None, search_tree_leaf_budget=1, leaf_size=None, max_candidates=None, n_iters=None, delta=0.001, random_state=None, diversify_prob=1.0, pruning_degree_multiplier=1.5, verbose=false, normalize=false, cosine_distance_mode="log", quantized_candidate_width=0, quantized_rerank_width=0, tree_quantization="none", retain_fp32_data=None, input_normalized=false, graph_only=false, tree_build_strategy="auto", tree_batch_width=6, n_jobs=None, quantization=None, quantization_dims=None, rerank_precision="float32", quantization_clip=None, query_sample=None, query_neighbors=None, query_sample_options=None, diversify_alpha=1.0, vertex_order="tree", progressive_build=None, search_tree_leaf_size=None, single_pass_candidates=false, candidate_cap_multiplier=1.5, initial_single_pass_rounds=None, adaptive_handoff=None, mips_entry_points=0, degree_weighting=false, query_aware_sq4=false))]
     fn new(
-        data: PyReadonlyArray2<f32>,
+        data: &Bound<'_, PyAny>,
         metric: &str,
         n_neighbors: usize,
         n_trees: Option<usize>,
@@ -1529,12 +1931,12 @@ impl PyNNDescent {
         leaf_size: Option<usize>,
         max_candidates: Option<usize>,
         n_iters: Option<usize>,
-        delta: f32,
+        delta: f64,
         random_state: Option<u64>,
-        diversify_prob: f32,
-        pruning_degree_multiplier: f32,
+        diversify_prob: f64,
+        pruning_degree_multiplier: f64,
         verbose: bool,
-        normalize: Option<bool>,
+        normalize: bool,
         cosine_distance_mode: &str,
         quantized_candidate_width: usize,
         quantized_rerank_width: usize,
@@ -1552,18 +1954,68 @@ impl PyNNDescent {
         query_sample: Option<PyReadonlyArray2<f32>>,
         query_neighbors: Option<PyReadonlyArray2<i32>>,
         query_sample_options: Option<&Bound<'_, PyDict>>,
-        diversify_alpha: f32,
+        diversify_alpha: f64,
         vertex_order: &str,
         progressive_build: Option<&Bound<'_, PyAny>>,
         search_tree_leaf_size: Option<usize>,
         single_pass_candidates: bool,
-        candidate_cap_multiplier: f32,
+        candidate_cap_multiplier: f64,
         initial_single_pass_rounds: Option<usize>,
         adaptive_handoff: Option<bool>,
         mips_entry_points: usize,
         degree_weighting: bool,
         query_aware_sq4: bool,
     ) -> PyResult<Self> {
+        let mut args = ConstructorArgs {
+            metric: metric.to_owned(),
+            n_trees,
+            search_tree_leaf_budget,
+            leaf_size,
+            max_candidates,
+            n_iters,
+            delta,
+            random_state,
+            diversify_prob,
+            prune_degree_multiplier: pruning_degree_multiplier,
+            verbose,
+            normalize,
+            cosine_distance_mode: cosine_distance_mode.to_owned(),
+            quantized_candidate_width,
+            quantized_rerank_width,
+            tree_quantization: tree_quantization.to_owned(),
+            retain_fp32_data,
+            input_normalized,
+            graph_only,
+            tree_build_strategy: tree_build_strategy.to_owned(),
+            tree_batch_width,
+            quantization: quantization.map(str::to_owned),
+            quantization_dims: quantization_dims.map(QuantizationDims::new),
+            rerank_precision: rerank_precision.to_owned(),
+            quantization_clip,
+            // Options that do not parse are rejected below, so never kept.
+            query_sample_options: query_sample_options.and_then(|options| {
+                options.iter().map(|(key, value)| Some((key.extract().ok()?, value.extract().ok()?))).collect()
+            }),
+            diversify_alpha,
+            vertex_order: vertex_order.to_owned(),
+            progressive_build: progressive_build.and_then(ProgressiveBuildArg::new),
+            search_tree_leaf_size,
+            single_pass_candidates,
+            candidate_cap_multiplier,
+            initial_single_pass_rounds,
+            adaptive_handoff,
+            mips_entry_points,
+            degree_weighting,
+            query_aware_sq4,
+        };
+        // Kept as given above; the build works in f32.
+        let (delta, diversify_prob, pruning_degree_multiplier, diversify_alpha, candidate_cap_multiplier) = (
+            delta as f32,
+            diversify_prob as f32,
+            pruning_degree_multiplier as f32,
+            diversify_alpha as f32,
+            candidate_cap_multiplier as f32,
+        );
         if adaptive_handoff == Some(true) && (single_pass_candidates || initial_single_pass_rounds.unwrap_or(0) > 0) {
             return Err(PyValueError::new_err(
                 "adaptive_handoff controls initial sampling and cannot be combined with single_pass_candidates or initial_single_pass_rounds",
@@ -1577,9 +2029,12 @@ impl PyNNDescent {
         if !candidate_cap_multiplier.is_finite() || candidate_cap_multiplier < 0.0 {
             return Err(PyValueError::new_err("candidate_cap_multiplier must be finite and nonnegative"));
         }
-        let shape = data.shape();
-        let n_points = shape[0];
-        let dim = shape[1];
+        let sparse_input = sparse::is_sparse(data)?;
+        let dense_input: Option<PyReadonlyArray2<f32>> = if sparse_input {
+            None
+        } else {
+            Some(data.extract().map_err(|error| argument_extraction_error(data.py(), "data", error))?)
+        };
         let thread_pool = thread_pool_for_n_jobs(n_jobs)?;
 
         if quantized_candidate_width > 0 && quantized_rerank_width > quantized_candidate_width {
@@ -1647,10 +2102,97 @@ impl PyNNDescent {
             }
         };
 
+        if sparse_input {
+            let unsupported = [
+                (mips, "metric='mips'"),
+                (normalize, "normalize=True"),
+                (input_normalized, "input_normalized=True"),
+                (cosine_distance_mode != "log", "cosine_distance_mode other than 'log'"),
+                (tree_quantization != "none", "tree_quantization"),
+                (retain_fp32_data.is_some(), "retain_fp32_data"),
+                (
+                    quantized_candidate_width != 0 || quantized_rerank_width != 0,
+                    "quantized_candidate_width and quantized_rerank_width",
+                ),
+                (quantization.is_some(), "quantization"),
+                (quantization_dims.is_some(), "quantization_dims"),
+                (rerank_precision != "float32", "rerank_precision"),
+                (quantization_clip.is_some(), "quantization_clip"),
+                (
+                    query_sample.is_some() || query_neighbors.is_some() || query_sample_options.is_some(),
+                    "query_sample",
+                ),
+                (progressive == ProgressiveBuild::Always, "progressive_build=True"),
+                (progressive == ProgressiveBuild::Sq4, "progressive_build='sq4'"),
+                (tree_build_strategy == "breadth_first", "tree_build_strategy='breadth_first'"),
+                (single_pass_candidates, "single_pass_candidates=True"),
+                (initial_single_pass_rounds.unwrap_or(0) > 0, "initial_single_pass_rounds"),
+                (degree_weighting, "degree_weighting=True"),
+                (adaptive_handoff == Some(true), "adaptive_handoff=True"),
+                (mips_entry_points != 0, "mips_entry_points"),
+                (query_aware_sq4, "query_aware_sq4=True"),
+            ];
+            if let Some((_, option)) = unsupported.iter().find(|(set, _)| *set) {
+                return Err(PyValueError::new_err(format!("{option} is not supported for sparse input")));
+            }
+            if !matches!(tree_build_strategy, "auto" | "depth_first") {
+                return Err(PyValueError::new_err(format!(
+                    "Unknown tree_build_strategy: {tree_build_strategy}; expected 'auto', 'depth_first', or 'breadth_first'"
+                )));
+            }
+            let kind = sparse::sparse_distance_kind(parsed_metric).ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "metric '{metric}' is not supported for sparse input; supported metrics: {}",
+                    sparse::supported_metric_names().join(", ")
+                ))
+            })?;
+            let matrix = sparse::to_csr(data, thread_pool.as_ref())?;
+            let (n_points, dim) = (matrix.n_rows(), matrix.n_cols);
+            if n_points == 0 {
+                return Err(PyValueError::new_err("sparse input has no rows"));
+            }
+            args.resolve(n_points);
+            let options = sparse::SparseBuild {
+                metric: parsed_metric,
+                n_neighbors,
+                n_trees,
+                search_tree_leaf_budget,
+                leaf_size,
+                max_candidates,
+                n_iters,
+                delta,
+                candidate_cap_multiplier,
+                random_seed: random_state.unwrap_or(42),
+                diversify_prob,
+                diversify_relax,
+                pruning_degree_multiplier,
+                verbose,
+                vertex_order,
+                search_tree_leaf_size,
+                graph_only,
+            };
+            let index_data = data.py().detach(|| install_in_pool(thread_pool.as_ref(), || options.build(matrix, kind)));
+            return Ok(Self {
+                n_points,
+                dim,
+                normalize: false,
+                mips: false,
+                n_neighbors,
+                index_data,
+                query_scratch: Mutex::new(Vec::new()),
+                thread_pool,
+                n_jobs,
+                args,
+            });
+        }
+        let data = dense_input.expect("dense input when not sparse");
+        let shape = data.shape();
+        let n_points = shape[0];
+        let dim = shape[1];
+        args.resolve(n_points);
+
         // For cosine, optional pre-normalization lets query-time distance use a dot-only path.
-        // Cosine data is normalized unless asked not to be: the distances are
-        // the same, and the dot-product paths are much faster.
-        let normalize_cosine = normalize.unwrap_or(true) && matches!(parsed_metric, Metric::Cosine);
+        let normalize_cosine = normalize && matches!(parsed_metric, Metric::Cosine);
         if progressive == ProgressiveBuild::Sq4
             && !normalize_cosine
             && !matches!(parsed_metric, Metric::Euclidean | Metric::SquaredEuclidean | Metric::L2)
@@ -1964,6 +2506,8 @@ impl PyNNDescent {
                 index_data,
                 query_scratch: Mutex::new(Vec::new()),
                 thread_pool,
+                n_jobs,
+                args,
             });
         }
 
@@ -2048,36 +2592,55 @@ impl PyNNDescent {
             index_data,
             query_scratch: Mutex::new(vec![0.0; dim]),
             thread_pool,
+            n_jobs,
+            args,
         })
     }
 
-    /// Query for nearest neighbors.
+    /// Find the approximate nearest neighbors of each query point.
+    ///
+    /// The index is prepared (see :meth:`prepare`) first if it hasn't been.
     ///
     /// Parameters
     /// ----------
-    /// query_data : numpy.ndarray
-    ///     2D array of shape (n_queries, n_features) containing query points.
+    /// query_data : numpy.ndarray of float32 or scipy sparse matrix, shape (n_queries, n_features)
+    ///     The points to find nearest neighbors for. Sparse queries are
+    ///     accepted only by an index built from sparse data.
     /// k : int, default=10
-    ///     Number of neighbors to return.
+    ///     The number of neighbors to return for each query.
     /// epsilon : float, default=0.1
-    ///     Search expansion factor. Larger values give more accurate results
-    ///     but slower queries.
+    ///     How far beyond the current k-th nearest candidate the search
+    ///     explores: 0.0 is the fastest and least accurate, and larger values
+    ///     (0.2 or 0.3, say) give more accurate but slower searches.
     ///
     /// Returns
     /// -------
-    /// indices : numpy.ndarray
-    ///     2D array of shape (n_queries, k) containing neighbor indices.
-    /// distances : numpy.ndarray
-    ///     2D array of shape (n_queries, k) containing distances to neighbors.
+    /// indices : numpy.ndarray of int32, shape (n_queries, k)
+    ///     The indices (into the indexed data) of each query's neighbors,
+    ///     nearest first.
+    /// distances : numpy.ndarray of float32, shape (n_queries, k)
+    ///     The distances from each query to its neighbors.
     #[pyo3(signature = (query_data, k=10, epsilon=0.1))]
     fn query<'py>(
         &self,
         py: Python<'py>,
-        query_data: PyReadonlyArray2<f32>,
+        query_data: &Bound<'py, PyAny>,
         k: usize,
         epsilon: f32,
     ) -> PyResult<(Bound<'py, PyArray2<i32>>, Bound<'py, PyArray2<f32>>)> {
         self.ensure_search_enabled()?;
+        if let Some(queries) = self.sparse_queries(query_data)? {
+            let n_queries = queries.n_rows();
+            let (indices, distances) = py.detach(|| {
+                self.install(|| self.index_data.query_sparse(&queries, k, epsilon))
+            })?;
+            let indices_2d = PyArray1::from_vec(py, indices).reshape([n_queries, k])?;
+            let distances_2d = PyArray1::from_vec(py, distances).reshape([n_queries, k])?;
+            return Ok((indices_2d, distances_2d));
+        }
+        let query_data: PyReadonlyArray2<f32> = query_data
+            .extract()
+            .map_err(|error| argument_extraction_error(py, "query_data", error))?;
         let shape = query_data.shape();
         let n_queries = shape[0];
         let query_dim = shape[1];
@@ -2119,22 +2682,53 @@ impl PyNNDescent {
         Ok((indices_2d, distances_2d))
     }
 
-    /// Query a quantized index with independent query-time candidate and FP32
-    /// rerank widths. The index and graph are reused for every width policy.
-    /// Batches are searched in parallel.
+    /// Find approximate nearest neighbors with a quantized index, choosing the
+    /// search widths per call.
     ///
-    /// With no ``candidate_width`` the index's default widths are used (those
-    /// of ``query()``: twice ``k`` candidates, all reranked). With a
-    /// ``candidate_width`` but no ``rerank_width``, every candidate is
-    /// reranked with exact distances. An explicit ``rerank_width=0`` skips
-    /// reranking, returning the approximate (squared-scale) distances
-    /// computed from the codes; ``candidate_width=0`` with a ``rerank_width``
-    /// keeps ``max(k, rerank_width)`` candidates. An explicit candidate width
-    /// must be at least ``k``; rerank width must be zero or in
-    /// ``k..=candidate_width``.
+    /// An index built with ``quantization='sq8'`` or ``'sq4'`` searches with
+    /// compact codes of the data, keeping the ``candidate_width`` best
+    /// candidates it finds; the best ``rerank_width`` of those are then
+    /// rescored with exact distances, and the nearest ``k`` returned.
+    /// With neither width given, the widths are those :meth:`query` uses
+    /// (by default ``candidate_width=2 * k``, every candidate reranked).
+    /// Batches of queries are searched in parallel.
     ///
-    /// For MIPS SQ4/SQ8, a positive expansion_budget replaces epsilon
-    /// stopping per query. Reranking is independent of this limit.
+    /// Set ``rerank_width`` to get exact distances: with ``rerank_width=0``
+    /// nothing is reranked, and the distances returned are the approximate,
+    /// squared-scale distances computed from the codes, with neighbors in
+    /// the order of those approximate distances.
+    ///
+    /// Parameters
+    /// ----------
+    /// query_data : numpy.ndarray of float32, shape (n_queries, n_features)
+    ///     The points to find nearest neighbors for.
+    /// k : int, default=10
+    ///     The number of neighbors to return for each query.
+    /// epsilon : float, default=0.1
+    ///     How far beyond the current worst candidate the search explores, as
+    ///     in :meth:`query`. With quantization ``candidate_width`` is usually
+    ///     the more useful control, and small values of ``epsilon`` suffice.
+    /// candidate_width : int, optional
+    ///     The number of candidates the search keeps. Larger values give more
+    ///     accurate but slower searches. Must be at least ``k``; 0 means
+    ///     ``max(k, rerank_width)``.
+    /// rerank_width : int, optional
+    ///     How many of the best candidates to rerank with exact distances,
+    ///     between ``k`` and ``candidate_width``. By default every candidate
+    ///     is reranked when ``candidate_width`` is given. 0 skips reranking
+    ///     (see above).
+    /// expansion_budget : int, optional
+    ///     Keyword only, for ``metric='mips'`` indexes: stop each search after
+    ///     expanding this many graph vertices, instead of by ``epsilon``.
+    ///     Very small budgets can find fewer than ``k`` neighbors, leaving
+    ///     indices of -1. Reranking is not affected.
+    ///
+    /// Returns
+    /// -------
+    /// indices : numpy.ndarray of int32, shape (n_queries, k)
+    ///     The indices of each query's neighbors, nearest first.
+    /// distances : numpy.ndarray of float32, shape (n_queries, k)
+    ///     The distances from each query to its neighbors.
     #[pyo3(signature = (query_data, k=10, epsilon=0.1, candidate_width=None, rerank_width=None, *, expansion_budget=None))]
     fn query_quantized<'py>(
         &self,
@@ -2193,16 +2787,42 @@ impl PyNNDescent {
         Ok((indices_arr, distances_arr))
     }
 
-    /// Query for nearest neighbors of a single vector with lower Python overhead.
+    /// Find the approximate nearest neighbors of a single query point.
+    ///
+    /// Equivalent to ``query(query[None, :], k, epsilon)`` for one point, but
+    /// with less overhead, which matters when answering queries one at a
+    /// time.
+    ///
+    /// Parameters
+    /// ----------
+    /// query : numpy.ndarray of float32, shape (n_features,)
+    ///     The point to find nearest neighbors for. An index built from
+    ///     sparse data also takes a sparse matrix of shape (1, n_features).
+    /// k : int, default=10
+    ///     The number of neighbors to return.
+    /// epsilon : float, default=0.1
+    ///     The search's exploration, as in :meth:`query`.
+    ///
+    /// Returns
+    /// -------
+    /// indices : numpy.ndarray of int32, shape (k,)
+    ///     The indices of the neighbors, nearest first.
+    /// distances : numpy.ndarray of float32, shape (k,)
+    ///     The distances to the neighbors.
     #[pyo3(signature = (query, k=10, epsilon=0.1))]
     fn query_one<'py>(
         &self,
         py: Python<'py>,
-        query: numpy::PyReadonlyArray1<f32>,
+        query: &Bound<'py, PyAny>,
         k: usize,
         epsilon: f32,
     ) -> PyResult<(Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<f32>>)> {
         self.ensure_search_enabled()?;
+        if let Some((indices, distances)) = self.sparse_query_one(py, query, k, epsilon)? {
+            return Ok((PyArray1::from_vec(py, indices), PyArray1::from_vec(py, distances)));
+        }
+        let query: numpy::PyReadonlyArray1<f32> =
+            query.extract().map_err(|error| argument_extraction_error(py, "query", error))?;
         let (indices, distances) = self.run_single_query(py, query, |q| {
             self.index_data.query_one(q, k, epsilon)
         })?;
@@ -2212,40 +2832,74 @@ impl PyNNDescent {
         Ok((idx, dist))
     }
 
-    /// Query a single vector and return only indices.
+    /// Find the approximate nearest neighbors of a single query point,
+    /// returning only their indices.
     ///
-    /// This avoids Python-side distance array materialization when callers
-    /// only need neighbor ids (common in benchmark single-query loops).
+    /// Like :meth:`query_one`, without creating a distances array.
+    ///
+    /// Parameters
+    /// ----------
+    /// query : numpy.ndarray of float32, shape (n_features,)
+    ///     The point to find nearest neighbors for.
+    ///     An index built from sparse data also takes a sparse matrix of shape
+    ///     (1, n_features).
+    /// k : int, default=10
+    ///     The number of neighbors to return.
+    /// epsilon : float, default=0.1
+    ///     The search's exploration, as in :meth:`query`.
+    ///
+    /// Returns
+    /// -------
+    /// indices : numpy.ndarray of int32, shape (k,)
+    ///     The indices of the neighbors, nearest first.
     #[pyo3(signature = (query, k=10, epsilon=0.1))]
     fn query_one_indices<'py>(
         &self,
         py: Python<'py>,
-        query: numpy::PyReadonlyArray1<f32>,
+        query: &Bound<'py, PyAny>,
         k: usize,
         epsilon: f32,
     ) -> PyResult<Bound<'py, PyArray1<i32>>> {
         self.ensure_search_enabled()?;
+        if let Some((indices, _)) = self.sparse_query_one(py, query, k, epsilon)? {
+            return Ok(PyArray1::from_vec(py, indices));
+        }
+        let query: numpy::PyReadonlyArray1<f32> =
+            query.extract().map_err(|error| argument_extraction_error(py, "query", error))?;
         let indices = self.run_single_query(py, query, |q| {
             self.index_data.query_one_indices(q, k, epsilon)
         })?;
         Ok(PyArray1::from_vec(py, indices))
     }
 
-    /// Query a quantized index with independent query-time candidate and FP32
-    /// rerank widths. The index and graph are not rebuilt.
+    /// Find the approximate nearest neighbors of a single query point with a
+    /// quantized index, returning only their indices.
     ///
-    /// With no ``candidate_width`` the index's default widths are used (those
-    /// of ``query()``: twice ``k`` candidates, all reranked). With a
-    /// ``candidate_width`` but no ``rerank_width``, every candidate is
-    /// reranked with exact distances. An explicit ``rerank_width=0`` skips
-    /// reranking, returning the approximate (squared-scale) distances
-    /// computed from the codes; ``candidate_width=0`` with a ``rerank_width``
-    /// keeps ``max(k, rerank_width)`` candidates. An explicit candidate width
-    /// must be at least ``k``; rerank width must be zero or in
-    /// ``k..=candidate_width``.
-    /// For MIPS SQ4/SQ8, expansion_budget is a positive limit on vertices
-    /// expanded instead of epsilon stopping. Small budgets can return
-    /// fewer than k matches, padded with -1. The next call is independent.
+    /// The single-query counterpart of :meth:`query_quantized`.
+    ///
+    /// Parameters
+    /// ----------
+    /// query : numpy.ndarray of float32, shape (n_features,)
+    ///     The point to find nearest neighbors for.
+    /// k : int, default=10
+    ///     The number of neighbors to return.
+    /// epsilon : float, default=0.1
+    ///     The search's exploration, as in :meth:`query`.
+    /// candidate_width : int, optional
+    ///     The number of candidates the search keeps, as in
+    ///     :meth:`query_quantized`.
+    /// rerank_width : int, optional
+    ///     How many candidates to rerank, as in :meth:`query_quantized`.
+    /// expansion_budget : int, optional
+    ///     Keyword only, for ``metric='mips'`` indexes: stop each search after
+    ///     expanding this many graph vertices, instead of by ``epsilon``.
+    ///     Very small budgets can find fewer than ``k`` neighbors, leaving
+    ///     indices of -1. Reranking is not affected.
+    ///
+    /// Returns
+    /// -------
+    /// indices : numpy.ndarray of int32, shape (k,)
+    ///     The indices of the neighbors, nearest first.
     #[pyo3(signature = (query, k=10, epsilon=0.1, candidate_width=None, rerank_width=None, *, expansion_budget=None))]
     fn query_one_indices_quantized<'py>(
         &self,
@@ -2267,12 +2921,37 @@ impl PyNNDescent {
         Ok(PyArray1::from_vec(py, indices))
     }
 
-    /// Return IDs and distances for one vector with the same independent
-    /// candidate and rerank widths as query_quantized, on the calling thread.
-    /// The widths default as in ``query_quantized``.
-    /// For MIPS SQ4/SQ8, expansion_budget is a positive limit on vertices
-    /// expanded instead of epsilon stopping. Small budgets can return
-    /// fewer than k matches, padded with -1. The next call is independent.
+    /// Find the approximate nearest neighbors of a single query point with a
+    /// quantized index, on the calling thread.
+    ///
+    /// The single-query counterpart of :meth:`query_quantized`; like
+    /// :meth:`query_one_indices_quantized`, but also returning distances.
+    ///
+    /// Parameters
+    /// ----------
+    /// query : numpy.ndarray of float32, shape (n_features,)
+    ///     The point to find nearest neighbors for.
+    /// k : int, default=10
+    ///     The number of neighbors to return.
+    /// epsilon : float, default=0.1
+    ///     The search's exploration, as in :meth:`query`.
+    /// candidate_width : int, optional
+    ///     The number of candidates the search keeps, as in
+    ///     :meth:`query_quantized`.
+    /// rerank_width : int, optional
+    ///     How many candidates to rerank, as in :meth:`query_quantized`.
+    /// expansion_budget : int, optional
+    ///     Keyword only, for ``metric='mips'`` indexes: stop each search after
+    ///     expanding this many graph vertices, instead of by ``epsilon``.
+    ///     Very small budgets can find fewer than ``k`` neighbors, leaving
+    ///     indices of -1. Reranking is not affected.
+    ///
+    /// Returns
+    /// -------
+    /// indices : numpy.ndarray of int32, shape (k,)
+    ///     The indices of the neighbors, nearest first.
+    /// distances : numpy.ndarray of float32, shape (k,)
+    ///     The distances to the neighbors.
     #[pyo3(signature = (query, k=10, epsilon=0.1, candidate_width=None, rerank_width=None, *, expansion_budget=None))]
     fn query_one_quantized<'py>(
         &self,
@@ -2294,7 +2973,12 @@ impl PyNNDescent {
         Ok((PyArray1::from_vec(py, ids), PyArray1::from_vec(py, distances)))
     }
 
-    /// Export current search graph in CSR format.
+    /// The search graph, in compressed sparse row form.
+    ///
+    /// A tuple ``(indptr, indices, min_distance)``: the neighbors of point
+    /// ``i`` in the search graph are ``indices[indptr[i]:indptr[i + 1]]``, and
+    /// ``min_distance`` is the smallest nonzero distance between the graph's
+    /// neighbors. Building it prepares the index if needed.
     #[getter]
     fn search_graph<'py>(
         &self,
@@ -2316,7 +3000,14 @@ impl PyNNDescent {
         ))
     }
 
-    /// Return search-representation storage and encoding metadata.
+    /// Memory used by the index, and how the data is stored for searching.
+    ///
+    /// Returns
+    /// -------
+    /// info : dict
+    ///     Includes ``'encoding'`` (such as 'fp32' or 'sq8_affine'),
+    ///     ``'allocated_bytes'`` (the search data and graph) and
+    ///     ``'bytes_per_vector'``, along with a breakdown by component.
     fn storage_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let (encoding, code_bytes, metadata_bytes, retained_fp32_bytes, encode_seconds) =
             self.index_data.storage_info();
@@ -2370,27 +3061,270 @@ impl PyNNDescent {
         Ok(info)
     }
 
-    /// Build query search structures. This method is idempotent.
+    /// Build the structures needed to search the index.
+    ///
+    /// This builds the search graph and search tree and lays out the data
+    /// for searching. It is done automatically by the first query; call it
+    /// explicitly to keep that time out of query timings. Calling it again
+    /// does nothing.
     fn prepare(&self, py: Python<'_>) -> PyResult<()> {
         self.ensure_search_enabled()?;
         py.detach(|| self.install(|| self.index_data.prepare()));
         Ok(())
     }
 
-    /// Whether query search structures have been prepared.
+    /// Support for ``pickle`` and ``copy``. A search index is prepared
+    /// first (see ``prepare``), so an unpickled index answers queries at
+    /// once. Pickles load on any machine, but only in a rinnd version with
+    /// the same pickle format.
+    fn __reduce__<'py>(
+        slf: &Bound<'py, Self>,
+    ) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyBytes>,))> {
+        let py = slf.py();
+        let this = slf.borrow();
+        let index: &PyNNDescent = &this;
+        let state = py.detach(|| index.pickle_state())?;
+        let restore = slf.get_type().getattr("_from_pickle")?;
+        Ok((restore, (PyBytes::new(py, &state),)))
+    }
+
+    /// Rebuild an index from the state ``__reduce__`` pickles.
+    #[classmethod]
+    fn _from_pickle(_cls: &Bound<'_, PyType>, py: Python<'_>, state: &[u8]) -> PyResult<Self> {
+        py.detach(|| Self::from_pickle_state(state))
+    }
+
+    // Constructor arguments, kept as read-only attributes as pynndescent keeps
+    // them (see `ConstructorArgs`).
+    /// The `metric` the index was built with, as given.
+    #[getter]
+    fn metric(&self) -> &str {
+        &self.args.metric
+    }
+    /// The `n_neighbors` the index was built with.
+    #[getter]
+    fn n_neighbors(&self) -> usize {
+        self.n_neighbors
+    }
+    /// Number of features of the indexed data.
+    #[getter]
+    fn dim(&self) -> usize {
+        self.dim
+    }
+    /// The `n_jobs` the index was built with.
+    #[getter]
+    fn n_jobs(&self) -> Option<isize> {
+        self.n_jobs
+    }
+    /// Number of random projection trees the build used (resolved from ``n_trees=None``).
+    #[getter]
+    fn n_trees(&self) -> usize {
+        self.args.n_trees.unwrap_or_else(|| default_n_trees(self.n_points))
+    }
+    /// The ``search_tree_leaf_budget`` argument the index was built with.
+    #[getter]
+    fn search_tree_leaf_budget(&self) -> usize {
+        self.args.search_tree_leaf_budget
+    }
+    /// The ``leaf_size`` argument the index was built with.
+    #[getter]
+    fn leaf_size(&self) -> Option<usize> {
+        self.args.leaf_size
+    }
+    /// The ``max_candidates`` argument the index was built with.
+    #[getter]
+    fn max_candidates(&self) -> Option<usize> {
+        self.args.max_candidates
+    }
+    /// Maximum number of NN-descent iterations the build used (resolved from ``n_iters=None``).
+    #[getter]
+    fn n_iters(&self) -> usize {
+        self.args.n_iters.unwrap_or_else(|| NNDescentBuilder::default_n_iters(self.n_points))
+    }
+    /// The ``delta`` argument the index was built with.
+    #[getter]
+    fn delta(&self) -> f64 {
+        self.args.delta
+    }
+    /// The ``random_state`` argument the index was built with.
+    #[getter]
+    fn random_state(&self) -> Option<u64> {
+        self.args.random_state
+    }
+    /// The ``diversify_prob`` argument the index was built with.
+    #[getter]
+    fn diversify_prob(&self) -> f64 {
+        self.args.diversify_prob
+    }
+    /// The ``pruning_degree_multiplier`` argument, under pynndescent's attribute name.
+    #[getter]
+    fn prune_degree_multiplier(&self) -> f64 {
+        self.args.prune_degree_multiplier
+    }
+    /// The ``verbose`` argument the index was built with.
+    #[getter]
+    fn verbose(&self) -> bool {
+        self.args.verbose
+    }
+    /// The ``normalize`` argument the index was built with.
+    #[getter]
+    fn normalize(&self) -> bool {
+        self.args.normalize
+    }
+    /// The ``cosine_distance_mode`` argument the index was built with.
+    #[getter]
+    fn cosine_distance_mode(&self) -> &str {
+        &self.args.cosine_distance_mode
+    }
+    /// The ``quantized_candidate_width`` argument the index was built with.
+    #[getter]
+    fn quantized_candidate_width(&self) -> usize {
+        self.args.quantized_candidate_width
+    }
+    /// The ``quantized_rerank_width`` argument the index was built with.
+    #[getter]
+    fn quantized_rerank_width(&self) -> usize {
+        self.args.quantized_rerank_width
+    }
+    /// The ``tree_quantization`` argument the index was built with.
+    #[getter]
+    fn tree_quantization(&self) -> &str {
+        &self.args.tree_quantization
+    }
+    /// The ``retain_fp32_data`` argument the index was built with.
+    #[getter]
+    fn retain_fp32_data(&self) -> Option<bool> {
+        self.args.retain_fp32_data
+    }
+    /// The ``input_normalized`` argument the index was built with.
+    #[getter]
+    fn input_normalized(&self) -> bool {
+        self.args.input_normalized
+    }
+    /// The ``graph_only`` argument the index was built with.
+    #[getter]
+    fn graph_only(&self) -> bool {
+        self.args.graph_only
+    }
+    /// The ``tree_build_strategy`` argument the index was built with.
+    #[getter]
+    fn tree_build_strategy(&self) -> &str {
+        &self.args.tree_build_strategy
+    }
+    /// The ``tree_batch_width`` argument the index was built with.
+    #[getter]
+    fn tree_batch_width(&self) -> usize {
+        self.args.tree_batch_width
+    }
+    /// The ``quantization`` argument the index was built with.
+    #[getter]
+    fn quantization(&self) -> Option<&str> {
+        self.args.quantization.as_deref()
+    }
+    /// The ``rerank_precision`` argument the index was built with.
+    #[getter]
+    fn rerank_precision(&self) -> &str {
+        &self.args.rerank_precision
+    }
+    /// The ``quantization_clip`` argument the index was built with.
+    #[getter]
+    fn quantization_clip(&self) -> Option<f64> {
+        self.args.quantization_clip
+    }
+    /// The ``diversify_alpha`` argument the index was built with.
+    #[getter]
+    fn diversify_alpha(&self) -> f64 {
+        self.args.diversify_alpha
+    }
+    /// The ``vertex_order`` argument the index was built with.
+    #[getter]
+    fn vertex_order(&self) -> &str {
+        &self.args.vertex_order
+    }
+    /// The ``search_tree_leaf_size`` argument the index was built with.
+    #[getter]
+    fn search_tree_leaf_size(&self) -> Option<usize> {
+        self.args.search_tree_leaf_size
+    }
+    /// The ``single_pass_candidates`` argument the index was built with.
+    #[getter]
+    fn single_pass_candidates(&self) -> bool {
+        self.args.single_pass_candidates
+    }
+    /// The ``candidate_cap_multiplier`` argument the index was built with.
+    #[getter]
+    fn candidate_cap_multiplier(&self) -> f64 {
+        self.args.candidate_cap_multiplier
+    }
+    /// The ``initial_single_pass_rounds`` argument the index was built with.
+    #[getter]
+    fn initial_single_pass_rounds(&self) -> Option<usize> {
+        self.args.initial_single_pass_rounds
+    }
+    /// The ``adaptive_handoff`` argument the index was built with.
+    #[getter]
+    fn adaptive_handoff(&self) -> Option<bool> {
+        self.args.adaptive_handoff
+    }
+    /// The ``mips_entry_points`` argument the index was built with.
+    #[getter]
+    fn mips_entry_points(&self) -> usize {
+        self.args.mips_entry_points
+    }
+    /// The ``degree_weighting`` argument the index was built with.
+    #[getter]
+    fn degree_weighting(&self) -> bool {
+        self.args.degree_weighting
+    }
+    /// The ``query_aware_sq4`` argument the index was built with.
+    #[getter]
+    fn query_aware_sq4(&self) -> bool {
+        self.args.query_aware_sq4
+    }
+    /// The ``quantization_dims`` argument the index was built with.
+    #[getter]
+    fn quantization_dims<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        Ok(match self.args.quantization_dims {
+            None => None,
+            Some(QuantizationDims::Count(count)) => Some(count.into_pyobject(py)?.into_any()),
+            Some(QuantizationDims::Fraction(fraction)) => Some(fraction.into_pyobject(py)?.into_any()),
+        })
+    }
+
+    /// The ``query_sample_options`` argument the index was built with.
+    #[getter]
+    fn query_sample_options<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let Some(options) = &self.args.query_sample_options else { return Ok(None) };
+        let dict = PyDict::new(py);
+        for (key, value) in options {
+            dict.set_item(key, value)?;
+        }
+        Ok(Some(dict))
+    }
+
+    /// The ``progressive_build`` argument the index was built with.
+    #[getter]
+    fn progressive_build<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        Ok(match &self.args.progressive_build {
+            None => None,
+            Some(ProgressiveBuildArg::Flag(flag)) => Some(flag.into_pyobject(py)?.to_owned().into_any()),
+            Some(ProgressiveBuildArg::Name(name)) => Some(name.into_pyobject(py)?.into_any()),
+        })
+    }
+
+    /// Whether the index has been prepared for searching.
     #[getter]
     fn is_prepared(&self) -> bool {
         self.index_data.is_prepared()
     }
 
-    /// Get the computed neighbor graph.
+    /// The approximate k-nearest neighbor graph of the indexed data.
     ///
-    /// Returns
-    /// -------
-    /// indices : numpy.ndarray
-    ///     2D array of shape (n_samples, n_neighbors) containing neighbor indices.
-    /// distances : numpy.ndarray
-    ///     2D array of shape (n_samples, n_neighbors) containing neighbor distances.
+    /// A tuple ``(indices, distances)`` of arrays of shape
+    /// ``(n_samples, n_neighbors)``: row ``i`` holds the indices of point
+    /// ``i``'s nearest neighbors (not including ``i`` itself), nearest
+    /// first, and the distances to them. Not available with
+    /// ``metric='mips'``.
     #[getter]
     fn neighbor_graph<'py>(
         &self,
@@ -2458,7 +3392,17 @@ impl PyNNDescent {
         self.index_data.mips_bound(rule.map(|name| (name, min_rate)))
     }
 
-    /// Return construction phase timings in seconds.
+    /// Time, in seconds, spent in each phase of building the index.
+    ///
+    /// A dict including ``'total_seconds'``; ``'nn_descent_seconds'``, the
+    /// whole k-nearest neighbor graph construction, made up of
+    /// ``'forest_seconds'`` (the random projection trees),
+    /// ``'code_seconds'`` and ``'rescore_seconds'`` (progressive builds),
+    /// ``'leaf_initialization_seconds'``, and the per-iteration lists
+    /// ``'candidate_seconds'`` and ``'update_seconds'``; and, once the index
+    /// is prepared, ``'search_graph_seconds'`` and ``'search_tree_seconds'``.
+    /// ``'updates'`` lists the number of graph entries changed by each
+    /// nearest neighbor descent iteration.
     #[getter]
     fn build_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let stats = self.index_data.build_stats();
@@ -2771,6 +3715,47 @@ impl PyNNDescent {
         }
     }
 
+    /// The canonical CSR form of sparse queries (`None` for anything else),
+    /// checked against the index: a `TypeError` for a dense index, a
+    /// `ValueError` for the wrong number of columns.
+    fn sparse_queries(&self, queries: &Bound<'_, PyAny>) -> PyResult<Option<CsrMatrix>> {
+        if !sparse::is_sparse(queries)? {
+            return Ok(None);
+        }
+        if !self.index_data.is_sparse() {
+            return Err(sparse::dense_index_error());
+        }
+        let queries = sparse::to_csr(queries, self.thread_pool.as_ref())?;
+        if queries.n_cols != self.dim {
+            return Err(PyValueError::new_err(format!(
+                "Query dimension {} does not match data dimension {}",
+                queries.n_cols, self.dim
+            )));
+        }
+        Ok(Some(queries))
+    }
+
+    /// `query_one` of a sparse query: a single row (shape `(1, n_features)`).
+    fn sparse_query_one(
+        &self,
+        py: Python<'_>,
+        query: &Bound<'_, PyAny>,
+        k: usize,
+        epsilon: f32,
+    ) -> PyResult<Option<(Vec<i32>, Vec<f32>)>> {
+        let Some(queries) = self.sparse_queries(query)? else {
+            return Ok(None);
+        };
+        if queries.n_rows() != 1 {
+            return Err(PyValueError::new_err(format!(
+                "a sparse query must have one row (shape (1, n_features)), got {} rows",
+                queries.n_rows()
+            )));
+        }
+        let result = py.detach(|| self.index_data.query_sparse(&queries, k, epsilon))?;
+        Ok(Some(result))
+    }
+
     fn ensure_search_enabled(&self) -> PyResult<()> {
         if self.index_data.search_enabled() {
             Ok(())
@@ -2805,10 +3790,7 @@ impl PyNNDescent {
         breadth_first_batch_width: Option<usize>,
         progressive: ProgressiveBuild,
     ) -> PyResult<Box<dyn AnyIndex>> {
-        let effective_n_trees = n_trees.unwrap_or_else(|| {
-            let log_val = 2.0 * (n_points as f64).log10();
-            (log_val.round() as usize).clamp(3, 12)
-        });
+        let effective_n_trees = n_trees.unwrap_or_else(|| default_n_trees(n_points));
         let mut builder = NNDescentBuilder::new(data, n_points, dim)
             .metric(metric)
             .n_neighbors(n_neighbors)
@@ -2841,54 +3823,8 @@ impl PyNNDescent {
             builder = builder.depth_first_tree_build();
         }
 
-        macro_rules! build {
-            ($distance:expr, $correction:expr) => {
-                Box::new(GraphOnlyIndex::new(
-                    builder.build_graph_with_distance($distance, $correction),
-                )) as Box<dyn AnyIndex>
-            };
-        }
-
-        Ok(match metric {
-            Metric::Euclidean | Metric::L2 => {
-                build!(SquaredEuclidean, Some(|distance: f32| distance.sqrt()))
-            }
-            Metric::SquaredEuclidean => build!(SquaredEuclidean, None),
-            Metric::Manhattan => build!(Manhattan, None),
-            Metric::Chebyshev => build!(Chebyshev, None),
-            Metric::Canberra => build!(Canberra, None),
-            Metric::BrayCurtis => build!(BrayCurtis, None),
-            Metric::Cosine => {
-                if normalize_cosine && direct_cosine {
-                    build!(DirectNormalizedCosine, None)
-                } else if normalize_cosine {
-                    build!(AlternativeDot, Some(correct_alternative_cosine))
-                } else {
-                    build!(AlternativeCosine, Some(correct_alternative_cosine))
-                }
-            }
-            Metric::Dot => build!(AlternativeDot, Some(correct_alternative_cosine)),
-            Metric::InnerProduct => build!(
-                AlternativeInnerProduct,
-                Some(correct_alternative_inner_product)
-            ),
-            Metric::Correlation => build!(Correlation, None),
-            Metric::TrueAngular => build!(TrueAngular, None),
-            Metric::TSSS => build!(TSSS, None),
-            Metric::Hamming => build!(Hamming, None),
-            Metric::Jaccard => build!(Jaccard, None),
-            Metric::Dice => build!(Dice, None),
-            Metric::Matching => build!(Matching, None),
-            Metric::Kulsinski => build!(Kulsinski, None),
-            Metric::RogersTanimoto => build!(RogersTanimoto, None),
-            Metric::RussellRao => build!(RussellRao, None),
-            Metric::SokalMichener => build!(SokalMichener, None),
-            Metric::SokalSneath => build!(SokalSneath, None),
-            Metric::Yule => build!(Yule, None),
-            Metric::Hellinger => build!(Hellinger, None),
-            Metric::JensenShannon => build!(JensenShannon, None),
-            Metric::SymmetricKL => build!(SymmetricKL, None),
-        })
+        let distance = DistanceKind::for_metric(metric, normalize_cosine, direct_cosine);
+        Ok(dispatch_distance!(distance, graph_only_index(builder)))
     }
 
     fn build_index(
@@ -2928,11 +3864,7 @@ impl PyNNDescent {
         progressive: ProgressiveBuild,
         search_tree_leaf_size: Option<usize>,
     ) -> PyResult<Box<dyn AnyIndex>> {
-        // Compute default n_trees matching PyNNDescent: max(3, min(12, round(2*log10(n))))
-        let effective_n_trees = n_trees.unwrap_or_else(|| {
-            let log_val = 2.0 * (n_points as f64).log10();
-            (log_val.round() as usize).clamp(3, 12)
-        });
+        let effective_n_trees = n_trees.unwrap_or_else(|| default_n_trees(n_points));
 
         let mut builder = NNDescentBuilder::from_vec(data, n_points, dim)
             .metric(metric)
@@ -2969,129 +3901,456 @@ impl PyNNDescent {
             Some(width) => builder.breadth_first_tree_batch_width(width),
             None => builder.depth_first_tree_build(),
         };
-        // Dispatch to the correct concrete distance type for each metric.
-        // Metrics with fast alternatives use proxy distances + correction.
-        // Others use the direct distance function.
-        macro_rules! build {
-            ($dist:expr, $corr:expr, $min_override:expr) => {{
-                let mut index = builder.build_unprepared_with_distance($dist, $corr);
-                // Without a query sample the index is prepared on first use.
-                if query_sample.is_some() {
-                    prepare_index(&mut index, query_sample.as_ref());
-                }
-                Box::new(AnyIndexWithWorkspace::new(index, $min_override)) as Box<dyn AnyIndex>
-            }};
-        }
-
+        // Dispatch to the correct concrete distance type for each metric
+        // (see `dispatch_distance`). Metrics with fast alternatives use proxy
+        // distances + correction; others use the direct distance function.
+        let sample = query_sample.as_ref();
         macro_rules! build_sq {
-            ($dist:expr, $corr:expr, $kind:expr, $options:expr) => {{
-                let mut index = builder.build_unprepared_with_distance($dist, $corr);
-                prepare_index(&mut index, query_sample.as_ref());
-                Box::new(QuantizedSqIndex::new(
-                    index,
-                    $kind,
-                    $options,
-                    quantized_candidate_width,
-                    quantized_rerank_width,
-                    random_seed,
-                    query_sample.as_ref(),
-                )?) as Box<dyn AnyIndex>
-            }};
+            ($distance:expr, $kind:expr, $options:expr) => {
+                dispatch_distance!(
+                    $distance,
+                    sq_index(
+                        builder,
+                        $distance,
+                        sample,
+                        $kind,
+                        $options,
+                        quantized_candidate_width,
+                        quantized_rerank_width,
+                        random_seed
+                    )
+                )?
+            };
         }
 
         let index_data: Box<dyn AnyIndex> = match metric {
             // Augmented points (see MipsIndex); codes hold the original features.
             Metric::SquaredEuclidean if mips_norm2.is_some() && sq_options.is_some() => build_sq!(
-                SquaredEuclidean,
-                None,
+                DistanceKind::SquaredEuclidean,
                 AffineKind::Mips { norm2: mips_norm2.unwrap() },
                 sq_options.unwrap()
             ),
-            // Minkowski family
             Metric::Euclidean | Metric::L2 if sq_options.is_some() => build_sq!(
-                SquaredEuclidean,
-                Some(|d: f32| d.sqrt()),
+                DistanceKind::Euclidean,
                 AffineKind::SquaredEuclidean,
                 sq_options.unwrap()
             ),
             Metric::SquaredEuclidean if sq_options.is_some() => build_sq!(
-                SquaredEuclidean,
-                None,
+                DistanceKind::SquaredEuclidean,
                 AffineKind::SquaredEuclidean,
                 sq_options.unwrap()
             ),
             Metric::Cosine if sq_options.is_some() => build_sq!(
-                DirectNormalizedCosine,
-                None,
+                DistanceKind::DirectNormalizedCosine,
                 AffineKind::Dot,
                 sq_options.unwrap()
             ),
-            Metric::Euclidean | Metric::L2 => {
-                build!(SquaredEuclidean, Some(|d: f32| d.sqrt()), None)
+            Metric::Cosine if normalize_cosine && quantized_encoding.is_some() => {
+                Box::new(QuantizedI8Index::new(
+                    builder.build_with_distance(DirectNormalizedCosine, None),
+                    quantized_candidate_width,
+                    quantized_rerank_width,
+                    quantized_encoding.unwrap(),
+                    quantize_trees,
+                    retain_fp32_data,
+                )) as Box<dyn AnyIndex>
             }
-            Metric::SquaredEuclidean => build!(SquaredEuclidean, None, None),
-            Metric::Manhattan => build!(Manhattan, None, None),
-            Metric::Chebyshev => build!(Chebyshev, None, None),
-            Metric::Canberra => build!(Canberra, None, None),
-            Metric::BrayCurtis => build!(BrayCurtis, None, None),
-            // Angular / similarity
-            Metric::Cosine => {
-                if normalize_cosine {
-                    if let Some(encoding) = quantized_encoding {
-                        Box::new(QuantizedI8Index::new(
-                            builder.build_with_distance(DirectNormalizedCosine, None),
-                            quantized_candidate_width,
-                            quantized_rerank_width,
-                            encoding,
-                            quantize_trees,
-                            retain_fp32_data,
-                        )) as Box<dyn AnyIndex>
-                    } else if direct_cosine {
-                        build!(DirectNormalizedCosine, None, None)
-                    } else {
-                        build!(AlternativeDot, Some(correct_alternative_cosine), None)
-                    }
-                } else {
-                    build!(AlternativeCosine, Some(correct_alternative_cosine), None)
-                }
+            _ => {
+                let distance = DistanceKind::for_metric(metric, normalize_cosine, direct_cosine);
+                dispatch_distance!(distance, fp32_index(builder, distance, sample))
             }
-            Metric::Dot => build!(AlternativeDot, Some(correct_alternative_cosine), None),
-            Metric::InnerProduct => build!(
-                AlternativeInnerProduct,
-                Some(correct_alternative_inner_product),
-                None
-            ),
-            Metric::Correlation => build!(Correlation, None, None),
-            Metric::TrueAngular => build!(TrueAngular, None, None),
-            Metric::TSSS => build!(TSSS, None, None),
-            // Binary / set
-            Metric::Hamming => build!(Hamming, None, None),
-            Metric::Jaccard => build!(Jaccard, None, None),
-            Metric::Dice => build!(Dice, None, None),
-            Metric::Matching => build!(Matching, None, None),
-            Metric::Kulsinski => build!(Kulsinski, None, None),
-            Metric::RogersTanimoto => build!(RogersTanimoto, None, None),
-            Metric::RussellRao => build!(RussellRao, None, None),
-            Metric::SokalMichener => build!(SokalMichener, None, None),
-            Metric::SokalSneath => build!(SokalSneath, None, None),
-            Metric::Yule => build!(Yule, None, None),
-            // Distribution
-            Metric::Hellinger => build!(Hellinger, None, None),
-            Metric::JensenShannon => build!(JensenShannon, None, None),
-            Metric::SymmetricKL => build!(SymmetricKL, None, None),
         };
 
         Ok(index_data)
     }
 }
 
-/// Get the version of the RINND library.
+/// A full-precision search index (see `dispatch_distance`).
+fn fp32_index<D: Distance<f32> + Default + 'static>(
+    builder: NNDescentBuilder<'_>,
+    distance: DistanceKind,
+    sample: Option<&OwnedQuerySample>,
+    correction: Correction,
+) -> Box<dyn AnyIndex> {
+    let mut index = builder.build_unprepared_with_distance(D::default(), correction);
+    // Without a query sample the index is prepared on first use.
+    if sample.is_some() {
+        prepare_index(&mut index, sample);
+    }
+    Box::new(AnyIndexWithWorkspace::new(index, distance, None))
+}
+
+/// A `quantization="sq8"` / `"sq4"` search index (see `dispatch_distance`).
+#[allow(clippy::too_many_arguments)]
+fn sq_index<D: Distance<f32> + Default + 'static>(
+    builder: NNDescentBuilder<'_>,
+    distance: DistanceKind,
+    sample: Option<&OwnedQuerySample>,
+    kind: AffineKind,
+    options: SqOptions,
+    candidate_width: usize,
+    rerank_width: usize,
+    seed: u64,
+    correction: Correction,
+) -> PyResult<Box<dyn AnyIndex>> {
+    let mut index = builder.build_unprepared_with_distance(D::default(), correction);
+    prepare_index(&mut index, sample);
+    Ok(Box::new(QuantizedSqIndex::new(
+        index,
+        distance,
+        kind,
+        options,
+        candidate_width,
+        rerank_width,
+        seed,
+        sample,
+    )?))
+}
+
+/// A `graph_only=True` index (see `dispatch_distance`).
+fn graph_only_index<D: Distance<f32> + Default + 'static>(
+    builder: NNDescentBuilder<'_>,
+    correction: Correction,
+) -> Box<dyn AnyIndex> {
+    Box::new(GraphOnlyIndex::new(
+        builder.build_graph_with_distance(D::default(), correction),
+    ))
+}
+
+// ---- Pickling ----
+//
+// A pickled RINND is `RINND._from_pickle(state)`, where `state` is
+// `PICKLE_MAGIC`, the little-endian `u32` `PICKLE_FORMAT_VERSION`, then a
+// sequence of MessagePack values: the writing rinnd version (always first, so
+// a mismatch can name it), the `RINND` fields (`HeaderSaved`) and the index
+// (`save_state` / `load_index`). Per-process state (workspaces, scratch
+// buffers, the thread pool) is recreated on load, and CPU-specific kernels are
+// detected again, so pickles move between machines.
+//
+// Every value is a struct written as a map from field names to values, so the
+// format can grow without breaking older pickles. A field added to a pickled
+// struct, here or in rinnd-core, needs `#[serde(default)]` (or a
+// `default = "..."` function): pickles written before it lack the field and
+// load with the default, and older rinnd versions skip fields they do not
+// know. Only a change that defaults cannot express (a changed meaning,
+// removing a value from the sequence, a new index kind that older versions
+// cannot read) bumps `PICKLE_FORMAT_VERSION`.
+
+const PICKLE_MAGIC: &[u8; 8] = b"RINNDPKL";
+
+/// Bump only for changes that `#[serde(default)]` fields cannot express (see
+/// "Pickling" above): pickles of any other format version are rejected
+/// rather than migrated.
+const PICKLE_FORMAT_VERSION: u32 = 1;
+
+/// Which `AnyIndex` a pickle holds; `Fp32`, `QuantizedSq` and `Sparse` name
+/// the distance type, and `Mips` is followed by the index it wraps. Pickles
+/// store the variant by position: append new variants, never reorder them.
+#[derive(Serialize, Deserialize)]
+enum StoredIndex {
+    GraphOnly,
+    Fp32(DistanceKind),
+    QuantizedI8,
+    QuantizedSq(DistanceKind),
+    Mips,
+    /// An index built from sparse data (see `sparse::SparseIndex`).
+    Sparse(DistanceKind),
+}
+
+/// Declares one pickled record from one field list: `$saved<'a>` borrows the
+/// fields to write them and `$loaded` owns them when read, so the two cannot
+/// drift apart. Field attributes apply to both; a field added later needs
+/// `#[serde(default)]`.
+macro_rules! pickled_record {
+    ($saved:ident, $loaded:ident { $($(#[$attr:meta])* $field:ident: $ty:ty),* $(,)? }) => {
+        #[derive(Serialize)]
+        struct $saved<'a> {
+            $($(#[$attr])* $field: &'a $ty,)*
+        }
+
+        #[derive(Deserialize)]
+        struct $loaded {
+            $($(#[$attr])* $field: $ty,)*
+        }
+    };
+}
+
+pickled_record!(HeaderSaved, Header {
+    n_points: usize,
+    dim: usize,
+    normalize: bool,
+    mips: bool,
+    n_neighbors: usize,
+    n_jobs: Option<isize>,
+    args: ConstructorArgs,
+});
+
+pickled_record!(GraphOnlySaved, GraphOnlyLoaded {
+    graph: NeighborGraph,
+    stats: BuildStats,
+});
+
+// Follows the `NNDescentIndex<DirectNormalizedCosine>` it wraps.
+pickled_record!(QuantizedI8Saved, QuantizedI8Loaded {
+    #[serde(with = "rinnd_core::serde_le")]
+    quantized_data: Vec<i8>,
+    #[serde(with = "rinnd_core::serde_le")]
+    inv_norms: Vec<f32>,
+    candidate_width: usize,
+    rerank_width: usize,
+    encoding: QuantizedI8Encoding,
+    global_multiplier: f32,
+    global_dequant_scale: f32,
+    quantized_trees: Vec<QuantizedFlatTree>,
+    released_fp32_tree_bytes: usize,
+    released_fp32_data_bytes: usize,
+    exact_rerank_available: bool,
+    encode_seconds: f64,
+});
+
+// Follows the `NNDescentIndex` it wraps.
+pickled_record!(QuantizedSqSaved, QuantizedSqLoaded {
+    codes: AffineCodes,
+    projection: Option<PcaProjection>,
+    half: Option<HalfRows>,
+    features: usize,
+    candidate_width: usize,
+    rerank_width: usize,
+    encode_seconds: f64,
+});
+
+// Followed by the index it wraps.
+pickled_record!(MipsSaved, MipsLoaded {
+    dim: usize,
+    norm2: f32,
+});
+
+/// Append one value, with structs as maps from field names to values.
+fn put<T: Serialize + ?Sized>(out: &mut Vec<u8>, value: &T) -> PyResult<()> {
+    value
+        .serialize(&mut rmp_serde::Serializer::new(out).with_struct_map())
+        .map_err(|error| PyRuntimeError::new_err(format!("failed to pickle RINND index: {error}")))
+}
+
+/// Reads the values of a pickle in order. Byte strings are borrowed from the
+/// pickle after a bounds check, and sequences preallocate at most serde's
+/// cautious size hint, so a corrupt length fails at the end of the input
+/// rather than allocating what it claims.
+struct StateReader<'a> {
+    values: rmp_serde::Deserializer<rmp_serde::decode::ReadRefReader<'a, [u8]>>,
+}
+
+impl<'a> StateReader<'a> {
+    fn new(state: &'a [u8]) -> Self {
+        Self { values: rmp_serde::Deserializer::from_read_ref(state) }
+    }
+
+    fn get<T: serde::de::DeserializeOwned>(&mut self) -> PyResult<T> {
+        T::deserialize(&mut self.values)
+            .map_err(|error| PyValueError::new_err(format!("corrupt RINND pickle: {error}")))
+    }
+
+    /// Require that every value has been read: another value must hit the end.
+    fn finish(mut self) -> PyResult<()> {
+        match serde::de::IgnoredAny::deserialize(&mut self.values) {
+            Err(rmp_serde::decode::Error::InvalidMarkerRead(error))
+                if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                Ok(())
+            }
+            _ => Err(corrupt("trailing data")),
+        }
+    }
+}
+
+fn corrupt(what: &str) -> PyErr {
+    PyValueError::new_err(format!("corrupt RINND pickle: {what}"))
+}
+
+/// Check the array sizes of an unpickled index agree with its shape.
+fn check_index<D: Distance<f32>>(index: &NNDescentIndex<D>, data_released: bool) -> PyResult<()> {
+    let data_len = if data_released { 0 } else { index.n_points * index.dim };
+    let graph_len = index.n_points * index.n_neighbors;
+    let consistent = index.data.len() == data_len
+        && index.neighbor_indices.len() == graph_len
+        && index.neighbor_distances.len() == graph_len
+        && (!index.is_prepared() || index.search_graph.n_vertices == index.n_points);
+    if consistent {
+        Ok(())
+    } else {
+        Err(corrupt("index arrays do not match its shape"))
+    }
+}
+
+fn load_fp32<D: Distance<f32> + Default + 'static>(
+    reader: &mut StateReader<'_>,
+    distance: DistanceKind,
+    correction: Correction,
+) -> PyResult<Box<dyn AnyIndex>> {
+    let mut index: NNDescentIndex<D> = reader.get()?;
+    check_index(&index, false)?;
+    index.distance_correction = correction;
+    Ok(Box::new(AnyIndexWithWorkspace::new(index, distance, None)))
+}
+
+fn load_sq<D: Distance<f32> + Default + 'static>(
+    reader: &mut StateReader<'_>,
+    distance: DistanceKind,
+    correction: Correction,
+) -> PyResult<Box<dyn AnyIndex>> {
+    let mut index: NNDescentIndex<D> = reader.get()?;
+    check_index(&index, false)?;
+    index.distance_correction = correction;
+    let (n_points, initial_k) = (index.n_points, index.n_neighbors.max(1));
+    let QuantizedSqLoaded { codes, projection, half, features, candidate_width, rerank_width, encode_seconds } =
+        reader.get()?;
+    Ok(Box::new(QuantizedSqIndex {
+        index,
+        distance,
+        codes,
+        projection,
+        half,
+        features,
+        scratch: Mutex::new(SqScratch::new(n_points, initial_k)),
+        candidate_width,
+        rerank_width,
+        encode_seconds,
+    }))
+}
+
+/// Read an index written by `AnyIndex::save_state`.
+fn load_index(reader: &mut StateReader<'_>) -> PyResult<Box<dyn AnyIndex>> {
+    Ok(match reader.get::<StoredIndex>()? {
+        StoredIndex::GraphOnly => {
+            let GraphOnlyLoaded { graph, stats } = reader.get()?;
+            if graph.indices.len() != graph.n_points * graph.k || graph.distances.len() != graph.indices.len() {
+                return Err(corrupt("neighbor graph arrays do not match its shape"));
+            }
+            Box::new(GraphOnlyIndex { graph, stats })
+        }
+        StoredIndex::Fp32(distance) => dispatch_distance!(distance, load_fp32(reader, distance))?,
+        StoredIndex::QuantizedSq(distance) => dispatch_distance!(distance, load_sq(reader, distance))?,
+        StoredIndex::QuantizedI8 => {
+            // Built with `DirectNormalizedCosine` and no correction.
+            let index: NNDescentIndex<DirectNormalizedCosine> = reader.get()?;
+            let QuantizedI8Loaded {
+                quantized_data,
+                inv_norms,
+                candidate_width,
+                rerank_width,
+                encoding,
+                global_multiplier,
+                global_dequant_scale,
+                quantized_trees,
+                released_fp32_tree_bytes,
+                released_fp32_data_bytes,
+                exact_rerank_available,
+                encode_seconds,
+            } = reader.get()?;
+            check_index(&index, !exact_rerank_available)?;
+            if quantized_data.len() != index.n_points * index.dim || inv_norms.len() != index.n_points {
+                return Err(corrupt("quantized arrays do not match the index shape"));
+            }
+            let (n_points, initial_k, dim) = (index.n_points, index.n_neighbors.max(1), index.dim);
+            Box::new(QuantizedI8Index {
+                index,
+                quantized_data,
+                inv_norms,
+                workspace: Mutex::new(SearchWorkspace::new(n_points, initial_k)),
+                query_scratch: Mutex::new(vec![0; dim]),
+                candidate_width,
+                rerank_width,
+                encoding,
+                global_multiplier,
+                global_dequant_scale,
+                quantized_trees,
+                released_fp32_tree_bytes,
+                released_fp32_data_bytes,
+                exact_rerank_available,
+                encode_seconds,
+            })
+        }
+        StoredIndex::Mips => {
+            let MipsLoaded { dim, norm2 } = reader.get()?;
+            Box::new(MipsIndex { inner: load_index(reader)?, dim, norm2 })
+        }
+        StoredIndex::Sparse(distance) => sparse::load_index(reader, distance)?,
+    })
+}
+
+impl PyNNDescent {
+    /// The pickle state of this index (see "Pickling" above), prepared first.
+    fn pickle_state(&self) -> PyResult<Vec<u8>> {
+        if self.index_data.search_enabled() {
+            self.install(|| self.index_data.prepare());
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(PICKLE_MAGIC);
+        out.extend_from_slice(&PICKLE_FORMAT_VERSION.to_le_bytes());
+        put(&mut out, env!("CARGO_PKG_VERSION"))?;
+        put(
+            &mut out,
+            &HeaderSaved {
+                n_points: &self.n_points,
+                dim: &self.dim,
+                normalize: &self.normalize,
+                mips: &self.mips,
+                n_neighbors: &self.n_neighbors,
+                n_jobs: &self.n_jobs,
+                args: &self.args,
+            },
+        )?;
+        self.index_data.save_state(&mut out)?;
+        Ok(out)
+    }
+
+    fn from_pickle_state(state: &[u8]) -> PyResult<Self> {
+        let rest = state
+            .strip_prefix(PICKLE_MAGIC.as_slice())
+            .ok_or_else(|| PyValueError::new_err("not a pickled RINND index"))?;
+        if rest.len() < 4 {
+            return Err(corrupt("truncated header"));
+        }
+        let (format, rest) = rest.split_at(4);
+        let format = u32::from_le_bytes(format.try_into().expect("four bytes"));
+        let mut reader = StateReader::new(rest);
+        let written_by: String = reader.get()?;
+        if format != PICKLE_FORMAT_VERSION {
+            return Err(PyValueError::new_err(format!(
+                "this RINND index was pickled by rinnd {written_by} in format version {format}; \
+                 rinnd {} reads only format version {PICKLE_FORMAT_VERSION}. Rebuild the index with this version",
+                env!("CARGO_PKG_VERSION"),
+            )));
+        }
+        let Header { n_points, dim, normalize, mips, n_neighbors, n_jobs, args } = reader.get()?;
+        let index_data = load_index(&mut reader)?;
+        reader.finish()?;
+        let query_scratch = if index_data.search_enabled() { vec![0.0; dim] } else { Vec::new() };
+        Ok(Self {
+            n_points,
+            dim,
+            normalize,
+            mips,
+            n_neighbors,
+            index_data,
+            query_scratch: Mutex::new(query_scratch),
+            thread_pool: thread_pool_for_n_jobs(n_jobs)?,
+            n_jobs,
+            args,
+        })
+    }
+}
+
+/// The version of the RINND library, as a string.
 #[pyfunction]
 fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// Check available SIMD support.
+/// The SIMD instruction sets available on this CPU, as a string.
+///
+/// RINND's distance kernels use AVX2, AVX-512 and AVX-512 VNNI where the CPU
+/// supports them.
 #[pyfunction]
 fn simd_info() -> String {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -3117,7 +4376,25 @@ fn simd_info() -> String {
         }
     }
 
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        // NEON is part of every AArch64 target Rust builds for; the int8
+        // build kernels also use SDOT where the CPU has it.
+        let mut features = Vec::new();
+        if cfg!(target_feature = "neon") {
+            features.push("NEON");
+        }
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            features.push("DotProd");
+        }
+        if features.is_empty() {
+            "Scalar (no SIMD)".to_string()
+        } else {
+            features.join(", ")
+        }
+    }
+
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     {
         "Scalar (non-x86 platform)".to_string()
     }

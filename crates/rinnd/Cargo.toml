@@ -27,10 +27,12 @@ x86-tiles = ["rinnd-core/x86-tiles"]
 generation-prefetch = ["rinnd-core/generation-prefetch"]
 
 [dependencies]
-rinnd-core = { path = "../rinnd-core", default-features = false, features = ["std", "rayon"] }
+rinnd-core = { path = "../rinnd-core", default-features = false, features = ["std", "rayon", "serde"] }
 rinnd-simd = { path = "../rinnd-simd" }
 pyo3 = { workspace = true }
 numpy = { workspace = true }
 rayon = { workspace = true }
+serde = { workspace = true }
+rmp-serde = { workspace = true }
 
 [dev-dependencies]

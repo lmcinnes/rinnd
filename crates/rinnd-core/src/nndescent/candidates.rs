@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CandidateBuildStats {
     /// Counting new-candidate occurrences for the candidate cap (zero without one).
     pub occurrence_seconds: f64,

@@ -102,6 +102,73 @@ impl PaddedAdjacency {
     }
 }
 
+/// The CSR arrays are serialized with whether the padded rows were built; the
+/// padded rows themselves are rebuilt on deserialization.
+#[cfg(feature = "serde")]
+mod serde_impl {
+    use super::{PaddedAdjacency, SearchGraph};
+
+    #[derive(serde::Serialize)]
+    struct SearchGraphRef<'a> {
+        #[serde(with = "crate::serde_le")]
+        indptr: &'a [i32],
+        #[serde(with = "crate::serde_le")]
+        indices: &'a [i32],
+        n_vertices: usize,
+        padded: bool,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct SearchGraphOwned {
+        #[serde(with = "crate::serde_le")]
+        indptr: Vec<i32>,
+        #[serde(with = "crate::serde_le")]
+        indices: Vec<i32>,
+        n_vertices: usize,
+        padded: bool,
+    }
+
+    impl serde::Serialize for SearchGraph {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            SearchGraphRef {
+                indptr: &self.indptr,
+                indices: &self.indices,
+                n_vertices: self.n_vertices,
+                padded: !self.padded.is_empty(),
+            }
+            .serialize(serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SearchGraph {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            use serde::de::Error;
+            let owned = SearchGraphOwned::deserialize(deserializer)?;
+            let consistent = owned.indptr.len() == owned.n_vertices + 1
+                && owned.indptr.first() == Some(&0)
+                && owned.indptr.windows(2).all(|pair| pair[0] <= pair[1])
+                && owned.indptr.last().map(|&end| end as usize) == Some(owned.indices.len())
+                && owned
+                    .indices
+                    .iter()
+                    .all(|&neighbor| neighbor < 0 || (neighbor as usize) < owned.n_vertices);
+            if !consistent {
+                return Err(D::Error::custom("inconsistent search graph"));
+            }
+            let mut graph = SearchGraph {
+                indptr: owned.indptr,
+                indices: owned.indices,
+                n_vertices: owned.n_vertices,
+                padded: PaddedAdjacency::default(),
+            };
+            if owned.padded {
+                graph.build_padded();
+            }
+            Ok(graph)
+        }
+    }
+}
+
 impl SearchGraph {
     /// Create a new empty search graph.
     pub fn new(n_vertices: usize) -> Self {
@@ -459,6 +526,39 @@ impl SearchGraph {
         pruning_degree_multiplier: f32,
         extra_edges: Option<&[Vec<(i32, f32)>]>,
     ) -> (Self, f32) {
+        let pair_distance = |c: i32, j: i32| {
+            let (c_start, j_start) = (c as usize * dim, j as usize * dim);
+            dist.distance(&data[c_start..c_start + dim], &data[j_start..j_start + dim])
+        };
+        Self::from_dense_diversified_with(
+            neighbor_indices,
+            neighbor_distances,
+            n_points,
+            k,
+            &pair_distance,
+            diversify_prob,
+            diversify_relax,
+            reverse_diversify,
+            pruning_degree_multiplier,
+            extra_edges,
+        )
+    }
+
+    /// [`Self::from_dense_diversified`] with the distances between points
+    /// given by `pair_distance(c, j)` (in the scale of `neighbor_distances`),
+    /// for data that is not stored as dense rows.
+    pub fn from_dense_diversified_with<F: Fn(i32, i32) -> f32 + Sync>(
+        neighbor_indices: &[i32],
+        neighbor_distances: &[f32],
+        n_points: usize,
+        k: usize,
+        pair_distance: &F,
+        diversify_prob: f32,
+        diversify_relax: f32,
+        reverse_diversify: bool,
+        pruning_degree_multiplier: f32,
+        extra_edges: Option<&[Vec<(i32, f32)>]>,
+    ) -> (Self, f32) {
         use rayon::prelude::*;
 
         let max_degree = (pruning_degree_multiplier * k as f32).round() as usize;
@@ -474,9 +574,7 @@ impl SearchGraph {
                 diversify_row(
                     row_indices,
                     row_dists,
-                    data,
-                    dim,
-                    dist,
+                    pair_distance,
                     diversify_prob,
                     diversify_relax,
                     max_degree,
@@ -539,9 +637,7 @@ impl SearchGraph {
                     row_indices,
                     row_data,
                     &order,
-                    data,
-                    dim,
-                    dist,
+                    pair_distance,
                     diversify_prob,
                     diversify_relax,
                     max_degree,
@@ -634,12 +730,10 @@ fn weighted_union_pruned(
 ///
 /// Implements relative-neighborhood graph pruning: a neighbor j is kept only
 /// if no previously-retained neighbor c is closer to j than the query is to j.
-fn diversify_row<D: Distance<f32>>(
+fn diversify_row<F: Fn(i32, i32) -> f32>(
     row_indices: &[i32],
     row_dists: &[f32],
-    data: &[f32],
-    dim: usize,
-    dist: &D,
+    pair_distance: &F,
     prune_probability: f32,
     relax: f32,
     max_degree: usize,
@@ -656,9 +750,7 @@ fn diversify_row<D: Distance<f32>>(
         let mut keep = true;
         for &(c, _d_ic) in &retained {
             // Check if retained neighbor c is closer to j than i is to j
-            let c_start = (c as usize) * dim;
-            let j_start = (j as usize) * dim;
-            let d_cj = dist.distance(&data[c_start..c_start + dim], &data[j_start..j_start + dim]);
+            let d_cj = pair_distance(c, j);
             if _d_ic > f32::MIN_POSITIVE && relax * d_cj < d_ij {
                 if prune_probability >= 1.0 || rand::thread_rng().gen::<f32>() < prune_probability {
                     keep = false;
@@ -681,13 +773,11 @@ fn diversify_row<D: Distance<f32>>(
 /// Diversify a CSR row given a sorted order (for reverse graph diversification).
 ///
 /// Returns retained neighbor indices and their original edge distances.
-fn diversify_sorted_csr<D: Distance<f32>>(
+fn diversify_sorted_csr<F: Fn(i32, i32) -> f32>(
     row_indices: &[i32],
     row_data: &[f32],
     sorted_order: &[usize],
-    data: &[f32],
-    dim: usize,
-    dist: &D,
+    pair_distance: &F,
     prune_probability: f32,
     relax: f32,
     max_degree: usize,
@@ -706,9 +796,7 @@ fn diversify_sorted_csr<D: Distance<f32>>(
         for idx in 0..retained_indices.len() {
             let c = retained_indices[idx];
             let d_ic: f32 = retained_data[idx];
-            let c_start = (c as usize) * dim;
-            let j_start = (j as usize) * dim;
-            let d_cj = dist.distance(&data[c_start..c_start + dim], &data[j_start..j_start + dim]);
+            let d_cj = pair_distance(c, j);
             if d_ic > f32::MIN_POSITIVE && relax * d_cj < d_ij {
                 if prune_probability >= 1.0 || rand::thread_rng().gen::<f32>() < prune_probability {
                     keep = false;
@@ -776,6 +864,34 @@ fn transpose_csr(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serde_round_trip_rebuilds_padded_rows_and_rejects_inconsistent_graphs() {
+        let round_trip = |graph: &SearchGraph| {
+            rmp_serde::from_slice::<SearchGraph>(&rmp_serde::to_vec_named(graph).unwrap())
+        };
+        let mut graph = SearchGraph::from_dense(&[1, 2, 0, -1, 0, 1], 3, 2);
+        let unpadded = round_trip(&graph).unwrap();
+        assert!(unpadded.padded.is_empty());
+
+        graph.build_padded();
+        let restored = round_trip(&graph).unwrap();
+        assert_eq!(restored.indptr, graph.indptr);
+        assert_eq!(restored.indices, graph.indices);
+        assert_eq!(restored.n_vertices, graph.n_vertices);
+        assert!(!restored.padded.is_empty());
+        for vertex in 0..3 {
+            assert_eq!(restored.search_row(vertex), graph.search_row(vertex));
+        }
+
+        let mut out_of_range = graph.clone();
+        out_of_range.indices[0] = 3;
+        assert!(round_trip(&out_of_range).is_err());
+        let mut wrong_rows = graph.clone();
+        wrong_rows.n_vertices = 4;
+        assert!(round_trip(&wrong_rows).is_err());
+    }
 
     #[test]
     fn test_from_dense() {

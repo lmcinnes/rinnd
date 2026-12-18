@@ -9,10 +9,13 @@ use crate::heap::NeighborHeap;
 ///
 /// Each point has exactly k neighbors stored in row-major order.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct NeighborGraph {
     /// Neighbor indices, shape (n_points × k)
+    #[cfg_attr(feature = "serde", serde(with = "crate::serde_le"))]
     pub indices: Vec<i32>,
     /// Distances to neighbors, shape (n_points × k)
+    #[cfg_attr(feature = "serde", serde(with = "crate::serde_le"))]
     pub distances: Vec<f32>,
     /// Number of points
     pub n_points: usize,

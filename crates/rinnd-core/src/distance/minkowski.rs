@@ -9,6 +9,16 @@ use super::traits::Distance;
 pub struct Manhattan;
 
 impl Distance<f32> for Manhattan {
+    const USE_DISTANCE_FOUR: bool = cfg!(all(target_arch = "aarch64", target_feature = "neon"));
+
+    #[inline]
+    fn distance_four(&self, query: &[f32], candidates: [&[f32]; 4]) -> [f32; 4] {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        return super::neon::manhattan_four(query, candidates);
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        candidates.map(|candidate| self.distance(query, candidate))
+    }
+
     #[inline]
     fn distance(&self, a: &[f32], b: &[f32]) -> f32 {
         debug_assert_eq!(a.len(), b.len());

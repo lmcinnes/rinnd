@@ -257,14 +257,19 @@ fn initialize_quantized<F: Fn(i32) -> f32>(
     }
 }
 
+/// Top the seeds up with random points, as pynndescent does: when the tree
+/// leaves gave fewer than `n_seeds` points, draw `n_seeds` minus that many
+/// random points, skipping ones already scored. Searches from an index pass
+/// `n_seeds = min(k, n_neighbors + 1)` (pynndescent's graph counts each
+/// point itself among its neighbours).
 fn fill_random<F: Fn(i32) -> f32>(
     n_points: usize,
-    k: usize,
+    n_seeds: usize,
     distance_to: &F,
     rng: &mut FastRng,
     workspace: &mut SearchWorkspace,
 ) {
-    for _ in 0..k.saturating_sub(workspace.seed_set.len()) {
+    for _ in 0..n_seeds.saturating_sub(workspace.seed_set.len()) {
         let idx = rng.next_index(n_points) as i32;
         if !workspace.visited.check_and_mark(idx) {
             let d = distance_to(idx);
@@ -407,6 +412,7 @@ fn search<D: Distance<f32>>(
     tree_leaf_budget: usize,
     distance: &D,
     k: usize,
+    n_seeds: usize,
     epsilon: f32,
     min_distance: f32,
     rng: &mut FastRng,
@@ -425,10 +431,7 @@ fn search<D: Distance<f32>>(
     );
     let distance_to =
         |idx: i32| distance.distance(query, &data[idx as usize * dim..(idx as usize + 1) * dim]);
-    // Random seeds only when the trees give none (see greedy_search_affine_into).
-    if workspace.seed_set.is_empty() {
-        fill_random(graph.n_vertices, k, &distance_to, rng, workspace);
-    }
+    fill_random(graph.n_vertices, n_seeds, &distance_to, rng, workspace);
     if D::USE_DISTANCE_FOUR && dim >= 32 {
         traverse_four(query, data, dim, graph, epsilon, min_distance, distance, workspace);
     } else {
@@ -448,6 +451,7 @@ pub fn greedy_search_with_workspace_initialized<D: Distance<f32>>(
     tree_leaf_budget: usize,
     distance: &D,
     k: usize,
+    n_seeds: usize,
     epsilon: f32,
     min_distance: f32,
     rng: &mut FastRng,
@@ -462,6 +466,7 @@ pub fn greedy_search_with_workspace_initialized<D: Distance<f32>>(
         tree_leaf_budget,
         distance,
         k,
+        n_seeds,
         epsilon,
         min_distance,
         rng,
@@ -479,6 +484,7 @@ pub fn greedy_search_with_workspace<D: Distance<f32>>(
     tree_leaf_budget: usize,
     distance: &D,
     k: usize,
+    n_seeds: usize,
     epsilon: f32,
     min_distance: f32,
     rng: &mut FastRng,
@@ -493,6 +499,7 @@ pub fn greedy_search_with_workspace<D: Distance<f32>>(
         tree_leaf_budget,
         distance,
         k,
+        n_seeds,
         epsilon,
         min_distance,
         rng,
@@ -509,6 +516,7 @@ pub fn greedy_search_indices_with_workspace_initialized<D: Distance<f32>>(
     tree_leaf_budget: usize,
     distance: &D,
     k: usize,
+    n_seeds: usize,
     epsilon: f32,
     min_distance: f32,
     rng: &mut FastRng,
@@ -523,6 +531,7 @@ pub fn greedy_search_indices_with_workspace_initialized<D: Distance<f32>>(
         tree_leaf_budget,
         distance,
         k,
+        n_seeds,
         epsilon,
         min_distance,
         rng,
@@ -540,6 +549,7 @@ pub fn greedy_search_indices_with_workspace<D: Distance<f32>>(
     tree_leaf_budget: usize,
     distance: &D,
     k: usize,
+    n_seeds: usize,
     epsilon: f32,
     min_distance: f32,
     rng: &mut FastRng,
@@ -554,6 +564,7 @@ pub fn greedy_search_indices_with_workspace<D: Distance<f32>>(
         tree_leaf_budget,
         distance,
         k,
+        n_seeds,
         epsilon,
         min_distance,
         rng,
@@ -572,6 +583,7 @@ pub fn greedy_search_quantized_i8_with_workspace_initialized(
     trees: &[FlatTree],
     tree_leaf_budget: usize,
     k: usize,
+    n_seeds: usize,
     epsilon: f32,
     min_distance: f32,
     rng: &mut FastRng,
@@ -598,7 +610,7 @@ pub fn greedy_search_quantized_i8_with_workspace_initialized(
         rng,
         workspace,
     );
-    fill_random(graph.n_vertices, k, &distance_to, rng, workspace);
+    fill_random(graph.n_vertices, n_seeds, &distance_to, rng, workspace);
     traverse(
         Some(data),
         dim,
@@ -623,6 +635,7 @@ pub fn greedy_search_quantized_i8_with_workspace(
     trees: &[FlatTree],
     tree_leaf_budget: usize,
     k: usize,
+    n_seeds: usize,
     epsilon: f32,
     min_distance: f32,
     rng: &mut FastRng,
@@ -639,6 +652,7 @@ pub fn greedy_search_quantized_i8_with_workspace(
         trees,
         tree_leaf_budget,
         k,
+        n_seeds,
         epsilon,
         min_distance,
         rng,
@@ -654,6 +668,7 @@ pub fn greedy_search_quantized_custom_with_workspace_initialized<F: Fn(i32) -> f
     trees: &[FlatTree],
     tree_leaf_budget: usize,
     k: usize,
+    n_seeds: usize,
     epsilon: f32,
     min_distance: f32,
     rng: &mut FastRng,
@@ -675,7 +690,7 @@ pub fn greedy_search_quantized_custom_with_workspace_initialized<F: Fn(i32) -> f
         rng,
         workspace,
     );
-    fill_random(graph.n_vertices, k, &distance_to, rng, workspace);
+    fill_random(graph.n_vertices, n_seeds, &distance_to, rng, workspace);
     traverse::<i8, _>(
         None,
         0,
@@ -686,6 +701,49 @@ pub fn greedy_search_quantized_custom_with_workspace_initialized<F: Fn(i32) -> f
         workspace,
         usize::MAX,
     );
+    workspace.result_heap.clone().into_sorted()
+}
+
+/// Greedy search seeded by a caller's tree search, for data not stored as
+/// dense rows (e.g. sparse rows).
+///
+/// `find_leaves(rng, frontier, leaves)` writes the `(start, end)` ranges of
+/// `tree_indices` the search starts from into `leaves` (`frontier` is
+/// scratch); their points are scored with `distance_to`. When they hold fewer
+/// than `n_seeds` points, `n_seeds` minus that many random points are drawn
+/// (skipping ones already scored), as in pynndescent (see `fill_random`). The graph is then traversed as by
+/// [`greedy_search_with_workspace_initialized`]. Returns the sorted results.
+pub fn greedy_search_from_leaves<L, F>(
+    tree_indices: &[i32],
+    find_leaves: L,
+    graph: &SearchGraph,
+    k: usize,
+    n_seeds: usize,
+    epsilon: f32,
+    min_distance: f32,
+    rng: &mut FastRng,
+    workspace: &mut SearchWorkspace,
+    distance_to: F,
+) -> (Vec<i32>, Vec<f32>)
+where
+    L: FnOnce(&mut FastRng, &mut Vec<(f32, usize)>, &mut Vec<(usize, usize)>),
+    F: Fn(i32) -> f32,
+{
+    workspace.reset(graph.n_vertices, k);
+    let mut leaves = std::mem::take(&mut workspace.tree_leaves);
+    find_leaves(rng, &mut workspace.tree_frontier, &mut leaves);
+    for &(start, end) in &leaves {
+        for &idx in &tree_indices[start..end] {
+            if idx >= 0 && !workspace.visited.check_and_mark(idx) {
+                let d = distance_to(idx);
+                workspace.result_heap.push(d, idx);
+                workspace.seed_set.push(d, idx);
+            }
+        }
+    }
+    workspace.tree_leaves = leaves;
+    fill_random(graph.n_vertices, n_seeds, &distance_to, rng, workspace);
+    traverse::<f32, _>(None, 0, graph, epsilon, min_distance, &distance_to, workspace, usize::MAX);
     workspace.result_heap.clone().into_sorted()
 }
 
@@ -914,6 +972,7 @@ pub fn greedy_search<D: Distance<f32>>(
     tree_leaf_budget: usize,
     distance: &D,
     k: usize,
+    n_seeds: usize,
     epsilon: f32,
     min_distance: f32,
     rng: &mut FastRng,
@@ -928,6 +987,7 @@ pub fn greedy_search<D: Distance<f32>>(
         tree_leaf_budget,
         distance,
         k,
+        n_seeds,
         epsilon,
         min_distance,
         rng,
@@ -946,6 +1006,7 @@ pub fn batch_search<D: Distance<f32> + Sync>(
     tree_leaf_budget: usize,
     distance: &D,
     k: usize,
+    n_seeds: usize,
     epsilon: f32,
     min_distance: f32,
     seed: u64,
@@ -964,6 +1025,7 @@ pub fn batch_search<D: Distance<f32> + Sync>(
                 tree_leaf_budget,
                 distance,
                 k,
+                n_seeds,
                 epsilon,
                 min_distance,
                 &mut rng,
@@ -988,6 +1050,37 @@ pub fn batch_search<D: Distance<f32> + Sync>(
 mod tests {
     use super::*;
     use crate::distance::SquaredEuclidean;
+
+    #[test]
+    fn search_from_leaves_tops_up_seeds_to_n_seeds() {
+        // No edges: the result holds exactly the seeds.
+        let graph = SearchGraph::new(1000);
+        let tree_indices: Vec<i32> = (0..1000).collect();
+        let count = |leaf: usize, n_seeds: usize| {
+            let mut workspace = SearchWorkspace::new(1000, 50);
+            let (indices, _) = greedy_search_from_leaves(
+                &tree_indices,
+                |_, _, leaves| {
+                    if leaf > 0 {
+                        leaves.push((0, leaf));
+                    }
+                },
+                &graph,
+                50,
+                n_seeds,
+                0.1,
+                0.0,
+                &mut FastRng::new(7),
+                &mut workspace,
+                |idx| idx as f32,
+            );
+            indices.iter().filter(|&&i| i >= 0).count()
+        };
+        assert_eq!(count(0, 15), 15);
+        assert_eq!(count(4, 15), 15); // 4 leaf points and 11 random draws (distinct here)
+        assert_eq!(count(20, 15), 20); // a full leaf: no random draws
+        assert_eq!(count(0, 0), 0);
+    }
 
     #[test]
     fn mips_seeds_deduplicate_against_leaves_and_keep_losers_reachable() {
@@ -1053,11 +1146,11 @@ mod tests {
                 for query_row in 0..8 {
                     let query = &data[query_row * dimension..(query_row + 1) * dimension];
                     let expected = greedy_search_with_workspace(
-                        query, &data, dimension, &graph, &[], 1, &Individual(distance.clone()), 10,
+                        query, &data, dimension, &graph, &[], 1, &Individual(distance.clone()), 10, 10,
                         epsilon, 0.0, &mut FastRng::new(42), &mut workspace,
                     );
                     let actual = greedy_search_with_workspace(
-                        query, &data, dimension, &graph, &[], 1, &distance, 10,
+                        query, &data, dimension, &graph, &[], 1, &distance, 10, 10,
                         epsilon, 0.0, &mut FastRng::new(42), &mut workspace,
                     );
                     assert_eq!(actual.0, expected.0);
@@ -1103,11 +1196,11 @@ mod tests {
             for query_row in 0..8 {
                 let query = &data[query_row * dimension..(query_row + 1) * dimension];
                 let expected = greedy_search_with_workspace(
-                    query, &data, dimension, &graph, &[], 1, &SquaredEuclidean, 10, epsilon,
+                    query, &data, dimension, &graph, &[], 1, &SquaredEuclidean, 10, 10, epsilon,
                     0.0, &mut FastRng::new(42), &mut workspace,
                 );
                 let actual = greedy_search_with_workspace(
-                    query, &data, dimension, &padded, &[], 1, &SquaredEuclidean, 10, epsilon,
+                    query, &data, dimension, &padded, &[], 1, &SquaredEuclidean, 10, 10, epsilon,
                     0.0, &mut FastRng::new(42), &mut workspace,
                 );
                 assert_eq!(actual, expected);

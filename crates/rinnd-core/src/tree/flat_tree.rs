@@ -11,8 +11,10 @@ use crate::rng::FastRng;
 ///
 /// This matches PyNNDescent's FlatTree structure.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FlatTree {
     /// Hyperplane vectors for each internal node, shape (n_nodes × dim)
+    #[cfg_attr(feature = "serde", serde(with = "crate::serde_le"))]
     pub hyperplanes: Vec<f32>,
     /// Hyperplane offsets for each internal node
     pub offsets: Vec<f32>,
@@ -20,6 +22,7 @@ pub struct FlatTree {
     /// Negative values indicate leaves: -children[node] gives the range
     pub children: Vec<[i32; 2]>,
     /// Point indices in leaf order
+    #[cfg_attr(feature = "serde", serde(with = "crate::serde_le"))]
     pub indices: Vec<i32>,
     /// Dimension of data
     pub dim: usize,
@@ -32,11 +35,14 @@ pub struct FlatTree {
 /// Each hyperplane has an independent symmetric scale. Offsets remain FP32;
 /// topology and leaf index storage are preserved exactly.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct QuantizedFlatTree {
+    #[cfg_attr(feature = "serde", serde(with = "crate::serde_le"))]
     pub hyperplanes: Vec<i8>,
     pub scales: Vec<f32>,
     pub offsets: Vec<f32>,
     pub children: Vec<[i32; 2]>,
+    #[cfg_attr(feature = "serde", serde(with = "crate::serde_le"))]
     pub indices: Vec<i32>,
     pub dim: usize,
     pub n_nodes: usize,

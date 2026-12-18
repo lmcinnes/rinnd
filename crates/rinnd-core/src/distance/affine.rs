@@ -33,6 +33,7 @@ pub mod mips_fit;
 
 /// The distance the codes approximate.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum AffineKind {
     /// Squared euclidean distance.
     SquaredEuclidean,
@@ -86,6 +87,7 @@ pub const MAX_PROJECTED_FRACTION: f64 = 2.0 / 3.0;
 /// distances use the centred projected query `P^T (q - mean)`, and dot
 /// products `<q, x> ~ <q, mean> + <P^T q, P^T (x - mean)>`.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PcaProjection {
     /// Data mean.
     pub mean: Vec<f32>,
@@ -98,6 +100,8 @@ pub struct PcaProjection {
     pub dim: usize,
     /// Output dimension.
     pub n_components: usize,
+    /// Detected on this CPU (also when deserialized).
+    #[cfg_attr(feature = "serde", serde(skip, default = "avx2_available"))]
     use_avx2: bool,
 }
 
@@ -299,6 +303,7 @@ const CLIP_SAMPLE_ROWS: usize = 100_000;
 
 /// Affine 8-bit or 4-bit codes for a set of vectors.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AffineCodes {
     /// Code rows, `stride` bytes each (zero padded), 64-byte aligned.
     codes: AlignedBytes,
@@ -315,9 +320,12 @@ pub struct AffineCodes {
     /// Mean code at each (nibble, byte) position, laid out like the weights.
     means: Vec<f32>,
     /// Per row `|scale * c|^2` (squared euclidean codes only).
+    #[cfg_attr(feature = "serde", serde(with = "crate::serde_le"))]
     norms: Vec<f32>,
     n_rows: usize,
     kind: AffineKind,
+    /// Detected on this CPU (also when deserialized).
+    #[cfg_attr(feature = "serde", serde(skip, default = "DetectedKernel::detect"))]
     kernel: DetectedKernel,
     /// Optional starting points for maximum inner product search, in search order.
     mips_entries: Vec<i32>,
@@ -1221,6 +1229,7 @@ pub(crate) struct RowQuery {
 /// largest absolute value, so every stored value lies in [-1, 1] and nothing
 /// overflows. Rows are padded to whole 64-byte lines and stored aligned.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct HalfRows {
     bytes: AlignedBytes,
     /// Values per (padded) row: a multiple of 32.
@@ -1231,6 +1240,8 @@ pub struct HalfRows {
     pub scale: f32,
     n_rows: usize,
     kind: AffineKind,
+    /// Detected on this CPU (also when deserialized).
+    #[cfg_attr(feature = "serde", serde(skip, default = "HalfSimd::detect"))]
     simd: HalfSimd,
 }
 

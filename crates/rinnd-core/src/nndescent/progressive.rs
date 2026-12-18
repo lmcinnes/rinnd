@@ -26,11 +26,13 @@ use rayon::prelude::*;
 /// Precision for the leaf join and early NN-descent iterations.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ProgressiveBuild {
-    /// Use SQ8 for supported Euclidean and normalized cosine distances.
-    /// MIPS retains the [`MIN_DIMENSION`] threshold after augmentation.
+    /// Use SQ8 for supported Euclidean and normalized cosine distances, up
+    /// to [`MAX_CODE_BYTES`] features. MIPS retains the [`MIN_DIMENSION`]
+    /// threshold after augmentation.
     #[default]
     Auto,
-    /// SQ8 whenever the distance has a code form.
+    /// SQ8 whenever the distance has a code form, up to [`MAX_CODE_BYTES`]
+    /// features.
     Always,
     /// Packed 4-bit codes for supported distances, followed by exact rescoring.
     Sq4,
@@ -41,6 +43,11 @@ pub enum ProgressiveBuild {
 /// Boundary for short-vector sampling and precision handoff. Also the
 /// minimum internal dimension for automatic progressive MIPS builds.
 pub const MIN_DIMENSION: usize = 512;
+
+/// Above this many features the codes' i32 dot products (255 x 128 per
+/// feature at most) could overflow, so no build runs progressively:
+/// pynndescent's `MAX_CODE_BYTES`.
+pub const MAX_CODE_BYTES: usize = i32::MAX as usize / (255 * 128);
 
 /// Width of the SQ8 phase's heaps, relative to `n_neighbors`.
 pub const APPROX_WIDTH: f32 = 1.25;
@@ -71,7 +78,7 @@ pub(crate) fn code_kind<D: Distance<f32>>(
     n_neighbors: usize,
 ) -> Option<AffineKind> {
     let kind = distance.build_code_kind()?;
-    if n_points <= n_neighbors + 1 {
+    if n_points <= n_neighbors + 1 || dim > MAX_CODE_BYTES {
         return None;
     }
     match mode {
@@ -351,6 +358,16 @@ impl CodePairs {
 }
 
 impl PairSource for CodePairs {
+    #[inline(always)]
+    fn leaf_pairs(&self, leaf: &[i32], tile: bool, emit: impl FnMut(i32, i32, f32)) {
+        CodePairs::leaf_pairs(self, leaf, tile, emit)
+    }
+
+    #[inline(always)]
+    fn direct_leaves(&self, graph: &mut NeighborHeap, leaves: &[&[i32]], tile: bool) -> bool {
+        super::leaves::direct(graph, leaves, self, tile)
+    }
+
     #[inline]
     fn tiled_prefix(
         &self, new: &[i32], old: &[i32], root: impl Fn(i32) -> f32,
@@ -559,6 +576,16 @@ mod tests {
     use crate::distance::{DirectNormalizedCosine, SquaredEuclidean};
     use crate::nndescent::FloatPairs;
     use crate::rng::FastRng;
+
+    #[test]
+    fn progressive_builds_stop_where_code_dot_products_could_overflow() {
+        let kind = |mode, dim| code_kind(mode, &SquaredEuclidean, 1000, dim, 10).is_some();
+        assert_eq!(MAX_CODE_BYTES, 65_793);
+        for mode in [ProgressiveBuild::Auto, ProgressiveBuild::Always] {
+            assert!(kind(mode, MAX_CODE_BYTES));
+            assert!(!kind(mode, MAX_CODE_BYTES + 1));
+        }
+    }
 
     fn clustered(n: usize, dim: usize, seed: u64) -> Vec<f32> {
         let mut rng = FastRng::new(seed);

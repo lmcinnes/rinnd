@@ -51,6 +51,7 @@ memmap2 = { workspace = true, optional = true }
 criterion = { workspace = true }
 approx = { workspace = true }
 rand_chacha = { workspace = true }
+rmp-serde = { workspace = true }
 
 [[bench]]
 name = "distance"

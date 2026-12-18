@@ -995,7 +995,6 @@ pub fn greedy_search<D: Distance<f32>>(
     )
 }
 
-#[cfg(feature = "rayon")]
 pub fn batch_search<D: Distance<f32> + Sync>(
     queries: &[f32],
     n_queries: usize,

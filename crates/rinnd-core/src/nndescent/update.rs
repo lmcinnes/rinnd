@@ -86,7 +86,6 @@ pub fn apply_updates(graph: &mut NeighborHeap, updates: &[Update]) -> usize {
 ///
 /// Divides vertices into blocks and assigns each block to a thread.
 /// Each thread only updates vertices in its block, ensuring lock-free updates.
-#[cfg(feature = "rayon")]
 pub mod parallel {
     use super::*;
     use rayon::prelude::*;

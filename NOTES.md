@@ -65,11 +65,12 @@ retain the existing distance fallbacks. The minimum supported Rust version is 1.
 To disable all ten optimizations for a core-only build:
 
 ```bash
-cargo build -p rinnd-core --release --no-default-features --features std,rayon
+cargo build -p rinnd-core --release --no-default-features
 ```
 
-Rust dependencies can use `default-features = false, features = ["std", "rayon"]`
-and add individual optimization features as needed. Cargo features are additive;
+Rust dependencies can use `default-features = false` (`std` and `rayon` are always
+enabled; the features of those names are kept for compatibility) and add
+individual optimization features as needed. Cargo features are additive;
 another dependency enabling core defaults will re-enable the optimizations.
 For Python:
 

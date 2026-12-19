@@ -106,6 +106,20 @@ pub struct PcaProjection {
 }
 
 impl PcaProjection {
+    /// Check a (deserialized) projection's arrays agree with its shape.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let consistent = self.dim > 0
+            && self.n_components > 0
+            && self.mean.len() == self.dim
+            && self.column_scale.len() == self.n_components
+            && Some(self.projection8.len()) == self.dim.checked_mul(self.n_components);
+        if consistent {
+            Ok(())
+        } else {
+            Err("projection arrays do not match its shape")
+        }
+    }
+
     /// Fit on up to `sample_size` rows of `data`; None when the requested
     /// components exceed [`MAX_PROJECTED_FRACTION`] of the features.
     pub fn fit(data: &[f32], dim: usize, dims: ProjectionDims, sample_size: usize, seed: u64) -> Option<Self> {
@@ -332,6 +346,36 @@ pub struct AffineCodes {
 }
 
 impl AffineCodes {
+    /// Check (deserialized) codes agree with their shape, so that the
+    /// whole-line kernels stay in bounds: rows of `stride` bytes, a whole
+    /// number of 64-byte lines holding `dim` codes, and per-feature and
+    /// per-position arrays of matching sizes.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !(self.bits == 8 || self.bits == 4) || self.dim == 0 {
+            return Err("codes have an unsupported shape");
+        }
+        let code_bytes = if self.bits == 8 { self.dim } else { self.dim.div_ceil(2) };
+        let halves = if self.bits == 8 { 1 } else { 2 };
+        let consistent = self.stride == code_bytes.div_ceil(LINE) * LINE
+            && Some(self.codes.len()) == self.n_rows.checked_mul(self.stride)
+            && self.offsets.len() == self.dim
+            && self.scales.len() == self.dim
+            && self.means.len() == halves * self.stride
+            && (self.norms.is_empty() || self.norms.len() == self.n_rows)
+            && (self.kind != AffineKind::SquaredEuclidean || self.norms.len() == self.n_rows)
+            && self.mips_entries.iter().all(|&entry| entry >= 0 && (entry as usize) < self.n_rows);
+        if consistent {
+            Ok(())
+        } else {
+            Err("code arrays do not match their shape")
+        }
+    }
+
+    /// Number of coded rows.
+    pub fn n_rows(&self) -> usize {
+        self.n_rows
+    }
+
     /// Encode `data` (`dim` values per row) with 8-bit codes over each
     /// feature's full range.
     pub fn encode(data: &[f32], dim: usize, kind: AffineKind) -> Self {
@@ -1262,6 +1306,24 @@ pub struct HalfQuery {
 }
 
 impl HalfRows {
+    /// Check (deserialized) float16 rows agree with their shape: rows of
+    /// `stride` values, a whole number of 32-value blocks holding `dim`.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let consistent = self.dim > 0
+            && self.stride == self.dim.div_ceil(LINE / 2) * (LINE / 2)
+            && self.n_rows.checked_mul(self.stride).and_then(|n| n.checked_mul(2)) == Some(self.bytes.len());
+        if consistent {
+            Ok(())
+        } else {
+            Err("float16 rows do not match their shape")
+        }
+    }
+
+    /// Number of rows.
+    pub fn n_rows(&self) -> usize {
+        self.n_rows
+    }
+
     /// Store `data` (`dim` values per row) as float16 for `kind` distances.
     pub fn encode(data: &[f32], dim: usize, kind: AffineKind) -> Self {
         Self::encode_columns(data, dim, dim, kind)
@@ -1540,6 +1602,35 @@ fn avx2_available() -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn validate_checks_codes_and_rows() {
+        use super::*;
+        let (n, dim) = (50, 37);
+        let data: Vec<f32> = (0..n * dim).map(|i| ((i * 7919) % 97) as f32 / 97.0).collect();
+        for bits in [8, 4] {
+            let codes = AffineCodes::encode_bits(&data, dim, AffineKind::SquaredEuclidean, bits, None);
+            assert!(codes.validate().is_ok());
+            assert_eq!(codes.n_rows(), n);
+            let mut broken = codes.clone();
+            broken.stride = 32;
+            assert!(broken.validate().is_err());
+            let mut broken = codes.clone();
+            broken.n_rows += 1;
+            assert!(broken.validate().is_err());
+            let mut broken = codes.clone();
+            broken.offsets.pop();
+            assert!(broken.validate().is_err());
+            let mut broken = codes.clone();
+            broken.mips_entries = vec![n as i32];
+            assert!(broken.validate().is_err());
+        }
+        let rows = HalfRows::encode(&data, dim, AffineKind::SquaredEuclidean);
+        assert!(rows.validate().is_ok());
+        let mut broken = rows.clone();
+        broken.stride = 16;
+        assert!(broken.validate().is_err());
+    }
+
     use super::*;
     use crate::rng::FastRng;
 

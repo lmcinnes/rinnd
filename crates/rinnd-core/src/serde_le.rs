@@ -6,9 +6,6 @@
 //! more bytes for `f32`) and encode one element at a time. A byte string is the
 //! array's own bytes, in the same order on every platform.
 
-#[cfg(not(feature = "std"))]
-use alloc::vec::Vec;
-
 use core::fmt;
 use core::marker::PhantomData;
 use serde::de::{Error, Visitor};

@@ -13,8 +13,9 @@ categories = ["algorithms", "science"]
 
 [features]
 default = ["std", "rayon", "batched-euclidean", "batched-angular", "compact-candidates", "batched-leaves", "candidate-membership", "candidate-workspace", "active-candidates", "hybrid-forest", "tiled-leaves", "generation-prefetch"]
+# std and rayon are always required; this feature is kept so existing feature lists still resolve.
 std = []
-rayon = ["dep:rayon"]
+rayon = []
 mmap = ["dep:memmap2"]
 serde = ["dep:serde", "dep:bincode"]
 bench-internals = ["dep:memmap2"]
@@ -38,7 +39,7 @@ generation-prefetch = []
 packed-updates = []
 
 [dependencies]
-rayon = { workspace = true, optional = true }
+rayon = { workspace = true }
 num-traits = { workspace = true }
 ordered-float = { workspace = true }
 rand = { workspace = true }

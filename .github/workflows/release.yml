@@ -77,7 +77,7 @@ jobs:
       - name: Test source distribution
         run: |
           uv venv
-          uv pip install pytest dist/*.tar.gz
+          uv pip install pytest scipy msgpack dist/*.tar.gz
           uv run --no-project python -m pytest tests -v
 
       - name: Upload sdist as artifact

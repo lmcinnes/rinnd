@@ -65,11 +65,12 @@ retain the existing distance fallbacks. The minimum supported Rust version is 1.
 To disable all ten optimizations for a core-only build:
 
 ```bash
-cargo build -p rinnd-core --release --no-default-features --features std,rayon
+cargo build -p rinnd-core --release --no-default-features
 ```
 
-Rust dependencies can use `default-features = false, features = ["std", "rayon"]`
-and add individual optimization features as needed. Cargo features are additive;
+Rust dependencies can use `default-features = false` (`std` and `rayon` are always
+enabled; the features of those names are kept for compatibility) and add
+individual optimization features as needed. Cargo features are additive;
 another dependency enabling core defaults will re-enable the optimizations.
 For Python:
 
@@ -446,7 +447,7 @@ choose `k <= rerank_width <= candidate_width`. Use `rerank_width=0` to
 return approximate results from the explicit-width query methods. With no
 widths they use the index's `query()` widths; a `candidate_width` alone
 reranks every candidate. When `candidate_width=0`, they keep
-`max(k, rerank_width)` and rerank only if `rerank_width > k`. Quantized
+`max(k, rerank_width)` and rerank `rerank_width` of them. Quantized
 batches are searched in parallel. The ordinary `query_one` and `query_one_indices`
 methods use the index's constructor settings. By default they keep and
 rerank `2*k` finalists for affine search. Single-vector methods run on the calling

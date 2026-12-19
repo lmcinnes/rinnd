@@ -128,46 +128,61 @@ pub enum VertexOrder {
     Rcm,
 }
 
-fn resolve_quantized_candidate_width(
-    k: usize,
-    candidate_width: usize,
-    rerank_width: usize,
-) -> usize {
-    let resolved = if candidate_width == 0 {
-        k.max(rerank_width)
-    } else {
-        candidate_width
-    };
-    assert!(
-        resolved >= k,
-        "quantized candidate width must be at least k"
-    );
-    assert!(
-        rerank_width <= resolved,
-        "quantized rerank width must not exceed candidate width"
-    );
-    assert!(
-        candidate_width == 0 || rerank_width == 0 || rerank_width >= k,
-        "quantized rerank width must be zero or at least k"
-    );
-    resolved
-}
-
-#[inline]
-fn should_rerank_quantized(k: usize, candidate_width: usize, rerank_width: usize) -> bool {
-    if candidate_width == 0 {
-        // Preserve the old constructor/API behavior when only rerank_width was
-        // supplied: widths at or below k did not invoke exact reranking.
-        rerank_width > k
-    } else {
-        rerank_width > 0
-    }
+/// The candidate list size and the number of candidates to rerank for a
+/// quantized search of `k` neighbors, from requested widths that may not fit
+/// this `k` (constructor defaults are fixed before `k` is known).
+///
+/// A zero `candidate_width` keeps `max(k, rerank_width)` candidates; any
+/// other is raised to at least `k`. A zero `rerank_width` reranks nothing;
+/// any other reranks between `k` and all of the candidates.
+fn resolve_quantized_widths(k: usize, candidate_width: usize, rerank_width: usize) -> (usize, usize) {
+    let candidates = if candidate_width == 0 { k.max(rerank_width) } else { candidate_width.max(k) };
+    let rerank = if rerank_width == 0 { 0 } else { rerank_width.clamp(k, candidates) };
+    (candidates, rerank)
 }
 
 impl<D: Distance<f32>> NNDescentIndex<D> {
     /// Whether the query search graph and physical layout have been prepared.
     pub fn is_prepared(&self) -> bool {
         self.prepared
+    }
+
+    /// Check a (deserialized) index's arrays agree with its shape and with each
+    /// other, so that preparing and searching it stays in bounds. With
+    /// `data_released` the float data may be absent.
+    pub fn validate(&self, data_released: bool) -> Result<(), &'static str> {
+        let n_points = self.n_points;
+        if n_points == 0 || n_points > i32::MAX as usize || self.dim == 0 || self.n_neighbors == 0 {
+            return Err("index shape is out of range");
+        }
+        let data_len = n_points.checked_mul(self.dim).ok_or("index shape is out of range")?;
+        let graph_len = n_points.checked_mul(self.n_neighbors).ok_or("index shape is out of range")?;
+        let data_ok = self.data.len() == data_len || (data_released && self.data.is_empty());
+        if !data_ok
+            || self.neighbor_indices.len() != graph_len
+            || self.neighbor_distances.len() != graph_len
+            || self.construction_distances.as_ref().is_some_and(|d| d.len() != graph_len)
+        {
+            return Err("index arrays do not match its shape");
+        }
+        if self.neighbor_indices.iter().any(|&i| i < -1 || i >= n_points as i32) {
+            return Err("neighbor indices are out of range");
+        }
+        if self.prepared || !self.vertex_order.is_empty() {
+            let mut seen = vec![false; n_points];
+            let permutation = self.vertex_order.len() == n_points
+                && self.vertex_order.iter().all(|&i| i < n_points && !std::mem::replace(&mut seen[i], true));
+            if !permutation {
+                return Err("vertex order is not a permutation of the points");
+            }
+        }
+        if self.prepared && self.search_graph.n_vertices != n_points {
+            return Err("search graph does not match the index");
+        }
+        if let Some(tree) = &self.search_tree {
+            tree.validate(self.dim, n_points)?;
+        }
+        Ok(())
     }
 
     /// Build query-only structures. Calling this more than once is a no-op.
@@ -401,7 +416,7 @@ impl<D: Distance<f32>> NNDescentIndex<D> {
         workspace: &mut SearchWorkspace,
     ) -> (Vec<i32>, Vec<f32>) {
         let mut rng = FastRng::new(self.rng_seed);
-        let search_k = resolve_quantized_candidate_width(k, candidate_width, rerank_width);
+        let (search_k, rerank_width) = resolve_quantized_widths(k, candidate_width, rerank_width);
         greedy_search_affine_into(
             tree_query,
             query,
@@ -455,7 +470,8 @@ impl<D: Distance<f32>> NNDescentIndex<D> {
         let order = |a: &(f32, i32), b: &(f32, i32)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
         let mut finalists = std::mem::take(&mut workspace.reranked);
         finalists.clear();
-        let reranked = should_rerank_quantized(k, candidate_width, rerank_width);
+        let (_, rerank_width) = resolve_quantized_widths(k, candidate_width, rerank_width);
+        let reranked = rerank_width > 0;
         if reranked {
             workspace.select_for_rerank(rerank_width);
             let candidates = &workspace.results;
@@ -692,7 +708,7 @@ impl<D: Distance<f32>> NNDescentIndex<D> {
         workspace: &mut SearchWorkspace,
     ) -> (Vec<i32>, Vec<f32>) {
         let mut rng = FastRng::new(self.rng_seed);
-        let search_k = resolve_quantized_candidate_width(k, candidate_width, rerank_width);
+        let (search_k, rerank_width) = resolve_quantized_widths(k, candidate_width, rerank_width);
         let (mut indices, mut distances) = greedy_search_quantized_i8_with_workspace_initialized(
             tree_query,
             query,
@@ -713,7 +729,7 @@ impl<D: Distance<f32>> NNDescentIndex<D> {
             tree_query_scale,
         );
 
-        if should_rerank_quantized(k, candidate_width, rerank_width) {
+        if rerank_width > 0 {
             (indices, distances) =
                 self.rerank_quantized_candidates(tree_query, &indices, k, rerank_width);
         }
@@ -749,7 +765,7 @@ impl<D: Distance<f32>> NNDescentIndex<D> {
         F: Fn(i32) -> f32,
     {
         let mut rng = FastRng::new(self.rng_seed);
-        let search_k = resolve_quantized_candidate_width(k, candidate_width, rerank_width);
+        let (search_k, rerank_width) = resolve_quantized_widths(k, candidate_width, rerank_width);
         let (mut indices, mut distances) =
             greedy_search_quantized_custom_with_workspace_initialized(
                 tree_query,
@@ -768,7 +784,7 @@ impl<D: Distance<f32>> NNDescentIndex<D> {
                 distance_to,
             );
 
-        if should_rerank_quantized(k, candidate_width, rerank_width) {
+        if rerank_width > 0 {
             (indices, distances) =
                 self.rerank_quantized_candidates(tree_query, &indices, k, rerank_width);
         }
@@ -1436,6 +1452,59 @@ mod tests {
             }
         }
         data
+    }
+
+    #[test]
+    fn quantized_widths_resolve_to_valid_widths() {
+        // (k, candidate_width, rerank_width) -> (candidates, rerank)
+        for (input, expected) in [
+            ((10, 0, 0), (10, 0)),
+            ((10, 0, 5), (10, 10)),
+            ((10, 0, 10), (10, 10)),
+            ((10, 0, 30), (30, 30)),
+            ((10, 8, 0), (10, 0)),
+            ((10, 8, 8), (10, 10)),
+            ((10, 40, 5), (40, 10)),
+            ((10, 40, 60), (40, 40)),
+            ((10, 40, 20), (40, 20)),
+        ] {
+            assert_eq!(resolve_quantized_widths(input.0, input.1, input.2), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn validate_accepts_built_indexes_and_rejects_inconsistent_ones() {
+        let (n, dim) = (300, 8);
+        let data = create_test_data(n, dim);
+        let build = || NNDescentBuilder::new(&data, n, dim).n_neighbors(10).n_trees(2).build_euclidean();
+        let unprepared = build();
+        assert!(unprepared.validate(false).is_ok(), "unprepared: {:?}", unprepared.validate(false));
+        let prepared = || {
+            let mut index = build();
+            index.prepare();
+            index
+        };
+        let index = prepared();
+        assert!(index.validate(false).is_ok(), "prepared: {:?}", index.validate(false));
+        assert!(index.search_tree.is_some());
+
+        let check = |edit: &dyn Fn(&mut NNDescentIndex<SquaredEuclidean>), released: bool| {
+            let mut broken = prepared();
+            edit(&mut broken);
+            broken.validate(released)
+        };
+        assert!(check(&|i| i.neighbor_indices[3] = n as i32, false).is_err());
+        assert!(check(&|i| i.neighbor_indices[3] = -2, false).is_err());
+        assert!(check(&|i| i.vertex_order[0] = i.vertex_order[1], false).is_err());
+        assert!(check(&|i| i.vertex_order.truncate(n - 1), false).is_err());
+        assert!(check(&|i| i.data.truncate(n * dim - 1), false).is_err());
+        assert!(check(&|i| i.dim = 0, false).is_err());
+        assert!(check(&|i| i.n_points = usize::MAX / 2, false).is_err());
+        assert!(check(&|i| i.search_tree.as_mut().unwrap().dim = dim + 1, false).is_err());
+        assert!(check(&|i| i.search_tree.as_mut().unwrap().indices[0] = n as i32, false).is_err());
+        // released data is allowed only when asked for
+        assert!(check(&|i| i.data.clear(), false).is_err());
+        assert!(check(&|i| i.data.clear(), true).is_ok());
     }
 
     #[test]

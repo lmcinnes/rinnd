@@ -30,7 +30,7 @@ try:
 
     release = importlib.metadata.version("rinnd")
 except importlib.metadata.PackageNotFoundError:
-    release = "0.5.2"
+    release = "0.5.3"
 version = ".".join(release.split(".")[:2])
 
 master_doc = "index"

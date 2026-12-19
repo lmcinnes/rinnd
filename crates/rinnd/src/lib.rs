@@ -139,7 +139,10 @@ fn install_in_pool<R: Send>(
 ///     With ``metric='cosine'``, normalize the data (and queries) to unit
 ///     length, so that cosine distances can be computed with dot products.
 ///     This is faster, and is required for quantization and progressive
-///     builds with cosine distance.
+///     builds with cosine distance. Distances are unchanged, except between
+///     two all-zero vectors: 0 without normalizing (as in PyNNDescent), but 1
+///     with it. A zero vector is at distance 1 from any other vector either
+///     way.
 /// input_normalized : bool, default=False
 ///     With ``metric='cosine'`` and ``normalize=True``, declare that ``data``
 ///     already has unit length rows, so it is not normalized again. Queries
@@ -229,7 +232,7 @@ fn install_in_pool<R: Send>(
 ///     Favor candidates with fewer sampled incoming edges throughout the
 ///     build, and filter overlapping old candidates in rounds two and three.
 ///     This can improve graph recall at the cost of more sampling work.
-/// candidate_cap_multiplier : float, default=0.0
+/// candidate_cap_multiplier : float, default=1.5
 ///     Limit the expected number of new candidate lists containing a point
 ///     to this multiple of ``max_candidates``. 0 disables the cap.
 ///
@@ -424,6 +427,11 @@ trait AnyIndex: Send + Sync {
         k: usize,
         epsilon: f32,
     ) -> (Vec<i32>, Vec<f32>);
+    /// The candidate and rerank widths `query()` uses for `k` neighbors, for
+    /// quantized searches given no widths. `(0, 0)` selects the legacy widths.
+    fn default_quantized_widths(&self, _k: usize) -> (usize, usize) {
+        (0, 0)
+    }
     fn query_quantized_widths(
         &self,
         _queries: &[f32],
@@ -916,6 +924,10 @@ impl AnyIndex for QuantizedI8Index {
         (self.index.n_points, Some(self.index.dim))
     }
 
+    fn default_quantized_widths(&self, _k: usize) -> (usize, usize) {
+        (self.candidate_width, self.rerank_width)
+    }
+
     fn prepare(&self) {}
 
     fn is_prepared(&self) -> bool {
@@ -1143,6 +1155,26 @@ struct SqOptions {
 /// Search over per-feature affine 8-bit or 4-bit codes with an int8-weighted
 /// query, reranking the best candidates with the exact distance (from a
 /// float16 copy with `rerank_precision="float16"`).
+/// Per-search state of a quantized index: the search workspace and the
+/// prepared (projected, float16) forms of the query.
+struct SqScratch {
+    workspace: SearchWorkspace,
+    prepared: AffineQuery,
+    projected: Vec<f32>,
+    half_query: HalfQuery,
+}
+
+impl SqScratch {
+    fn new(n_points: usize, k: usize) -> Self {
+        Self {
+            workspace: SearchWorkspace::new(n_points, k),
+            prepared: AffineQuery::default(),
+            projected: Vec::new(),
+            half_query: HalfQuery::default(),
+        }
+    }
+}
+
 struct QuantizedSqIndex<D: Distance<f32> + Send + Sync> {
     index: NNDescentIndex<D>,
     distance: DistanceKind,
@@ -1156,7 +1188,8 @@ struct QuantizedSqIndex<D: Distance<f32> + Send + Sync> {
     /// augmenting one for mips).
     features: usize,
     /// Traversal and query preparation use the same lifetime. Lock once.
-    scratch: Mutex<(SearchWorkspace, AffineQuery, Vec<f32>, HalfQuery)>,
+    /// Single queries share this; batches give each worker its own.
+    scratch: Mutex<SqScratch>,
     candidate_width: usize,
     rerank_width: usize,
     encode_seconds: f64,
@@ -1233,10 +1266,7 @@ impl<D: Distance<f32> + Send + Sync> QuantizedSqIndex<D> {
             projection,
             half,
             features,
-            scratch: Mutex::new((
-                SearchWorkspace::new(n_points, initial_k),
-                AffineQuery::default(), Vec::new(), HalfQuery::default(),
-            )),
+            scratch: Mutex::new(SqScratch::new(n_points, initial_k)),
             candidate_width,
             rerank_width,
             encode_seconds: encode_start.elapsed().as_secs_f64(),
@@ -1260,7 +1290,67 @@ impl<D: Distance<f32> + Send + Sync> QuantizedSqIndex<D> {
         expansion_budget: Option<NonZeroUsize>,
     ) -> (Vec<i32>, Vec<f32>) {
         let mut scratch = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
-        let (workspace, prepared, projected, half_query) = &mut *scratch;
+        self.query_one_with_scratch::<DISTANCES>(
+            &mut scratch, query, k, epsilon, candidate_width, rerank_width, expansion_budget,
+        )
+    }
+
+    /// Search a batch of queries in parallel, each worker with its own scratch.
+    fn query_batch(
+        &self,
+        queries: &[f32],
+        n_queries: usize,
+        k: usize,
+        epsilon: f32,
+        candidate_width: usize,
+        rerank_width: usize,
+        expansion_budget: Option<NonZeroUsize>,
+    ) -> (Vec<i32>, Vec<f32>) {
+        use rayon::prelude::*;
+        let dim = self.index.dim;
+        let queries = &queries[..n_queries * dim];
+        let results: Vec<(Vec<i32>, Vec<f32>)> = if n_queries <= 4 {
+            queries
+                .chunks_exact(dim)
+                .map(|query| {
+                    self.query_one_widths::<true>(query, k, epsilon, candidate_width, rerank_width, expansion_budget)
+                })
+                .collect()
+        } else {
+            let initial_k = self.index.n_neighbors.max(1);
+            queries
+                .par_chunks_exact(dim)
+                .map_init(
+                    || SqScratch::new(self.index.n_points, initial_k),
+                    |scratch, query| {
+                        self.query_one_with_scratch::<true>(
+                            scratch, query, k, epsilon, candidate_width, rerank_width, expansion_budget,
+                        )
+                    },
+                )
+                .collect()
+        };
+        let mut all_indices = Vec::with_capacity(n_queries * k);
+        let mut all_distances = Vec::with_capacity(n_queries * k);
+        for (indices, distances) in results {
+            all_indices.extend(indices);
+            all_distances.extend(distances);
+        }
+        (all_indices, all_distances)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn query_one_with_scratch<const DISTANCES: bool>(
+        &self,
+        scratch: &mut SqScratch,
+        query: &[f32],
+        k: usize,
+        epsilon: f32,
+        candidate_width: usize,
+        rerank_width: usize,
+        expansion_budget: Option<NonZeroUsize>,
+    ) -> (Vec<i32>, Vec<f32>) {
+        let SqScratch { workspace, prepared, projected, half_query } = scratch;
         // Always set the option under the same lock as the search. No
         // budget carries over to a subsequent caller, including query().
         workspace.set_expansion_budget(expansion_budget);
@@ -1298,6 +1388,10 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for QuantizedSqIndex<D> {
         (self.index.n_points, Some(self.index.dim))
     }
 
+    fn default_quantized_widths(&self, k: usize) -> (usize, usize) {
+        self.default_widths(k)
+    }
+
     fn prepare(&self) {}
 
     fn is_prepared(&self) -> bool {
@@ -1316,15 +1410,7 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for QuantizedSqIndex<D> {
         epsilon: f32,
     ) -> (Vec<i32>, Vec<f32>) {
         let (candidate_width, rerank_width) = self.default_widths(k);
-        let mut all_indices = Vec::with_capacity(n_queries * k);
-        let mut all_distances = Vec::with_capacity(n_queries * k);
-        for query in queries.chunks_exact(self.index.dim).take(n_queries) {
-            let (indices, distances) =
-                self.query_one_widths::<true>(query, k, epsilon, candidate_width, rerank_width, None);
-            all_indices.extend(indices);
-            all_distances.extend(distances);
-        }
-        (all_indices, all_distances)
+        self.query_batch(queries, n_queries, k, epsilon, candidate_width, rerank_width, None)
     }
 
     fn query_quantized_widths(
@@ -1337,15 +1423,7 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for QuantizedSqIndex<D> {
         rerank_width: usize,
         expansion_budget: Option<NonZeroUsize>,
     ) -> PyResult<(Vec<i32>, Vec<f32>)> {
-        let mut all_indices = Vec::with_capacity(n_queries * k);
-        let mut all_distances = Vec::with_capacity(n_queries * k);
-        for query in queries.chunks_exact(self.index.dim).take(n_queries) {
-            let (indices, distances) =
-                self.query_one_widths::<true>(query, k, epsilon, candidate_width, rerank_width, expansion_budget);
-            all_indices.extend(indices);
-            all_distances.extend(distances);
-        }
-        Ok((all_indices, all_distances))
+        Ok(self.query_batch(queries, n_queries, k, epsilon, candidate_width, rerank_width, expansion_budget))
     }
 
     fn query_one(&self, query: &[f32], k: usize, epsilon: f32) -> (Vec<i32>, Vec<f32>) {
@@ -1401,7 +1479,7 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for QuantizedSqIndex<D> {
             return Err(PyValueError::new_err("requires a quantized MIPS index"));
         }
         let mut scratch = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
-        if !scratch.0.mips_visits(limit, batch) {
+        if !scratch.workspace.mips_visits(limit, batch) {
             return Err(PyValueError::new_err("expected positive limit and batch in 1..=32"));
         }
         Ok(())
@@ -1412,7 +1490,7 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for QuantizedSqIndex<D> {
             return Err(PyValueError::new_err("requires a quantized MIPS index"));
         }
         let mut scratch = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
-        scratch.0.mips_bound(config).ok_or_else(|| {
+        scratch.workspace.mips_bound(config).ok_or_else(|| {
             PyValueError::new_err("expected graph, norm or spread and a finite nonnegative rate")
         })
     }
@@ -1539,6 +1617,10 @@ impl AnyIndex for MipsIndex {
 
     fn is_mips(&self) -> bool {
         true
+    }
+
+    fn default_quantized_widths(&self, k: usize) -> (usize, usize) {
+        self.inner.default_quantized_widths(k)
     }
 
     fn prepare(&self) {
@@ -1876,7 +1958,7 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for AnyIndexWithWorkspace<D> {
 #[pymethods]
 impl PyNNDescent {
     #[new]
-    #[pyo3(signature = (data, metric="euclidean", n_neighbors=30, n_trees=None, search_tree_leaf_budget=1, leaf_size=None, max_candidates=None, n_iters=None, delta=0.001, random_state=None, diversify_prob=1.0, pruning_degree_multiplier=1.5, verbose=false, normalize=false, cosine_distance_mode="log", quantized_candidate_width=0, quantized_rerank_width=0, tree_quantization="none", retain_fp32_data=None, input_normalized=false, graph_only=false, tree_build_strategy="auto", tree_batch_width=6, n_jobs=None, quantization=None, quantization_dims=None, rerank_precision="float32", quantization_clip=None, query_sample=None, query_neighbors=None, query_sample_options=None, diversify_alpha=1.0, vertex_order="tree", progressive_build=None, search_tree_leaf_size=None, single_pass_candidates=false, candidate_cap_multiplier=0.0, initial_single_pass_rounds=None, adaptive_handoff=None, mips_entry_points=0, degree_weighting=false, query_aware_sq4=false))]
+    #[pyo3(signature = (data, metric="euclidean", n_neighbors=30, n_trees=None, search_tree_leaf_budget=1, leaf_size=None, max_candidates=None, n_iters=None, delta=0.001, random_state=None, diversify_prob=1.0, pruning_degree_multiplier=1.5, verbose=false, normalize=false, cosine_distance_mode="log", quantized_candidate_width=0, quantized_rerank_width=0, tree_quantization="none", retain_fp32_data=None, input_normalized=false, graph_only=false, tree_build_strategy="auto", tree_batch_width=6, n_jobs=None, quantization=None, quantization_dims=None, rerank_precision="float32", quantization_clip=None, query_sample=None, query_neighbors=None, query_sample_options=None, diversify_alpha=1.0, vertex_order="tree", progressive_build=None, search_tree_leaf_size=None, single_pass_candidates=false, candidate_cap_multiplier=1.5, initial_single_pass_rounds=None, adaptive_handoff=None, mips_entry_points=0, degree_weighting=false, query_aware_sq4=false))]
     fn new(
         data: &Bound<'_, PyAny>,
         metric: &str,
@@ -2085,7 +2167,6 @@ impl PyNNDescent {
                 (tree_build_strategy == "breadth_first", "tree_build_strategy='breadth_first'"),
                 (single_pass_candidates, "single_pass_candidates=True"),
                 (initial_single_pass_rounds.unwrap_or(0) > 0, "initial_single_pass_rounds"),
-                (candidate_cap_multiplier != 0.0, "candidate_cap_multiplier"),
                 (degree_weighting, "degree_weighting=True"),
                 (adaptive_handoff == Some(true), "adaptive_handoff=True"),
                 (mips_entry_points != 0, "mips_entry_points"),
@@ -2123,6 +2204,7 @@ impl PyNNDescent {
                 max_candidates,
                 n_iters,
                 delta,
+                candidate_cap_multiplier,
                 random_seed: random_state.unwrap_or(42),
                 diversify_prob,
                 diversify_relax,
@@ -2656,9 +2738,9 @@ impl PyNNDescent {
     /// compact codes of the data, keeping the ``candidate_width`` best
     /// candidates it finds; the best ``rerank_width`` of those are then
     /// rescored with exact distances, and the nearest ``k`` returned.
-    /// (:meth:`query` on a quantized index uses ``candidate_width=2 * k`` and
-    /// reranks every candidate.) Quantized indexes currently answer a batch
-    /// of queries one after another, on a single thread.
+    /// With neither width given, the widths are those :meth:`query` uses
+    /// (by default ``candidate_width=2 * k``, every candidate reranked).
+    /// Batches of queries are searched in parallel.
     ///
     /// Set ``rerank_width`` to get exact distances: with ``rerank_width=0``
     /// nothing is reranked, and the distances returned are the approximate,
@@ -2675,14 +2757,15 @@ impl PyNNDescent {
     ///     How far beyond the current worst candidate the search explores, as
     ///     in :meth:`query`. With quantization ``candidate_width`` is usually
     ///     the more useful control, and small values of ``epsilon`` suffice.
-    /// candidate_width : int, default=0
+    /// candidate_width : int, optional
     ///     The number of candidates the search keeps. Larger values give more
     ///     accurate but slower searches. Must be at least ``k``; 0 means
     ///     ``max(k, rerank_width)``.
-    /// rerank_width : int, default=0
+    /// rerank_width : int, optional
     ///     How many of the best candidates to rerank with exact distances,
-    ///     between ``k`` and ``candidate_width``. 0 skips reranking (see
-    ///     above).
+    ///     between ``k`` and ``candidate_width``. By default every candidate
+    ///     is reranked when ``candidate_width`` is given. 0 skips reranking
+    ///     (see above).
     /// expansion_budget : int, optional
     ///     Keyword only, for ``metric='mips'`` indexes: stop each search after
     ///     expanding this many graph vertices, instead of by ``epsilon``.
@@ -2695,18 +2778,19 @@ impl PyNNDescent {
     ///     The indices of each query's neighbors, nearest first.
     /// distances : numpy.ndarray of float32, shape (n_queries, k)
     ///     The distances from each query to its neighbors.
-    #[pyo3(signature = (query_data, k=10, epsilon=0.1, candidate_width=0, rerank_width=0, *, expansion_budget=None))]
+    #[pyo3(signature = (query_data, k=10, epsilon=0.1, candidate_width=None, rerank_width=None, *, expansion_budget=None))]
     fn query_quantized<'py>(
         &self,
         py: Python<'py>,
         query_data: PyReadonlyArray2<f32>,
         k: usize,
         epsilon: f32,
-        candidate_width: usize,
-        rerank_width: usize,
+        candidate_width: Option<usize>,
+        rerank_width: Option<usize>,
         expansion_budget: Option<usize>,
     ) -> PyResult<(Bound<'py, PyArray2<i32>>, Bound<'py, PyArray2<f32>>)> {
         self.ensure_search_enabled()?;
+        let (candidate_width, rerank_width) = self.resolve_quantized_widths(k, candidate_width, rerank_width);
         validate_quantized_widths(k, candidate_width, rerank_width)?;
         let expansion_budget = self.validate_expansion_budget(expansion_budget)?;
         let shape = query_data.shape();
@@ -2850,10 +2934,10 @@ impl PyNNDescent {
     ///     The number of neighbors to return.
     /// epsilon : float, default=0.1
     ///     The search's exploration, as in :meth:`query`.
-    /// candidate_width : int, default=0
+    /// candidate_width : int, optional
     ///     The number of candidates the search keeps, as in
     ///     :meth:`query_quantized`.
-    /// rerank_width : int, default=0
+    /// rerank_width : int, optional
     ///     How many candidates to rerank, as in :meth:`query_quantized`.
     /// expansion_budget : int, optional
     ///     Keyword only, for ``metric='mips'`` indexes: stop each search after
@@ -2865,18 +2949,19 @@ impl PyNNDescent {
     /// -------
     /// indices : numpy.ndarray of int32, shape (k,)
     ///     The indices of the neighbors, nearest first.
-    #[pyo3(signature = (query, k=10, epsilon=0.1, candidate_width=0, rerank_width=0, *, expansion_budget=None))]
+    #[pyo3(signature = (query, k=10, epsilon=0.1, candidate_width=None, rerank_width=None, *, expansion_budget=None))]
     fn query_one_indices_quantized<'py>(
         &self,
         py: Python<'py>,
         query: numpy::PyReadonlyArray1<f32>,
         k: usize,
         epsilon: f32,
-        candidate_width: usize,
-        rerank_width: usize,
+        candidate_width: Option<usize>,
+        rerank_width: Option<usize>,
         expansion_budget: Option<usize>,
     ) -> PyResult<Bound<'py, PyArray1<i32>>> {
         self.ensure_search_enabled()?;
+        let (candidate_width, rerank_width) = self.resolve_quantized_widths(k, candidate_width, rerank_width);
         validate_quantized_widths(k, candidate_width, rerank_width)?;
         let expansion_budget = self.validate_expansion_budget(expansion_budget)?;
         let indices = self.run_single_query(py, query, |q| {
@@ -2899,10 +2984,10 @@ impl PyNNDescent {
     ///     The number of neighbors to return.
     /// epsilon : float, default=0.1
     ///     The search's exploration, as in :meth:`query`.
-    /// candidate_width : int, default=0
+    /// candidate_width : int, optional
     ///     The number of candidates the search keeps, as in
     ///     :meth:`query_quantized`.
-    /// rerank_width : int, default=0
+    /// rerank_width : int, optional
     ///     How many candidates to rerank, as in :meth:`query_quantized`.
     /// expansion_budget : int, optional
     ///     Keyword only, for ``metric='mips'`` indexes: stop each search after
@@ -2916,18 +3001,19 @@ impl PyNNDescent {
     ///     The indices of the neighbors, nearest first.
     /// distances : numpy.ndarray of float32, shape (k,)
     ///     The distances to the neighbors.
-    #[pyo3(signature = (query, k=10, epsilon=0.1, candidate_width=0, rerank_width=0, *, expansion_budget=None))]
+    #[pyo3(signature = (query, k=10, epsilon=0.1, candidate_width=None, rerank_width=None, *, expansion_budget=None))]
     fn query_one_quantized<'py>(
         &self,
         py: Python<'py>,
         query: numpy::PyReadonlyArray1<f32>,
         k: usize,
         epsilon: f32,
-        candidate_width: usize,
-        rerank_width: usize,
+        candidate_width: Option<usize>,
+        rerank_width: Option<usize>,
         expansion_budget: Option<usize>,
     ) -> PyResult<(Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<f32>>)> {
         self.ensure_search_enabled()?;
+        let (candidate_width, rerank_width) = self.resolve_quantized_widths(k, candidate_width, rerank_width);
         validate_quantized_widths(k, candidate_width, rerank_width)?;
         let expansion_budget = self.validate_expansion_budget(expansion_budget)?;
         let (ids, distances) = self.run_single_query(py, query, |q| {
@@ -3660,6 +3746,24 @@ impl PyNNDescent {
         }
     }
 
+    /// Widths for a quantized search. Without a ``candidate_width`` the
+    /// index's defaults apply (those of ``query()``); without a
+    /// ``rerank_width`` every candidate is reranked. Explicit zeros keep
+    /// their meaning (``rerank_width=0`` skips reranking).
+    fn resolve_quantized_widths(
+        &self,
+        k: usize,
+        candidate_width: Option<usize>,
+        rerank_width: Option<usize>,
+    ) -> (usize, usize) {
+        match (candidate_width, rerank_width) {
+            (None, None) => self.index_data.default_quantized_widths(k),
+            (Some(candidate), None) if candidate > 0 => (candidate, candidate),
+            (Some(_), None) => self.index_data.default_quantized_widths(k),
+            (candidate, Some(rerank)) => (candidate.unwrap_or(0), rerank),
+        }
+    }
+
     /// The canonical CSR form of sparse queries (`None` for anything else),
     /// checked against the index: a `TypeError` for a dense index, a
     /// `ValueError` for the wrong number of columns.
@@ -4169,10 +4273,7 @@ fn load_sq<D: Distance<f32> + Default + 'static>(
         projection,
         half,
         features,
-        scratch: Mutex::new((
-            SearchWorkspace::new(n_points, initial_k),
-            AffineQuery::default(), Vec::new(), HalfQuery::default(),
-        )),
+        scratch: Mutex::new(SqScratch::new(n_points, initial_k)),
         candidate_width,
         rerank_width,
         encode_seconds,

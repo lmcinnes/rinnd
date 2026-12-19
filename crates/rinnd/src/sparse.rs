@@ -164,6 +164,7 @@ pub(crate) struct SparseBuild {
     pub max_candidates: Option<usize>,
     pub n_iters: Option<usize>,
     pub delta: f32,
+    pub candidate_cap_multiplier: f32,
     pub random_seed: u64,
     pub diversify_prob: f32,
     pub diversify_relax: f32,
@@ -183,6 +184,7 @@ impl SparseBuild {
             .n_trees(n_trees)
             .search_tree_leaf_budget(self.search_tree_leaf_budget)
             .delta(self.delta)
+            .candidate_cap_multiplier(self.candidate_cap_multiplier)
             .random_seed(self.random_seed)
             .diversify_prob(self.diversify_prob)
             .diversify_relax(self.diversify_relax)

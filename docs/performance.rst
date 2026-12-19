@@ -110,9 +110,10 @@ out-of-distribution yandex-200 queries, where searches have to work the hardest.
 
 Both libraries can also search with quantized ``"sq4"`` codes. Here RINND is
 ahead by a smaller margin, 10% to 30% more queries per second at the same
-recall, with an important caveat: RINND currently answers a batch of
-queries to a quantized index one at a time, on a single thread, so that
-comparison is of one RINND thread against PyNNDescent's eight. Answering queries
+recall, with an important caveat: when these measurements were made RINND
+answered a batch of queries to a quantized index one at a time, on a single
+thread, so that comparison is of one RINND thread against PyNNDescent's eight.
+Quantized batches are now searched in parallel. Answering queries
 one at a time, as a search service would, quantization makes RINND's searches
 about twice as fast (see :doc:`faster_queries`).
 

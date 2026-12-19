@@ -411,11 +411,11 @@ stopping rules in place. It is off by default. Check
 graph recall improved on all 20 graph-only builds. GloVe took about 6%
 longer and some searchable SQ8 builds lost recall.
 
-A separate option, `candidate_cap_multiplier=1.5`, samples frequent
-points less often using per-iteration occurrence counts. It is off by
-default. On GloVe, all-round single-pass SQ8 lost
-11.45 percentage points of graph recall@30. Check graph and query recall
-on representative data before enabling it. See the
+A separate option, `candidate_cap_multiplier`, samples frequent
+points less often using per-iteration occurrence counts. It defaults to
+1.5 (0 disables it); with ordinary retries recall was unchanged on the
+five VIBE datasets. Combined with all-round single-pass SQ8 on GloVe, it
+lost 11.45 percentage points of graph recall@30. See the
 [VIBE results](https://github.com/lmcinnes/rinnd/blob/b2e835f2a36dea3b309f8b83d689a82c3b20008a/benchmarks/vibe-joins.md).
 
 `build_stats["join_pairs"]` counts potential candidate pairs per iteration,
@@ -444,9 +444,11 @@ codes a PCA projection instead.
 Use `candidate_width` to control the number of approximate finalists.
 `rerank_width` sets how many get rescored. For explicit positive widths,
 choose `k <= rerank_width <= candidate_width`. Use `rerank_width=0` to
-return approximate results from the explicit-width query methods. When
-`candidate_width=0`, those methods keep `max(k, rerank_width)` and rerank
-only if `rerank_width > k`. The ordinary `query_one` and `query_one_indices`
+return approximate results from the explicit-width query methods. With no
+widths they use the index's `query()` widths; a `candidate_width` alone
+reranks every candidate. When `candidate_width=0`, they keep
+`max(k, rerank_width)` and rerank `rerank_width` of them. Quantized
+batches are searched in parallel. The ordinary `query_one` and `query_one_indices`
 methods use the index's constructor settings. By default they keep and
 rerank `2*k` finalists for affine search. Single-vector methods run on the calling
 thread. The IDs-only method skips distance output and conversion for

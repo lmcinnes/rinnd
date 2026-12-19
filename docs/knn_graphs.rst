@@ -309,9 +309,11 @@ out.
 points have nominated, which spreads the comparisons more evenly over the data.
 For graph only builds it generally gives a more accurate graph for a little
 more build time; check query recall before using it for a searchable index.
-``candidate_cap_multiplier`` instead limits how often the most frequently
-nominated points are sampled, which saves time but can cost a good deal of
-accuracy on some data.
+``candidate_cap_multiplier`` (1.5 by default, as in PyNNDescent) limits how
+often the most frequently nominated points are sampled, which avoids repeating
+much the same comparisons; 0 turns the limit off. Combined with
+``single_pass_candidates=True`` it can cost a good deal of accuracy on some
+data.
 
 ``build_stats`` records which of these a build used, under
 ``"progressive_bits"``, ``"adaptive_handoff"``, ``"initial_single_pass_rounds"``

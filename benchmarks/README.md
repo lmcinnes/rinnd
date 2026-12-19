@@ -6,6 +6,40 @@ Graph delivery and single-query throughput are separate workloads. The current
 priority is full-corpus graph delivery, especially for large datasets; query timing
 is not an adoption gate for lossless construction changes with identical graphs.
 
+## Default decision (2026-12-15, candidate cap, striped ownership, Python defaults)
+
+- **Build defaults.** `candidate_cap_multiplier` now defaults to 1.5 (Rust
+  `NNDescentParams`/builder and Python), and striped vertex ownership is the
+  default (`RINND_STRIPED_OWNERS=0` restores contiguous blocks). Interleaved
+  `graph_bench` A/B on this branch's base (8 threads pinned to 8 cores, k=30,
+  seeds 42/43/44, recall@30 against exact references for 2,000 rows), mean wall
+  seconds:
+
+  | dataset | before | cap 1.5 | striped | cap 1.5 + striped | recall@30 delta |
+  |---|---|---|---|---|---|
+  | yi-128-ip | 2.89 | 2.91 | 2.80 | 2.80 (-3.3%) | +0.0001 |
+  | yandex-200-cosine | 21.09 | 21.21 | 21.02 | 21.14 (+0.3%) | +0.0001 |
+  | imagenet-clip-512 | 42.50 | 38.23 | 33.12 | 30.55 (-28.1%) | +0.0006 |
+  | arxiv-nomic-768 | 43.16 | 40.43 | 43.03 | 40.33 (-6.6%) | +0.0004 |
+  | agnews-mxbai-1024 | 27.78 | 25.86 | 27.73 | 25.83 (-7.0%) | -0.0000 |
+
+  Wall-time CIs were +-0.1-0.8%. Striped ownership leaves graphs identical;
+  imagenet-clip (stored sorted by class) gains most because contiguous owner
+  blocks left one thread applying most updates (imbalance 4.9 -> 1.1).
+- **Cosine normalizing stays opt-in.** `normalize=True` gives the same
+  distances (to float precision) and much faster builds on the dot-product
+  paths (100K x 768 landmark-dino: 38.2 s -> 2.7 s), except that two all-zero
+  vectors are at distance 1 rather than 0. `normalize` therefore still
+  defaults to `False`, matching PyNNDescent and sparse input.
+- **Quantized batches run in parallel.** `query()` and `query_quantized()` on
+  SQ8/SQ4 (and MIPS) indexes search batches with rayon, one scratch per worker,
+  instead of serially behind the index's mutex; results are identical (sq4,
+  yahoo-minilm, 8 threads: 23K -> 112K queries/s).
+- **Quantized width defaults rerank.** `candidate_width` and `rerank_width`
+  default to `None`: no widths uses the index's `query()` widths, and a
+  `candidate_width` alone reranks every candidate. Explicit zeros keep their
+  previous meaning (`rerank_width=0` skips reranking).
+
 ## Benchmark tools
 
 | Task | Tools |
@@ -476,7 +510,7 @@ class-sorted imagenet, leaf updates already mostly stay within one owner, so
 bucketing alone gains nothing there. Whole-build effects are about 0.5-2%,
 within this run's noise on the larger datasets.
 
-## Striped vertex ownership (2026-12-01, opt-in via `RINND_STRIPED_OWNERS=1`)
+## Striped vertex ownership (2026-12-01; default since 2026-12-15)
 
 Update application and leaf-join application are done by the thread owning
 each destination vertex. Ownership was contiguous blocks of n / threads ids.

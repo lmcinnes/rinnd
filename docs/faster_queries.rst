@@ -273,14 +273,14 @@ Searching many queries at once
 ------------------------------
 
 For a batch of queries there is ``query_quantized()``, which takes the same
-``candidate_width`` and ``rerank_width`` arguments. Unlike ``query()`` on an
-ordinary index, which spreads a batch of queries over all your cores, a
-quantized index currently answers queries one after another, on a single
-thread. ``rerank_width`` can be smaller than ``candidate_width`` if reranking
-every candidate is more work than you need. Be sure to give a ``rerank_width``,
-though: with ``rerank_width=0`` (the default) nothing is reranked, and the
-distances you get back are the approximate ones computed from the codes (on a
-squared scale), in the order those approximate distances give.
+``candidate_width`` and ``rerank_width`` arguments, and like ``query()``
+spreads a batch of queries over all your cores. With neither width given it
+uses the same widths as ``query()``; with only a ``candidate_width`` every
+candidate is reranked. ``rerank_width`` can be smaller than ``candidate_width``
+if reranking every candidate is more work than you need. With
+``rerank_width=0`` nothing is reranked, and the distances you get back are the
+approximate ones computed from the codes (on a squared scale), in the order
+those approximate distances give.
 
 .. code-block:: python
 

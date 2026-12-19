@@ -174,6 +174,7 @@ pub struct NNDescentParams {
     /// Keep each point in about `candidate_cap_multiplier * max_candidates`
     /// new-candidate lists per iteration at most (see
     /// [`CandidateSets::build_from_graph_capped`]); 0 disables the cap.
+    /// Defaults to 1.5.
     pub candidate_cap_multiplier: f32,
     /// Use sampled in-degree priorities in all rounds and filter old
     /// candidates by packed overlap in rounds two and three. Off by default.
@@ -205,7 +206,7 @@ impl Default for NNDescentParams {
             verbose: false,
             progressive: ProgressiveBuild::Auto,
             code_trees: true,
-            candidate_cap_multiplier: 0.0,
+            candidate_cap_multiplier: 1.5,
             degree_weighting: false,
             single_pass_candidates: false,
             initial_single_pass_rounds: 0,
@@ -1214,7 +1215,8 @@ fn initialize_from_leaves_source<S: PairSource>(
 /// it alone. Striped ownership deals out stripes of 64 consecutive vertices to
 /// threads by a multiplicative hash instead (as lmcinnes/pynndescent#309).
 /// Each vertex still receives its updates in producer order, so the graph does
-/// not depend on the scheme. `RINND_STRIPED_OWNERS=1` selects stripes.
+/// not depend on the scheme. Stripes are the default;
+/// `RINND_STRIPED_OWNERS=0` selects contiguous blocks.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Ownership {
     n_owners: usize,
@@ -1231,7 +1233,7 @@ impl Ownership {
     }
 
     pub(crate) fn from_env(n_points: usize, n_owners: usize) -> Self {
-        let striped = std::env::var("RINND_STRIPED_OWNERS").is_ok_and(|value| value == "1");
+        let striped = std::env::var("RINND_STRIPED_OWNERS").map_or(true, |value| value != "0");
         Self::new(n_points, n_owners, striped)
     }
 
@@ -2351,7 +2353,10 @@ mod tests {
                 let mut packed = wide.clone();
                 let wide_stats = benchmark::buffer_stats(&mut wide, &candidates, &data, 1, &SquaredEuclidean, false);
                 let packed_stats = benchmark::buffer_stats(&mut packed, &candidates, &data, 1, &SquaredEuclidean, true);
-                let duplicates = usize::from(threads > 1);
+                // An update is written once per distinct owner of its endpoints.
+                let ownership = Ownership::from_env(8, threads);
+                let duplicates = usize::from(ownership.owner(0) != ownership.owner(7))
+                    + usize::from(ownership.owner(2) != ownership.owner(3));
                 assert_same_heap(&wide, &packed);
                 assert_eq!(wide_stats.records, 2 + duplicates);
                 assert_eq!(wide_stats.duplicate_records, duplicates);

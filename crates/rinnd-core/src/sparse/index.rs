@@ -59,6 +59,7 @@ pub struct SparseNNDescentBuilder {
     max_candidates: Option<usize>,
     n_iters: Option<usize>,
     delta: f32,
+    candidate_cap_multiplier: f32,
     random_seed: u64,
     verbose: bool,
     diversify_prob: f32,
@@ -81,6 +82,7 @@ impl SparseNNDescentBuilder {
             max_candidates: None,
             n_iters: None,
             delta: 0.001,
+            candidate_cap_multiplier: crate::index::DEFAULT_CANDIDATE_CAP_MULTIPLIER,
             random_seed: 42,
             verbose: false,
             diversify_prob: 1.0,
@@ -124,6 +126,11 @@ impl SparseNNDescentBuilder {
     }
     pub fn delta(mut self, d: f32) -> Self {
         self.delta = d;
+        self
+    }
+    /// See [`crate::index::NNDescentBuilder::candidate_cap_multiplier`].
+    pub fn candidate_cap_multiplier(mut self, multiplier: f32) -> Self {
+        self.candidate_cap_multiplier = multiplier;
         self
     }
     pub fn random_seed(mut self, seed: u64) -> Self {
@@ -170,6 +177,7 @@ impl SparseNNDescentBuilder {
                 .n_iters
                 .unwrap_or_else(|| crate::index::NNDescentBuilder::default_n_iters(n_points)),
             delta: self.delta,
+            candidate_cap_multiplier: self.candidate_cap_multiplier,
             angular: self.metric.angular_trees(),
             max_depth: 200,
             verbose: self.verbose,

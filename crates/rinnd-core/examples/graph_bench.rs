@@ -16,8 +16,9 @@
 //! RINND_SQ4_TILE=0|2|4 selects the original 1x4, 2x4 or 4x4 SQ4 kernel,
 //! RINND_EMEANS_TREES replaces that many RP trees with e-means partitions,
 //! RINND_EMEANS_STEPS sets mini-batches per split (0 for random prototypes).
-//! RINND_STRIPED_OWNERS=1 hashed-stripe vertex ownership for update
-//! application (default 0: contiguous blocks).
+//! RINND_STRIPED_OWNERS=0 contiguous-block vertex ownership for update
+//! application (default 1: hashed stripes). RINND_CANDIDATE_CAP sets the
+//! candidate cap multiplier (default 1.5; 0 disables the cap).
 
 use rinnd_core::distance::SquaredEuclidean;
 use rinnd_core::index::{NNDescentBuilder, DEFAULT_CANDIDATE_CAP_MULTIPLIER};
@@ -89,7 +90,7 @@ fn main() {
         phase(|p| p.mark_seconds), sum(&s.update_generation_seconds), sum(&s.update_application_seconds),
         s.updates.len(), s.updates, cap, single_pass, one_sided, phase(|p| p.occurrence_seconds), s.join_pairs, s.emitted_updates, s.distinct_join_pairs,
         s.apply_imbalance.iter().map(|v| (v * 100.0).round() / 100.0).collect::<Vec<_>>(),
-        std::env::var("RINND_STRIPED_OWNERS").unwrap_or_else(|_| "0".into()), progressive, code_trees, s.code_seconds,
+        std::env::var("RINND_STRIPED_OWNERS").unwrap_or_else(|_| "1".into()), progressive, code_trees, s.code_seconds,
         s.progressive_bits, s.progressive_bytes, s.approximate_width, s.approximate_iterations, s.rescore_seconds,
         s.update_generation_seconds,
         s.candidate_seconds.first().copied().unwrap_or_default(),

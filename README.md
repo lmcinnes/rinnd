@@ -167,7 +167,7 @@ The core library is available as the `rinnd-core` crate:
 
 ```toml
 [dependencies]
-rinnd-core = "0.5.2-alpha.2"
+rinnd-core = "0.5.3"
 ```
 
 ```rust

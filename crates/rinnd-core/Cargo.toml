@@ -53,6 +53,10 @@ criterion = { workspace = true }
 approx = { workspace = true }
 rand_chacha = { workspace = true }
 rmp-serde = { workspace = true }
+# ooc_rerank example only
+bytemuck = { workspace = true }
+memmap2 = { workspace = true }
+serde_json = "1"
 
 [[bench]]
 name = "distance"
@@ -62,6 +66,6 @@ harness = false
 name = "heap"
 harness = false
 
-# search_bench example: pin the query thread to one core
-[target.'cfg(target_os = "linux")'.dev-dependencies]
+# CPU affinity (search_bench) and uncached reads (ooc_rerank).
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 libc = "0.2"

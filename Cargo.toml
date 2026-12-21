@@ -4,6 +4,7 @@ members = [
     "crates/rinnd-core",
     "crates/rinnd-simd",
     "crates/rinnd",
+    "crates/rinnd-ooc",
 ]
 
 [workspace.package]

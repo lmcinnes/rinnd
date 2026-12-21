@@ -1,0 +1,25 @@
+[build-system]
+requires = ["maturin>=1.0,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "rinnd-ooc"
+dynamic = ["version"]
+description = "Streaming vector partitioning, per-shard k-NN graphs and mapped scalar or product-quantized search"
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.20"]
+license = {text = "BSD-2-Clause"}
+
+[project.optional-dependencies]
+dask = ["dask[array,distributed]>=2025.1"]
+ray = ["ray[data]>=2.61,<3"]
+zarr = ["zarr>=3.1,<4", "zarrs>=0.2,<0.3"]
+hdf5 = ["h5py>=3.9"]
+arrow = ["pyarrow>=16"]
+lance = ["pylance>=1", "pyarrow>=16"]
+storage = ["zarr>=3.1,<4", "zarrs>=0.2,<0.3", "h5py>=3.9", "pyarrow>=16", "pylance>=1"]
+
+[tool.maturin]
+features = ["python"]
+python-source = "python"
+module-name = "rinnd_ooc.rinnd_ooc"

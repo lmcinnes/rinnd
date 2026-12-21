@@ -1,0 +1,48 @@
+[package]
+name = "rinnd-ooc"
+description = "Streaming partitioning, per-shard k-NN graphs and persistent out-of-core search indexes"
+publish = false
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+python = ["dep:pyo3", "dep:numpy"]
+# Force individual traversal variants for the CCNews example only.
+bench-traversal = []
+# Enable the CCNews layout benchmark worker.
+bench-shards = []
+# Private routed graph and code layouts for the CCNews I/O experiment.
+bench-cold = []
+# DiskANN comparison, deeper graph batches and experimental queue refilling.
+bench-cache = []
+
+[[example]]
+name = "shard_layouts"
+required-features = ["bench-shards"]
+
+[dependencies]
+rinnd-core = { path = "../rinnd-core" }
+bytemuck.workspace = true
+memmap2.workspace = true
+ordered-float.workspace = true
+rayon.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+sha2 = "0.11"
+serde.workspace = true
+serde_json = { version = "1", features = ["float_roundtrip"] }
+crc32fast = "1"
+npyz = "0.9"
+tempfile = "3"
+pyo3 = { workspace = true, optional = true }
+numpy = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

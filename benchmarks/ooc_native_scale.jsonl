@@ -1,0 +1,12 @@
+{"phase": "source", "seconds": 4.916638135910034e-05, "peak_rss": 69943296, "rows": 266240, "dim": 65536, "bytes": 69793218560, "allocated": 4521328640}
+{"phase": "partition", "seconds": 66.97853924892843, "peak_rss": 400113664, "largest_shard": 10285}
+{"phase": "shards", "seconds": 172.51098620705307, "peak_rss": 4492869632}
+{"phase": "merge", "seconds": 172.62179745733738, "peak_rss": 4503257088}
+{"phase": "rows", "seconds": 223.62102058157325, "peak_rss": 4503289856}
+{"phase": "routing", "seconds": 223.8277139570564, "peak_rss": 4503289856}
+{"phase": "diversify", "seconds": 268.1789605822414, "peak_rss": 44457213952}
+{"phase": "graph", "seconds": 268.24478408135474, "peak_rss": 44471435264}
+{"phase": "codes", "seconds": 531.6199030000716, "peak_rss": 46016708608}
+{"phase": "prepared", "seconds": 531.8957873731852, "peak_rss": 46016708608, "rows": 266240, "dim": 65536, "edges": 604655, "routing_rows": 161, "tree_nodes": 7, "data_digest": "f3e4479ad118dc788a63983db514acc9fa42e01f15c4c0373c172b44d5f04cb4", "n_neighbors": 2, "metric": "sqeuclidean", "unit_cosine": false, "source_graph": "native", "quantization": "sq8", "mapped_bytes": 17458959580, "row_bytes": 69793218560}
+{"phase": "seed_self_queries", "seconds": 532.2382469177246, "peak_rss": 46016708608, "mmap_rows": false, "queries": 12}
+{"phase": "seed_self_queries", "seconds": 532.2656785417348, "peak_rss": 46016708608, "mmap_rows": true, "queries": 12}

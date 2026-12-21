@@ -1,5 +1,24 @@
 # Recall-gated performance work
 
+## Out-of-core search on CCNews
+
+See the [rinnd-ooc guide](../crates/rinnd-ooc/README.md) for the Rust and
+Python APIs. Start with the [native build](ooc_native.md) for end-to-end
+results and the [DiskANN comparison](ooc_diskann.md) for warm and cold
+search at 95% recall@10.
+
+| Topic | Experiments |
+|---|---|
+| Disk-backed reranking | [PyNNDescent graph](ooc_rerank.md) · [Read depth](ooc_depths.md) · [Prototype and in-memory baselines](ooc_ccnews.md) · [FP32 mmap](ooc_mmap.md) |
+| Traversal | [Prefetch, scoring and visited sets](ooc_traversal.md) · [Adaptive tracking](ooc_adaptive.md) |
+| Native graph construction | [Partitioning](ooc_partition.md) · [Partitioning speed](ooc_partition_speed.md) · [Shard layouts](ooc_shard_layouts.md) · [Shard graphs](ooc_shard_graphs.md) · [Global merge](ooc_merge.md) |
+| Locality and startup | [Routing samples and row order](ooc_bplus.md) · [Neighbor chains](ooc_chain.md) · [Prewarming](ooc_prewarm.md) |
+| Partition-routed search | [Global comparison](ooc_routed.md) · [Shared FP32 rows](ooc_shared.md) · [Row order](ooc_shared_order.md) · [Cold graph and code reads](ooc_cold_search.md) · [Routed storage](ooc_routed_storage.md) |
+| Input and distributed builds | [Storage adapters](ooc_sources.md) · [Dask and Ray](ooc_distributed.md) · [Worker routing and merge](ooc_shuffle.md) · [Shuffle memory](ooc_shuffle_memory.md) |
+| Limited cache | [Cache budgets](ooc_cache_budget.md) · [Product quantization](ooc_pq.md) · [Paged 64-bit CSR](ooc_paged.md) · [Graph read depth](ooc_graph_depth.md) · [Batches and continuous refill](ooc_graph_refill.md) |
+
+## In-memory RINND
+
 This implementation establishes references and measurement tools for graph
 construction and query optimizations.
 Graph delivery and single-query throughput are separate workloads. The current

@@ -1517,8 +1517,10 @@ def test_sparse_metrics_match_dense_index_and_scipy(metric):
     shared = sorted(set(found) & set(expected))
     # Searches for every point find many pairs in both indexes. Hamming's
     # many tied distances leave the search graph poorly connected: each index
-    # finds 54-57% of the pairs (pynndescent finds 61%), 44% of them in both.
-    assert len(shared) >= 0.4 * n_points * n_points
+    # reaches 52-56% of the pairs (pynndescent 61%) from its own leaf, and the
+    # two reach different components, so 35% of the pairs are in both. Its
+    # nearest neighbours are what a search must find, checked below.
+    assert len(shared) >= (0.3 if metric == "hamming" else 0.4) * n_points * n_points
     np.testing.assert_allclose(
         [found[pair] for pair in shared], [expected[pair] for pair in shared], rtol=1e-4, atol=1e-5
     )
@@ -1530,6 +1532,16 @@ def test_sparse_metrics_match_dense_index_and_scipy(metric):
         np.testing.assert_allclose(
             [found[pair] for pair in pairs], [reference[pair] for pair in pairs], rtol=1e-4, atol=1e-5
         )
+        if metric == "hamming":
+            # Both indexes find nearly every point's 10 nearest neighbours (a
+            # point tied with the 10th counts): 0.98-0.985 when searches
+            # started in random leaves, 0.997 from each point's own leaf.
+            kth = np.sort(reference, axis=1)[:, 9]
+            for index, x in ((sparse_index, data), (dense_index, dense)):
+                indices, _ = index.query(x, k=10, epsilon=0.1)
+                found_ids = [row[row >= 0] for row in indices]
+                recall = np.mean([(reference[q, found_ids[q]] <= kth[q] + 1e-6).sum() / 10 for q in range(n_points)])
+                assert recall >= 0.99
 
 
 @requires_scipy
@@ -1988,3 +2000,48 @@ def test_query_quantized_rerank_width_without_candidate_width_reranks():
 def test_degenerate_inputs_are_rejected(shape, options, message):
     with pytest.raises(ValueError, match=message):
         rinnd.RINND(np.zeros(shape, dtype=np.float32), **options)
+
+
+def stacked_duplicates(seed, n=150, dim=50, sparse=False):
+    """`n` rows stacked on themselves: row `i` and row `twin[i]` are equal."""
+    rows = np.random.RandomState(seed).normal(100, 50, (n, dim))
+    data = np.vstack([rows, rows]).astype(np.float32)
+    twin = np.concatenate([np.arange(n, 2 * n), np.arange(n)])
+    return (sp.csr_matrix(data) if sparse else data), twin
+
+
+@requires_scipy
+@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize("metric", ["euclidean", "cosine"])
+@pytest.mark.parametrize("progressive_build", [None, False])
+@pytest.mark.parametrize("seed", range(10))
+def test_queries_find_indexed_points_and_their_exact_duplicates(seed, progressive_build, metric, sparse):
+    # A query for an indexed point starts from the search-tree leaf it routes
+    # to, which must be the leaf holding it: the graph alone need not lead
+    # there, since diversification keeps at most one edge into a pair of
+    # exact duplicates from any other point.
+    if sparse and progressive_build is not None:
+        pytest.skip("sparse builds are never progressive")
+    data, twin = stacked_duplicates(seed, sparse=sparse)
+    options = {} if progressive_build is None else dict(progressive_build=progressive_build)
+    index = rinnd.RINND(data, n_neighbors=14, metric=metric, random_state=12345, n_jobs=1,
+                        n_trees=7, n_iters=8, max_candidates=60, **options)
+    indices, distances = index.query(data, k=31, epsilon=0.1)
+    rows = np.arange(len(twin))
+    assert all(i in indices[i] for i in rows)
+    assert all(twin[i] in indices[i] for i in rows)
+    np.testing.assert_allclose(distances[:, :2], 0, atol=1e-3)
+
+
+@pytest.mark.parametrize("metric", ["euclidean", "cosine"])
+def test_search_tree_has_no_zero_hyperplanes_on_duplicates(metric):
+    # Identical hubs are not paired: their all-zero plane would tie every
+    # point of the node, which a query cannot route back to its own leaf.
+    data, _ = stacked_duplicates(0)
+    index = rinnd.RINND(data, n_neighbors=14, metric=metric, random_state=12345, n_jobs=1,
+                        n_trees=7, n_iters=8, max_candidates=60)
+    index.prepare()
+    hyperplanes, _, children, _ = index.export_search_tree()
+    internal = children[:, 0] > 0
+    assert internal.sum() > 0
+    assert not np.any(internal & np.all(hyperplanes == 0, axis=1))

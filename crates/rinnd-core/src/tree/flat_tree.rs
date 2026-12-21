@@ -3,7 +3,7 @@
 //! The flat tree format is optimized for search operations, storing
 //! all tree data in contiguous arrays.
 
-use super::builder::dot_product;
+use super::tie;
 use crate::distance::quantized::quantized_i8_dot;
 use crate::rng::FastRng;
 
@@ -270,37 +270,36 @@ impl FlatTree {
 
     /// Search the tree to find the leaf containing a query point.
     ///
-    /// Returns (start, end) indices into `self.indices` for the leaf.
+    /// Returns (start, end) indices into `self.indices` for the leaf. Margins
+    /// that tie go by a hash of the point and the node, not at random, so
+    /// `rng` is unused (kept for the signature).
     #[inline]
-    pub fn search(&self, point: &[f32], rng: &mut FastRng) -> (usize, usize) {
+    pub fn search(&self, point: &[f32], _rng: &mut FastRng) -> (usize, usize) {
         let mut node = 0usize;
-
+        let mut point_hash = None;
         while self.children[node][0] > 0 {
-            // Get hyperplane for this node
-            let hp_start = node * self.dim;
-            let hp_end = hp_start + self.dim;
-            let hyperplane = &self.hyperplanes[hp_start..hp_end];
-            let offset = self.offsets[node];
-
-            // Compute margin (dot product with hyperplane + offset)
-            let margin = dot_product(point, hyperplane) + offset;
-
-            // Choose side (with random tie-breaking)
-            let side = if margin.abs() < 1e-8 {
-                rng.next_bool() as usize
-            } else {
-                (margin > 0.0) as usize
-            };
-
+            let (side, _) = self.route(node, point, &mut point_hash);
             node = self.children[node][side] as usize;
         }
+        // At a leaf: children[node] = [-start, -end]
+        ((-self.children[node][0]) as usize, (-self.children[node][1]) as usize)
+    }
 
-        // At a leaf node - extract bounds from children
-        // children[node] = [-start, -end]
-        let start = (-self.children[node][0]) as usize;
-        let end = (-self.children[node][1]) as usize;
-
-        (start, end)
+    /// The child of internal `node` that `point` routes to, and its margin.
+    /// Ties go by a hash of the point (`point_hash`, computed once per query)
+    /// and of the node, as the hub trees' builds assign them (see
+    /// `tree::tie`), so an indexed point replays its own path.
+    #[inline]
+    fn route(&self, node: usize, point: &[f32], point_hash: &mut Option<u64>) -> (usize, f32) {
+        let hyperplane = &self.hyperplanes[node * self.dim..(node + 1) * self.dim];
+        let offset = self.offsets[node];
+        let margin = tie::dense_margin(point, hyperplane, offset);
+        let side = tie::side(
+            margin,
+            || *point_hash.get_or_insert_with(|| tie::hash_dense(point)),
+            || tie::node_salt(tie::hash_dense(hyperplane), offset),
+        );
+        (side, margin)
     }
 
     /// Find up to `leaf_budget` leaves using bounded best-first spill traversal.
@@ -308,11 +307,12 @@ impl FlatTree {
     /// The query-side child inherits its parent's priority. The alternate child
     /// is prioritized by the smallest hyperplane margin that must be crossed to
     /// reach it. A budget of one is equivalent to ordinary hard tree traversal.
-    /// Caller-owned scratch buffers avoid per-query allocation.
+    /// Ties go as in [`Self::search`] (`rng` is unused). Caller-owned scratch
+    /// buffers avoid per-query allocation.
     pub fn search_leaves(
         &self,
         point: &[f32],
-        rng: &mut FastRng,
+        _rng: &mut FastRng,
         leaf_budget: usize,
         frontier: &mut Vec<(f32, usize)>,
         leaves: &mut Vec<(usize, usize)>,
@@ -323,19 +323,13 @@ impl FlatTree {
             return 0;
         }
 
+        let mut point_hash = None;
         if leaf_budget == 1 {
             let mut node = 0usize;
             let mut hyperplane_evaluations = 0;
             while self.children[node][0] > 0 {
-                let hp_start = node * self.dim;
-                let hyperplane = &self.hyperplanes[hp_start..hp_start + self.dim];
-                let margin = dot_product(point, hyperplane) + self.offsets[node];
+                let (side, _) = self.route(node, point, &mut point_hash);
                 hyperplane_evaluations += 1;
-                let side = if margin.abs() < 1e-8 {
-                    rng.next_bool() as usize
-                } else {
-                    (margin > 0.0) as usize
-                };
                 node = self.children[node][side] as usize;
             }
             leaves.push((
@@ -364,15 +358,8 @@ impl FlatTree {
                 continue;
             }
 
-            let hp_start = node * self.dim;
-            let hyperplane = &self.hyperplanes[hp_start..hp_start + self.dim];
-            let margin = dot_product(point, hyperplane) + self.offsets[node];
+            let (side, margin) = self.route(node, point, &mut point_hash);
             hyperplane_evaluations += 1;
-            let side = if margin.abs() < 1e-8 {
-                rng.next_bool() as usize
-            } else {
-                (margin > 0.0) as usize
-            };
 
             let primary = self.children[node][side] as usize;
             let alternate = self.children[node][1 - side] as usize;
@@ -431,19 +418,11 @@ impl FlatTree {
 
 /// Select which side of a hyperplane a point falls on.
 ///
-/// Returns 0 for left, 1 for right.
+/// Returns 0 for left, 1 for right; a tie goes as in [`FlatTree::search`]
+/// (`rng` is unused).
 #[inline]
-pub fn select_side(hyperplane: &[f32], offset: f32, point: &[f32], rng: &mut FastRng) -> usize {
-    let mut margin = offset;
-    for i in 0..hyperplane.len() {
-        margin += point[i] * hyperplane[i];
-    }
-
-    if margin.abs() < 1e-8 {
-        rng.next_bool() as usize
-    } else {
-        (margin > 0.0) as usize
-    }
+pub fn select_side(hyperplane: &[f32], offset: f32, point: &[f32], _rng: &mut FastRng) -> usize {
+    tie::dense_side(point, hyperplane, offset)
 }
 
 #[cfg(test)]

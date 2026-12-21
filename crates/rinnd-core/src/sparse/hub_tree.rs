@@ -9,22 +9,32 @@
 //! margin, and a node that still cannot be split becomes a leaf. Planes and
 //! margins follow pynndescent's sparse ones: euclidean planes are the
 //! (unnormalized) difference of the hubs with the offset of their midpoint,
-//! angular planes the normalized difference of the normalized hubs, and a
-//! pair of identical hubs gives an all-zero plane whose ties alternate.
+//! and angular planes the normalized difference of the normalized hubs.
 //! pynndescent's planes are `left - right` with positive margins going left;
 //! these are `right - left` with positive margins going right (child 1), the
 //! same partition. Partitions are stable, and the tree does not depend on the
 //! number of threads.
+//!
+//! As the dense hub tree does (see [`crate::tree::build_hub_tree`]), and
+//! unlike pynndescent, hubs are distinct points (no degenerate plane between
+//! two of them; only a node of identical rows splits on a zero plane, by rank)
+//! and each point's final side is the one a search routes it to
+//! ([`super::tree::sparse_side`]: the search's f32 margin, and ties by a hash
+//! of the row and the node, not by rank). Every indexed row, queried as
+//! itself, then reaches the leaf that holds it, including rows on a plane
+//! because they share no column with its hubs.
 
 use super::csr::{CsrMatrix, SparseRow};
 use super::distance::RowAux;
-use super::tree::SparseFlatTree;
+use super::tree::{sparse_side, SparseFlatTree};
+use crate::tree::tie;
 use crate::tree::accepts_split;
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// Margins within this of zero are ties, alternated by rank in the node.
+/// Norms below this count as 1, as in pynndescent; angular hubs whose
+/// normalized difference is shorter are parallel (the same direction).
 const EPS: f64 = 1e-8;
 
 const HUBS: usize = 3;
@@ -127,19 +137,6 @@ fn flatten(node: Built, tree: &mut SparseFlatTree) -> i32 {
     id as i32
 }
 
-/// The side of the point of rank `rank` in its node (1 = right, positive
-/// margins).
-#[inline(always)]
-fn side(margin: f64, rank: usize) -> u8 {
-    if margin > EPS {
-        1
-    } else if margin < -EPS {
-        0
-    } else {
-        (rank % 2) as u8
-    }
-}
-
 /// pynndescent's `abs(norm) < EPS` guard: such norms count as 1.
 #[inline(always)]
 fn guarded(norm: f32) -> f32 {
@@ -151,24 +148,59 @@ fn guarded(norm: f32) -> f32 {
 }
 
 impl Builder<'_> {
-    /// The node's (up to) three highest in-degree points; ties go to the
-    /// earlier point, which has the lower id (partitions are stable).
+    /// The node's (up to) three highest in-degree distinct points; ties go
+    /// to the earlier point, which has the lower id (partitions are stable).
+    /// Of rows whose plane would be degenerate ([`Self::same`]), only the
+    /// best (the earliest on ties) is a hub; fewer than two hubs means every
+    /// row of the node is the same.
     fn hubs(&self, ids: &[i32]) -> Vec<i32> {
         let mut top: Vec<(u32, i32)> = Vec::with_capacity(HUBS + 1);
         for &id in ids {
             let degree = self.degrees[id as usize];
-            if top.len() < HUBS || degree > top.last().unwrap().0 {
-                let position = top.iter().position(|other| degree > other.0).unwrap_or(top.len());
-                top.insert(position, (degree, id));
-                top.truncate(HUBS);
+            if top.len() == HUBS && degree <= top.last().unwrap().0 {
+                continue;
             }
+            match top.iter().position(|&(_, hub)| self.same(hub, id)) {
+                // A better copy of a hub replaces it; a later equal one does not.
+                Some(copy) if degree > top[copy].0 => {
+                    top.remove(copy);
+                }
+                Some(_) => continue,
+                None => {}
+            }
+            let position = top.iter().position(|other| degree > other.0).unwrap_or(top.len());
+            top.insert(position, (degree, id));
+            top.truncate(HUBS);
         }
         top.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Whether the plane between rows `a` and `b` is degenerate: the rows are
+    /// equal, or (angular) their normalized difference is shorter than `EPS`.
+    fn same(&self, a: i32, b: i32) -> bool {
+        let plane = self.difference(a, b);
+        if self.angular {
+            ((plane.values.iter().map(|&h| h * h).sum::<f32>().sqrt()) as f64) < EPS
+        } else {
+            plane.indices.is_empty()
+        }
     }
 
     /// The hyperplane `right - left` between two hubs (see the module
     /// documentation).
     fn plane(&self, left: i32, right: i32) -> Plane {
+        let mut plane = self.difference(left, right);
+        if self.angular {
+            let length = guarded(plane.values.iter().map(|&h| h * h).sum::<f32>().sqrt());
+            plane.values.iter_mut().for_each(|h| *h /= length);
+            plane.offset = 0.0;
+        }
+        plane
+    }
+
+    /// `right - left` (of the normalized rows for angular trees), with the
+    /// offset through their midpoint; not yet normalized.
+    fn difference(&self, left: i32, right: i32) -> Plane {
         let (l, r) = (self.data.row(left as usize), self.data.row(right as usize));
         let (scale_l, scale_r) = if self.angular {
             let norm = |id: i32| guarded(self.aux[id as usize].sumsq.sqrt());
@@ -201,13 +233,7 @@ impl Builder<'_> {
                 j += 1;
             }
         }
-        if self.angular {
-            let length = guarded(values.iter().map(|&h| h * h).sum::<f32>().sqrt());
-            values.iter_mut().for_each(|h| *h /= length);
-            Plane { indices, values, offset: 0.0 }
-        } else {
-            Plane { indices, values, offset: -midpoint }
-        }
+        Plane { indices, values, offset: -midpoint }
     }
 
     /// Margins of the points `ids` against `planes`.
@@ -263,7 +289,14 @@ impl Builder<'_> {
     /// The split of a node: its plane and each point's side, or `None` to
     /// make it a leaf.
     fn split(&self, ids: &[i32]) -> Option<(Plane, Vec<u8>)> {
+        let n = ids.len();
         let hubs = self.hubs(ids);
+        if hubs.len() == 1 {
+            // Every row is the same: any split routes a query to copies of
+            // itself, so halve the node by rank to keep leaves small.
+            let zero = Plane { indices: Vec::new(), values: Vec::new(), offset: 0.0 };
+            return Some((zero, (0..n).map(|rank| (rank % 2) as u8).collect()));
+        }
         let mut planes: Vec<Plane> = PAIRS
             .iter()
             .filter(|&&(_, j)| j < hubs.len())
@@ -272,28 +305,46 @@ impl Builder<'_> {
         if planes.is_empty() {
             return None;
         }
-        let n = ids.len();
         let margins = self.margins(ids, &planes);
+        let row = |id: i32| self.data.row(id as usize);
+        // Sides by the f64 margins, to choose the plane and its shift; ties
+        // go as searches break them.
         let sides_of = |candidate: usize, shift: f64| -> Vec<u8> {
-            margins.iter().enumerate().map(|(rank, m)| side(m[candidate] - shift, rank)).collect()
+            let plane = &planes[candidate];
+            let salt = tie::node_salt(tie::hash_sparse(&plane.indices, &plane.values), (plane.offset - shift) as f32);
+            margins
+                .iter()
+                .zip(ids)
+                .map(|(m, &id)| {
+                    let point = row(id);
+                    tie::side((m[candidate] - shift) as f32, || tie::hash_sparse(point.indices, point.values), || salt) as u8
+                })
+                .collect()
         };
         let smaller = |sides: &[u8]| {
             let right = sides.iter().map(|&s| s as usize).sum::<usize>();
             right.min(n - right)
         };
         let accept = |small: usize| accepts_split(small, n);
+        // The final sides are the ones searches route the rows to, with the
+        // offset as stored.
+        let routed = |mut plane: Plane| {
+            let offset = plane.offset as f32;
+            plane.offset = offset as f64;
+            let hyperplane = SparseRow { indices: &plane.indices, values: &plane.values };
+            let sides: Vec<u8> = ids.iter().map(|&id| sparse_side(row(id), hyperplane, offset) as u8).collect();
+            accept(smaller(&sides)).then_some((plane, sides))
+        };
         // The most balanced candidate, the first on ties.
-        let (mut best, mut best_sides, mut best_small) = (0, Vec::new(), 0);
+        let (mut best, mut best_small) = (0, 0);
         for candidate in 0..planes.len() {
-            let sides = sides_of(candidate, 0.0);
-            let small = smaller(&sides);
+            let small = smaller(&sides_of(candidate, 0.0));
             if candidate == 0 || small > best_small {
-                (best, best_sides, best_small) = (candidate, sides, small);
+                (best, best_small) = (candidate, small);
             }
         }
-        let mut plane = planes.swap_remove(best);
         if accept(best_small) {
-            return Some((plane, best_sides));
+            return routed(planes.swap_remove(best));
         }
         // Move the most balanced direction to the median margin.
         let mut values: Vec<f64> = margins.iter().map(|m| m[best]).collect();
@@ -305,12 +356,12 @@ impl Builder<'_> {
         } else {
             upper
         };
-        let sides = sides_of(best, shift);
-        if !accept(smaller(&sides)) {
+        if !accept(smaller(&sides_of(best, shift))) {
             return None;
         }
+        let mut plane = planes.swap_remove(best);
         plane.offset -= shift;
-        Some((plane, sides))
+        routed(plane)
     }
 
     /// Build the subtree of the points `ids` (at positions `base..` of the
@@ -416,17 +467,11 @@ mod tests {
             .collect()
     }
 
-    /// The leaf `point` reaches, or `None` when a margin on its path ties.
-    fn route(tree: &SparseFlatTree, point: SparseRow<'_>) -> Option<(usize, usize)> {
-        let mut node = 0;
-        while tree.children[node][0] > 0 {
-            let margin = tree.offsets[node] as f64 + merge_dot(tree.hyperplanes.row(node), point);
-            if margin.abs() <= 1e-6 {
-                return None;
-            }
-            node = tree.children[node][(margin > 0.0) as usize] as usize;
-        }
-        Some(((-tree.children[node][0]) as usize, (-tree.children[node][1]) as usize))
+    /// The leaf a search routes `point` to.
+    fn route(tree: &SparseFlatTree, point: SparseRow<'_>) -> (usize, usize) {
+        let (mut frontier, mut leaves) = (Vec::new(), Vec::new());
+        tree.search_leaves(point, &mut FastRng::new(0), 1, &mut frontier, &mut leaves);
+        leaves[0]
     }
 
     fn aux(data: &CsrMatrix) -> Vec<RowAux> {
@@ -450,30 +495,31 @@ mod tests {
             assert_eq!(tree.n_nodes(), 2 * leaves.len() - 1);
             assert!(leaves.iter().all(|leaf| !leaf.is_empty() && leaf.len() <= leaf_size));
             assert!(leaves.len() < 4 * n / leaf_size, "{} leaves", leaves.len());
-            // Points route to their own leaves unless a margin on their path
-            // ties (pynndescent alternates ties by rank when building and
-            // picks a side at random when searching), and leaves hold many
-            // of their neighbours.
-            let (mut untied, mut routed, mut same_leaf) = (0, 0, 0);
+            // Every point routes to its own leaf, including rows that tie at
+            // a node (at angular nodes, rows sharing no column with the hubs:
+            // in this data, with cluster-specific columns, most rows), and
+            // leaves hold many of their neighbours.
+            let (mut routed, mut same_leaf) = (0, 0);
             for point in 0..n {
-                let Some((start, end)) = route(&tree, data.row(point)) else { continue };
+                let (start, end) = route(&tree, data.row(point));
                 let leaf = &tree.indices[start..end];
-                untied += 1;
                 routed += leaf.contains(&(point as i32)) as usize;
                 same_leaf += neighbors[point * k..(point + 1) * k].iter().filter(|q| leaf.contains(q)).count();
             }
-            // Rows sharing no column with a node's hubs tie at angular nodes, which
-            // in this data (cluster-specific columns) is most rows.
-            assert!(untied as f64 > 0.2 * n as f64, "angular={angular}: {untied} of {n} untied");
-            assert!(routed as f64 >= 0.995 * untied as f64, "angular={angular}: {routed} of {untied}");
-            assert!(same_leaf as f64 > 0.3 * (untied * k) as f64, "angular={angular}: {same_leaf}");
+            assert_eq!(routed, n, "angular={angular}: {routed} of {n} routed to their leaves");
+            // Tied rows split by their hash, not by geometry, so angular
+            // leaves hold fewer neighbours (0.5.3, splitting ties by rank:
+            // 0.21 of them, with 940 of 2000 rows misrouted).
+            let locality = if angular { 0.18 } else { 0.3 };
+            assert!(same_leaf as f64 > locality * (n * k) as f64, "angular={angular}: {same_leaf}");
         }
     }
 
     #[test]
     fn sparse_hub_tree_does_not_depend_on_threads_and_splits_duplicates() {
-        // 25 distinct rows, each 100 times: identical hubs give all-zero
-        // planes, whose ties alternate, so even duplicates are split.
+        // 25 distinct rows, each 100 times: hubs are distinct rows, and only
+        // nodes of one repeated row split by rank, so leaves stay small and
+        // every row reaches a leaf of its copies.
         let base = clustered(25, 200, 3);
         let order: Vec<usize> = (0..2500).map(|i| i % 25).collect();
         let data = base.select_rows(&order);
@@ -492,6 +538,10 @@ mod tests {
         assert_eq!(one.hyperplanes, four.hyperplanes);
         assert_eq!(one.offsets, four.offsets);
         assert!(one.leaves().iter().all(|leaf| leaf.len() <= 20));
+        for point in 0..2500 {
+            let (start, end) = route(&one, data.row(point));
+            assert!(one.indices[start..end].iter().any(|&q| q as usize % 25 == point % 25), "row {point}");
+        }
     }
 
     #[test]

@@ -475,6 +475,18 @@ struct RowWriter {
 unsafe impl Send for RowWriter {}
 unsafe impl Sync for RowWriter {}
 
+/// Order of equally distant neighbours in `point`'s row. It must vary from
+/// row to row: the order survives to the final graph, and a search graph
+/// built from rows that all list the same copy of an exact duplicate first
+/// sends every edge to that copy and can cut the pair off.
+#[inline]
+fn tie_key(point: usize, neighbor: i32) -> u64 {
+    let mut value = ((point as u64) << 32 | neighbor as u32 as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
 fn rank_row<S: PairSource>(
     source: &S, point: usize, indices: &[i32], flags: &[u8], k: usize,
     scored: &mut Vec<(f32, i32, u8)>,
@@ -483,7 +495,11 @@ fn rank_row<S: PairSource>(
     source.distances(point as i32, indices, true, |slot, neighbor, distance| {
         scored.push((distance, neighbor, flags[slot]));
     });
-    let order = |a: &(f32, i32, u8), b: &(f32, i32, u8)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+    let order = |a: &(f32, i32, u8), b: &(f32, i32, u8)| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| tie_key(point, a.1).cmp(&tie_key(point, b.1)))
+            .then(a.1.cmp(&b.1))
+    };
     if scored.len() > k {
         scored.select_nth_unstable_by(k - 1, order);
         scored.truncate(k);

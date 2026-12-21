@@ -327,13 +327,41 @@ impl Builder<'_> {
         };
         let accept = |small: usize| accepts_split(small, n);
         // The final sides are the ones searches route the rows to, with the
-        // offset as stored.
-        let routed = |mut plane: Plane| {
-            let offset = plane.offset as f32;
-            plane.offset = offset as f64;
+        // offset as stored. A margin farther from zero than its rounding
+        // error can be (a search's f32 dot product over at most `nnz` shared
+        // columns errs by at most `nnz * u * |x| |h|`, with `u` the f32 unit
+        // roundoff, and the build's f32 products by `u` of the same; offsets
+        // and the sum by `u` of their size), with a factor 2 to spare, has a
+        // search's sign and no tie; only the others are routed as searches
+        // are.
+        let routed = |candidate: usize, shift: f64| {
+            let plane = &planes[candidate];
+            let offset64 = plane.offset - shift;
+            let offset = offset64 as f32;
             let hyperplane = SparseRow { indices: &plane.indices, values: &plane.values };
-            let sides: Vec<u8> = ids.iter().map(|&id| sparse_side(row(id), hyperplane, offset) as u8).collect();
-            accept(smaller(&sides)).then_some((plane, sides))
+            let unit = f32::EPSILON as f64 / 2.0;
+            let plane_norm = plane.values.iter().map(|&h| (h as f64) * (h as f64)).sum::<f64>().sqrt();
+            let sides: Vec<u8> = margins
+                .iter()
+                .zip(ids)
+                .map(|(m, &id)| {
+                    let point = row(id);
+                    let margin = m[candidate] - shift;
+                    let bound = 4.0 * (point.indices.len() + 1) as f64 * unit * plane_norm * self.aux[id as usize].sumsq64.sqrt()
+                        + 2.0 * unit * (offset64.abs() + margin.abs())
+                        + tie::TIE_EPS as f64;
+                    if margin.abs() > bound {
+                        (margin > 0.0) as u8
+                    } else {
+                        sparse_side(point, hyperplane, offset) as u8
+                    }
+                })
+                .collect();
+            accept(smaller(&sides)).then_some((offset, sides))
+        };
+        let finish = |mut plane: Plane, (offset, sides): (f32, Vec<u8>)| {
+            plane.offset = offset as f64;
+            (plane, sides)
         };
         // The most balanced candidate, the first on ties.
         let (mut best, mut best_small) = (0, 0);
@@ -344,7 +372,8 @@ impl Builder<'_> {
             }
         }
         if accept(best_small) {
-            return routed(planes.swap_remove(best));
+            let routed = routed(best, 0.0)?;
+            return Some(finish(planes.swap_remove(best), routed));
         }
         // Move the most balanced direction to the median margin.
         let mut values: Vec<f64> = margins.iter().map(|m| m[best]).collect();
@@ -359,9 +388,8 @@ impl Builder<'_> {
         if !accept(smaller(&sides_of(best, shift))) {
             return None;
         }
-        let mut plane = planes.swap_remove(best);
-        plane.offset -= shift;
-        routed(plane)
+        let routed = routed(best, shift)?;
+        Some(finish(planes.swap_remove(best), routed))
     }
 
     /// Build the subtree of the points `ids` (at positions `base..` of the

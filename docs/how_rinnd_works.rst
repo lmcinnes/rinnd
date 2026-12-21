@@ -59,7 +59,10 @@ n_neighbors`` of its shortest edges.
 **The search tree.** A search starts from a handful of points near the query,
 found with a tree. RINND builds this tree from the k-nearest neighbor graph, as
 PyNNDescent does, splitting each node of the tree with the hyperplane between
-two of its *hub* points, the points that appear in the most neighbor lists. The
+two of its *hub* points, the points that appear in the most neighbor lists.
+Unlike PyNNDescent, RINND never pairs two identical hubs, and a point lying
+exactly on a hyperplane goes to the side a search would send it, so a query for
+any indexed point, duplicates included, starts in that point's leaf. The
 points are then renumbered in the order of the tree's leaves, so that points
 near each other in the data are near each other in memory too.
 

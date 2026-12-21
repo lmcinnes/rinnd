@@ -8,6 +8,7 @@ mod hybrid_forest;
 mod builder;
 mod flat_tree;
 mod hub_tree;
+pub(crate) mod tie;
 pub(crate) mod projection;
 
 #[cfg(not(feature = "hybrid-forest"))]

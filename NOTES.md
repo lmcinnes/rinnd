@@ -604,9 +604,12 @@ The sparse path follows pynndescent's handling of sparse data:
 - Searches expand while a candidate is within `(1 + epsilon)` times the
   current k-th distance, as pynndescent's sparse search does. Dense searches
   use `kth + epsilon * (kth - min_distance)`.
-- A row sharing no column with a tree node's hubs has a zero margin there, and
-  a search takes a random side at such a node. On data whose clusters share no
-  columns, this can start a query in another cluster, as it does in pynndescent.
+- A row sharing no column with a tree node's hubs has a zero margin there. It
+  goes to the side given by a hash of the row and the node, at build and at
+  search alike, so an indexed row queried as itself starts in its own leaf.
+  pynndescent splits such rows by rank when building and at random when
+  searching, which can start a query in another cluster when clusters share
+  no columns.
 
 A sparse index converts dense queries; a dense index rejects sparse queries
 with `TypeError`.

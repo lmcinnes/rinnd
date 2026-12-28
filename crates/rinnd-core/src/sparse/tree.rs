@@ -6,9 +6,11 @@
 use super::csr::{CsrMatrix, SparseRow};
 use super::distance::RowAux;
 use crate::rng::FastRng;
+use crate::tree::tie;
 use rayon::prelude::*;
 
-/// Margins within this of zero are ties, broken at random.
+/// Margins within this of zero are ties, broken at random while building a
+/// forest (searches break them as [`sparse_side`] does).
 const EPS: f32 = 1e-8;
 
 /// Nodes with at least this many points score them against a dense copy of
@@ -33,7 +35,7 @@ pub struct SparseFlatTree {
 }
 
 #[inline(always)]
-fn sparse_dot(a: SparseRow<'_>, b: SparseRow<'_>) -> f32 {
+pub(crate) fn sparse_dot(a: SparseRow<'_>, b: SparseRow<'_>) -> f32 {
     let (ai, av, bi, bv) = (a.indices, a.values, b.indices, b.values);
     let (mut i, mut j) = (0, 0);
     let mut sum = 0.0f32;
@@ -63,10 +65,31 @@ fn choose_side(margin: f32, rng: &mut FastRng) -> usize {
     }
 }
 
+/// The side (1 = right) of `plane` (with `offset`) that a search routes
+/// `point` to: by the sign of its margin, ties by a hash of the point and the
+/// plane (see `crate::tree::tie`), as the hub tree's build assigns them.
+#[inline]
+pub(crate) fn sparse_side(point: SparseRow<'_>, plane: SparseRow<'_>, offset: f32) -> usize {
+    tie::side(
+        sparse_dot(plane, point) + offset,
+        || tie::hash_sparse(point.indices, point.values),
+        || tie::node_salt(tie::hash_sparse(plane.indices, plane.values), offset),
+    )
+}
+
 impl SparseFlatTree {
+    /// The child of internal `node` that `point` routes to, and its margin
+    /// (see [`sparse_side`]); `point_hash` caches the point's hash.
     #[inline(always)]
-    fn margin(&self, node: usize, point: SparseRow<'_>) -> f32 {
-        sparse_dot(self.hyperplanes.row(node), point) + self.offsets[node]
+    fn route(&self, node: usize, point: SparseRow<'_>, point_hash: &mut Option<u64>) -> (usize, f32) {
+        let (plane, offset) = (self.hyperplanes.row(node), self.offsets[node]);
+        let margin = sparse_dot(plane, point) + offset;
+        let side = tie::side(
+            margin,
+            || *point_hash.get_or_insert_with(|| tie::hash_sparse(point.indices, point.values)),
+            || tie::node_salt(tie::hash_sparse(plane.indices, plane.values), offset),
+        );
+        (side, margin)
     }
 
     #[inline(always)]
@@ -82,11 +105,12 @@ impl SparseFlatTree {
     /// Find up to `leaf_budget` leaves for `point` by best-first traversal:
     /// the side of the point inherits its parent's priority, the other side
     /// is ranked by the margin crossed to reach it (as
-    /// [`crate::tree::FlatTree::search_leaves`]).
+    /// [`crate::tree::FlatTree::search_leaves`]). Ties go as
+    /// [`sparse_side`] breaks them, so `rng` is unused.
     pub fn search_leaves(
         &self,
         point: SparseRow<'_>,
-        rng: &mut FastRng,
+        _rng: &mut FastRng,
         leaf_budget: usize,
         frontier: &mut Vec<(f32, usize)>,
         leaves: &mut Vec<(usize, usize)>,
@@ -96,10 +120,11 @@ impl SparseFlatTree {
         if self.children.is_empty() || leaf_budget == 0 {
             return;
         }
+        let mut point_hash = None;
         if leaf_budget == 1 {
             let mut node = 0;
             while !self.is_leaf(node) {
-                let side = choose_side(self.margin(node, point), rng);
+                let (side, _) = self.route(node, point, &mut point_hash);
                 node = self.children[node][side] as usize;
             }
             leaves.push(self.leaf_range(node));
@@ -118,8 +143,7 @@ impl SparseFlatTree {
                 leaves.push(self.leaf_range(node));
                 continue;
             }
-            let margin = self.margin(node, point);
-            let side = choose_side(margin, rng);
+            let (side, margin) = self.route(node, point, &mut point_hash);
             frontier.push((priority, self.children[node][side] as usize));
             frontier.push((priority.max(margin.abs()), self.children[node][1 - side] as usize));
         }

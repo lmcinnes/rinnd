@@ -631,12 +631,11 @@ mod tests {
                 assert_eq!(distances[q * 5 + slot], expected, "row {q}: {:?}", &found[q * 5..q * 5 + 5]);
             }
         }
-        // Non-empty rows find themselves, except some whose search starts in
-        // another cluster: clusters use their own columns, so the graph has a
-        // component per cluster, and a row sharing no column with a tree
-        // node's hubs has a zero margin there, which sends it to a random
-        // side (as in pynndescent).
+        // Non-empty rows find themselves. Clusters use their own columns, so
+        // the graph has a component per cluster and a search must start in
+        // the right one: a row sharing no column with a tree node's hubs has
+        // a zero margin there, and goes the way the build sent it.
         let hits = (20..500).filter(|&q| found[q * 5] == q as i32 || distances[q * 5] == 0.0).count();
-        assert!(hits >= 456, "{hits} of 480 rows found themselves");
+        assert_eq!(hits, 480, "{hits} of 480 rows found themselves");
     }
 }

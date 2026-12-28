@@ -1658,6 +1658,49 @@ mod tests {
     }
 
     #[test]
+    fn progressive_build_does_not_favour_one_copy_of_duplicates() {
+        // Each point appears twice. Rows list both copies at the same
+        // distance; which copy comes first, or survives a cut between them,
+        // must vary from row to row as it does in exact builds.
+        let (half, dim, k) = (300, 32, 14);
+        let mut rng = FastRng::new(17);
+        let base: Vec<f32> = (0..half * dim).map(|_| rng.next_float() * 4.0 - 2.0).collect();
+        let data = [base.as_slice(), base.as_slice()].concat();
+        let n = 2 * half;
+        for mode in [ProgressiveBuild::Auto, ProgressiveBuild::Never] {
+            let index = NNDescentBuilder::new(&data, n, dim)
+                .n_neighbors(k)
+                .random_seed(5)
+                .progressive_build(mode)
+                .build_unprepared_with_distance(SquaredEuclidean, None);
+            assert_eq!(index.build_stats.nn_descent.progressive_bits, if mode == ProgressiveBuild::Auto { 8 } else { 0 });
+            let (mut low_first, mut both, mut low_kept, mut split) = (0, 0, 0, 0);
+            for point in 0..n {
+                let row = &index.neighbor_indices[point * k..(point + 1) * k];
+                let position = |q: usize| row.iter().position(|&j| j == q as i32);
+                for low in (0..half).filter(|&low| low != point % half) {
+                    match (position(low), position(low + half)) {
+                        (Some(a), Some(b)) => {
+                            both += 1;
+                            low_first += usize::from(a < b);
+                        }
+                        (Some(_), None) | (None, Some(_)) => {
+                            split += 1;
+                            low_kept += usize::from(position(low).is_some());
+                        }
+                        (None, None) => {}
+                    }
+                }
+            }
+            let low_first = low_first as f64 / both as f64;
+            let low_kept = low_kept as f64 / split as f64;
+            assert!(both > n && split > n / 4, "{mode:?}: {both} full and {split} split pairs");
+            assert!((0.35..=0.65).contains(&low_first), "{mode:?}: lower copy first in {low_first} of rows");
+            assert!((0.35..=0.65).contains(&low_kept), "{mode:?}: lower copy kept in {low_kept} of cuts");
+        }
+    }
+
+    #[test]
     fn progressive_build_matches_exact_build_quality() {
         let (n, dim, k) = (1500, 64, 10);
         let mut rng = FastRng::new(31);

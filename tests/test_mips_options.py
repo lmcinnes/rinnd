@@ -76,7 +76,7 @@ def test_mips_options_validation():
         with pytest.raises(ValueError):
             rinnd.RINND(x, **dict(kw, **bad))
     for idx in (rinnd.RINND(x, metric="mips", n_jobs=1),
-                rinnd.RINND(x, quantization="sq8", n_jobs=1)):
+                rinnd.RINND(x, n_jobs=1)):
         with pytest.raises(ValueError):
             idx.query_one_indices_quantized(q[0], expansion_budget=20)
     q[0, 0] = np.nan

@@ -30,6 +30,8 @@
 use super::int_dot::{dot4_u4, dot4_u8, dot_u4, dot_u8, AlignedBytes, DetectedKernel, Kernel, LINE};
 
 pub mod mips_fit;
+mod rotation;
+pub use rotation::HadamardRotation;
 
 /// The distance the codes approximate.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -449,6 +451,21 @@ impl AffineCodes {
         high: &[f32],
         adjust: impl Fn(&[f32], &mut [u8]) + Sync,
     ) -> Self {
+        Self::encode_mapped(data, row_stride, dim, kind, bits, low, high, None, adjust)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_mapped(
+        data: &[f32],
+        row_stride: usize,
+        dim: usize,
+        kind: AffineKind,
+        bits: u32,
+        low: &[f32],
+        high: &[f32],
+        rotation: Option<&HadamardRotation>,
+        adjust: impl Fn(&[f32], &mut [u8]) + Sync,
+    ) -> Self {
         use rayon::prelude::*;
         assert!(bits == 8 || bits == 4, "codes have 8 or 4 bits");
         let n_rows = data.len() / row_stride;
@@ -477,18 +494,25 @@ impl AffineCodes {
             .par_chunks_mut(stride)
             .zip(data.par_chunks_exact(row_stride))
             .with_min_len(256)
-            .map(|(out, row)| {
+            .map_init(Vec::new, |scratch, (out, row)| {
                 if bits == 8 {
                     return encode_row_u8(&row[..dim], &offsets, &inverse, &squares, &mut out[..dim]);
                 }
+                let row = if let Some(transform) = rotation {
+                    scratch.resize(dim, 0.0);
+                    transform.apply(&row[..dim], scratch);
+                    scratch.as_slice()
+                } else {
+                    &row[..dim]
+                };
                 let mut norm = 0.0f32;
-                for (j, &value) in row[..dim].iter().enumerate() {
+                for (j, &value) in row.iter().enumerate() {
                     let code = ((value - offsets[j]) * inverse[j]).clamp(0.0, levels);
                     let code = (code + 0.5) as i32 as f32;
                     norm += squares[j] * code * code;
                     out[j >> 1] |= (code as u8) << (4 * (j & 1));
                 }
-                adjust(&row[..dim], out);
+                adjust(row, out);
                 norm
             })
             .collect();
@@ -753,7 +777,7 @@ impl AffineCodes {
     }
 
     /// The code dot product kernel.
-    pub(crate) fn kernel(&self) -> Kernel {
+    pub fn kernel(&self) -> Kernel {
         self.kernel.kernel()
     }
 

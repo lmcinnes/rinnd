@@ -1929,6 +1929,27 @@ def test_forged_pickles_with_huge_sizes_are_rejected_not_aborted():
         rinnd.RINND._from_pickle(_forge(prefix, forged))
 
 
+def test_rotation_pickle_validation_and_ordinary_compatibility():
+    data = _small_data()
+    kwargs = dict(n_neighbors=10, n_jobs=1, random_state=9)
+    idx = rinnd.RINND(data, quantization="sq4_rotated", **kwargs)
+    prefix, records = _pickle_values(idx)
+    assert records[4]["rotated"]
+    _assert_rejected(prefix, records[:-1])
+    for signs in ([1.0], [1.0] * 15 + [0.0], [float("nan")] * 16):
+        _assert_rejected(prefix, records[:-1] + [dict(signs=signs)])
+    records[4]["rotated"] = False
+    _assert_rejected(prefix, records)
+    _assert_rejected(prefix, records[:-1])
+
+    for kind in ("sq4", "sq8"):
+        plain = rinnd.RINND(data, quantization=kind, **kwargs)
+        prefix, records = _pickle_values(plain)
+        del records[4]["rotated"]  # Older ordinary SQ indexes lack this flag.
+        loaded = rinnd.RINND._from_pickle(_forge(prefix, records))
+        np.testing.assert_array_equal(plain.query(data[:10])[0], loaded.query(data[:10])[0])
+
+
 def test_forged_mips_and_quantized_pickles_are_rejected():
     data = _small_data()
     prefix, values = _pickle_values(rinnd.RINND(data, metric="mips", n_neighbors=10, random_state=1))

@@ -1,6 +1,5 @@
-//! Fixed-work MIPS traversal. Positive rescaling of a query preserves
-//! inner-product order, but changes the usual lifted-distance radius.
-//! Separate the number of expansions from the rerank shortlist length.
+//! Fixed-work traversal over affine SQ4 and SQ8 codes. The expansion
+//! limit is independent of the size of the shortlist for reranking.
 use super::{AffineCodes, AffineQuery, SearchGraph, SearchWorkspace};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -139,8 +138,11 @@ mod tests {
             })
             .collect();
         let graph = SearchGraph::from_dense(&rows, n, degree);
-        for bits in [4, 8] {
-            let codes = AffineCodes::encode_bits(&data, d, AffineKind::Mips { norm2: 32.0 }, bits, None);
+        for (kind, bits) in [AffineKind::Dot, AffineKind::SquaredEuclidean, AffineKind::Mips { norm2: 32.0 }]
+            .into_iter()
+            .flat_map(|kind| [(kind, 4), (kind, 8)])
+        {
+            let codes = AffineCodes::encode_bits(&data, d, kind, bits, None);
             let mut q = AffineQuery::default();
             codes.prepare_query(&data[..d], &mut q);
             let mut ws = SearchWorkspace::new(n, 1);

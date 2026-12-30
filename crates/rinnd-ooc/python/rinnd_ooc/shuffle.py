@@ -250,7 +250,10 @@ def _source(data, dest, exchange, column, block_rows, traffic):
     """Stage in stream order and retain the exact task outputs for routing."""
     refs = deque()
     if isinstance(data, StagedRows):
+        from .sources import _size
+
         rows, dim = data.shape
+        block_rows = _size(dim, block_rows)
         with open(data.path, "rb") as f:
             for first in range(0, rows, block_rows):
                 n = min(block_rows, rows-first)

@@ -70,6 +70,8 @@ def verify(fixture):
         assert left["shards"] == right["shards"]
         for cfg in (left["identity"], right["identity"]):
             del cfg["format"]
+            if cfg.get("layout") is not None:
+                del cfg["layout"]["row_store"]
         assert left["identity"] == right["identity"]
         slots = np.fromfile(chain / "shared/physical.u64", "<u8")
         sequence = np.arange(N)

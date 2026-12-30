@@ -245,8 +245,11 @@ Start with the [shared neighbor-chain indexes](ooc_shared_order.md)
 and [B4 neighbor-chain indexes](ooc_chain.md) under `.data/ooc-ccnews`.
 Run the following from the repository root in an activated environment
 on macOS with APFS. Preparation creates `cold-search` and `cold-control`
-alongside the source indexes. Reuse the preparation records when
-repeating a run on those same files.
+alongside the source indexes. Current source indexes use compact v4
+graphs, so preparation also writes an equivalent v3 index with 64-bit
+neighbors to `cold-baseline`. Retained v3 sources serve as the baseline
+directly. Reuse the preparation records when repeating a run on those
+same files.
 
 ```sh
 maturin develop --release --manifest-path crates/rinnd-ooc/Cargo.toml --features python,bench-cold

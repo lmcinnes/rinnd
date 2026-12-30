@@ -31,11 +31,68 @@ def extras(fixture, b):
     return fixture / "cold-search" / f"sq{b}"
 
 
+def wide_path(fixture, b):
+    return fixture / "cold-baseline" / f"sq{b}"
+
+
+def baseline(fixture, b):
+    """Use the constructed wide index, or a retained v3 source that is already wide."""
+    wide = wide_path(fixture, b)
+    return wide if wide.exists() else root(fixture, b, "neighbor_chain")
+
+
+def widen(src, dest):
+    """Translate a compact v4 shared-chain index to v3 with 64-bit neighbors."""
+    def publish(file, state):
+        def encode(obj):
+            return json.dumps(obj, separators=(",", ":")).encode()
+        file.write_bytes(encode(dict(state=state, crc32=zlib.crc32(encode(state)))))
+
+    manifest = json.loads((src / "manifest.json").read_bytes())["state"]
+    config = manifest["identity"]
+    assert config["format"] == "rinnd-routed-v4-le"
+    assert config.pop("layout") == dict(row_store="shared_neighbor_chain", code_store="per_shard")
+    config["format"] = "rinnd-routed-v3-le"
+    dest.parent.mkdir(exist_ok=True)
+    if dest.exists():
+        raise FileExistsError(dest)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        out = Path(tmp)
+        for p in src.rglob("*"):
+            if p.is_file() and not p.name.startswith(".") and p.name != "neighbors.u32":
+                clone(p, out / p.relative_to(src))
+        for j, entry in enumerate(manifest["shards"]):
+            if entry["rows"] < 2:
+                continue
+            shard = Path(f"c{j:05}")
+            d = out / shard / "index"
+            edges = np.fromfile(src / shard / "index/neighbors.u32", "<u4").astype("<u8")
+            edges.tofile(d / "neighbors.u64")
+            local = json.loads((d / "manifest.json").read_bytes())
+            del local["files"]["neighbors.u32"]
+            local["files"]["neighbors.u64"] = dict(bytes=edges.nbytes, crc32=zlib.crc32(edges))
+            raw = json.dumps(local).encode()
+            (d / "manifest.json").write_bytes(raw)
+            entry["payload_crc32"] = zlib.crc32(raw)
+            entry["mapped_bytes"] += edges.nbytes // 2
+            (d / "manifest.crc32").write_bytes(entry["payload_crc32"].to_bytes(4, "little"))
+            publish(out / shard / "entry.json", entry)
+        publish(out / "config.json", config)
+        publish(out / "manifest.json", manifest)
+        out.rename(dest)
+
+
 def prepare(fixture):
     """Construct private sidecars, without changing either serving generation."""
     import rinnd_ooc as ooc
     for b in (4, 8):
         src = root(fixture, b, "neighbor_chain")
+        with ooc.PartitionedIndex.open(src, verify=True) as index:
+            compact = index.info["compact_graph"]
+        if compact:
+            widen(src, wide_path(fixture, b))
+            emit(stage="baseline", bits=b, files=checksums(wide_path(fixture, b)))
+        src = baseline(fixture, b)
         global_index = path(fixture, b, 0)
         g = global_index / "index"
         with ooc.PartitionedIndex.open(src, verify=True) as routed, \
@@ -44,6 +101,7 @@ def prepare(fixture):
                 assert meta["rows"] == N and meta["dim"] == DIM and meta["unit_cosine"]
                 assert meta["quantization"] == f"sq{b}" and meta["row_order"] == "neighbor_chain"
             assert routed.info["shared_row_order"] == "neighbor_chain"
+            assert not routed.info["compact_graph"]
             sizes = routed.info["cluster_sizes"]
         # The affine table comes from the B4 encoder fitted in logical ID order.
         # Use the routed FP32 placement for codes. No B4 graph is used for search.
@@ -128,7 +186,7 @@ def copy_layout(fixture, b, variant, dst):
     # Omit replaced files entirely from the timed inode set. Unchanged
     # manifests describe the source snapshot, not a new serving format.
     overlay = control_path(fixture, b) if variant == "control" else extras(fixture, b)
-    for sidecar, src in enumerate((root(fixture, b, "neighbor_chain"), overlay)):
+    for sidecar, src in enumerate((baseline(fixture, b), overlay)):
         for p in src.rglob("*"):
             if not p.is_file() or p.name.startswith("."):
                 continue
@@ -284,8 +342,8 @@ def sweep_count(state, repeats):
 def run(fixture, items, repeats, first_sweep=0):
     refs = validated(items)
     for r in items:
-        if r["stage"] in ("prepare", "control"):
-            directory = extras if r["stage"] == "prepare" else control_path
+        if r["stage"] in ("baseline", "prepare", "control"):
+            directory = dict(baseline=wide_path, prepare=extras, control=control_path)[r["stage"]]
             assert checksums(directory(fixture, r["bits"])) == r["files"]
     for sweep in range(first_sweep, sweep_count("warm", repeats)):
         for state, variants in cases():

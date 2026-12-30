@@ -23,6 +23,19 @@ graph. It adds quantized searches with 8-bit and 4-bit codes, progressive builds
 that use 8-bit codes for the early stages of high dimensional builds, and
 indexes that adapt to a sample of the queries they will see.
 
+The experimental [rinnd-ooc crate and Python package](crates/rinnd-ooc/README.md)
+supports resumable out-of-core builds, PyNNDescent graph import and
+[distributed builds with Dask or Ray](crates/rinnd-ooc/README.md#build-from-dask-or-ray).
+It accepts local FP32 data and [Zarr, HDF5, Arrow, Parquet and Lance inputs](crates/rinnd-ooc/README.md#stage-a-local-row-source).
+
+Search a global graph with SQ4, SQ8 or [product quantization](crates/rinnd-ooc/README.md#product-quantization)
+and optional [paged 64-bit neighbors](crates/rinnd-ooc/README.md#paged-global-csr).
+Alternatively, [search the shards directly](crates/rinnd-ooc/README.md#search-retained-shards)
+and skip the global merge. Both paths support concurrent FP32 reranking,
+lazy opening and [service prewarming](crates/rinnd-ooc/README.md#prewarm-search-files).
+See the [CCNews benchmarks](benchmarks/README.md#out-of-core-search-on-ccnews)
+for recall, latency and memory tradeoffs.
+
 ## Why use RINND?
 
 RINND provides fast approximate nearest neighbor queries. On modern embedding

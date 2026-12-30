@@ -310,6 +310,81 @@ between ``k`` and ``candidate_width`` (or zero, to skip reranking).
         test[0], k=10, epsilon=0.0, candidate_width=80, rerank_width=40
     )
 
+Experimental rotated SQ4
+------------------------
+
+When a few coordinates dominate each vector, four bits per feature may
+lose too much information to find good candidates. Try
+``quantization="sq4_rotated"`` with normalized cosine or Euclidean search.
+It mixes the features with seeded random signs and a normalized
+Walsh–Hadamard transform before encoding. Non-power-of-two dimensions
+use separate power-of-two blocks, largest first. Each query goes through
+the same transform for scoring. Graph construction, search trees and
+reranking keep their original coordinates.
+
+.. code-block:: python
+
+    rotated = rinnd.RINND(
+        train, metric="cosine", normalize=True, cosine_distance_mode="direct",
+        quantization="sq4_rotated", n_neighbors=30, random_state=42,
+    )
+    ids, distances = rotated.query_one_quantized(
+        test[0], k=100, candidate_width=150, rerank_width=150
+    )
+
+The signs take four bytes per feature for the index. The packed rows
+are the same size as ordinary SQ4. Rotation adds work during encoding
+and once per query. Compare recall and time on your data. The transform
+does not support maximum inner product or ``quantization_dims``. Load
+rotated pickles with a version that supports this mode.
+
+Experimental unordered FP16 reranking
+-------------------------------------
+
+For applications that need a set of neighbor IDs, a dense SQ4, rotated SQ4
+or SQ8 index with ``rerank_precision="float16"`` can skip some FP16 reads.
+This single-query method supports cosine and Euclidean search. Use it
+only when the order of the IDs is irrelevant.
+
+.. code-block:: python
+
+    index = rinnd.RINND(
+        train, metric="cosine", normalize=True, cosine_distance_mode="direct",
+        quantization="sq4_rotated", rerank_precision="float16", n_neighbors=30,
+    )
+    ids = index.query_one_indices_quantized_unordered(
+        test[0], k=100, candidate_width=110, keep_approximate=24, expansion_budget=64
+    )
+
+Here the search accepts the 24 best SQ matches and scores the other 86
+candidates in FP16 to choose the remaining 76 neighbors. A positive
+``keep_approximate`` can change which IDs are returned. Compare the sets
+and recall against the default of zero on representative queries. Values
+range from zero to ``k``. With ``candidate_width=k`` all candidates already
+fit, so there is no FP16 selection work to save. Missing IDs are padded
+with -1. Use ``query_one_indices_quantized()`` for nearest-first results.
+
+Limiting graph expansions
+-------------------------
+
+For SQ4 and SQ8 on cosine, Euclidean and maximum inner product indexes,
+``expansion_budget`` sets a positive upper limit on the number of vertices
+expanded per query. Each expansion examines a neighbor list, which can
+involve several distance calculations. The limit replaces ``epsilon``
+for that call. Omit it to restore the usual stopping rule.
+
+Use this keyword on ``query_quantized``, ``query_one_quantized``,
+``query_one_indices_quantized`` or ``query_one_indices_quantized_unordered``
+for supported metrics. You can vary it independently of the
+shortlist and reranking widths. A very small limit may find fewer than
+``k`` neighbors. Missing IDs are padded with ``-1``.
+
+.. code-block:: python
+
+    neighbors, distances = sq8_index.query_one_quantized(
+        test[0], k=10, candidate_width=80, rerank_width=40, expansion_budget=50
+    )
+
 Maximum inner product search
 ----------------------------
 
@@ -323,12 +398,6 @@ that many points from the periphery of the data when the index is built, and
 each search begins from the best of them along with its leaf of the search
 tree. A few hundred is a reasonable number to try, and they cost only four
 bytes each.
-
-``expansion_budget`` stops a search after it has explored a given number of
-points of the graph, instead of stopping by ``epsilon``. That makes the cost of
-each query predictable, and it is given per call, so you can tune it without
-rebuilding the index. With a very small budget a search can run out before it
-has found ``k`` neighbors, and the missing ones come back as ``-1``.
 
 .. code-block:: python
 

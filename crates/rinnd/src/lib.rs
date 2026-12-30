@@ -14,7 +14,7 @@ use std::sync::{Mutex, PoisonError, RwLock};
 use std::time::Instant;
 
 use rinnd_core::distance::affine::{
-    AffineCodes, AffineKind, AffineQuery, HalfQuery, HalfRows, PcaProjection, ProjectionDims,
+    AffineCodes, AffineKind, AffineQuery, HadamardRotation, HalfQuery, HalfRows, PcaProjection, ProjectionDims,
     DEFAULT_SQ4_CLIP_QUANTILE,
 };
 use rinnd_core::distance::quantized::{
@@ -155,12 +155,15 @@ fn install_in_pool<R: Send>(
 ///     queries; -1 uses all available cores. By default RINND uses the global
 ///     thread pool, whose size can be set with the ``RAYON_NUM_THREADS``
 ///     environment variable.
-/// quantization : {None, 'sq8', 'sq4'}, optional
+/// quantization : {None, 'sq8', 'sq4', 'sq4_rotated'}, optional
 ///     Search with compact 8-bit ('sq8') or 4-bit ('sq4') codes of the data
 ///     instead of the full float32 vectors, then rerank the best candidates
 ///     with exact distances. Quantized searches are usually much faster.
 ///     Supported with euclidean metrics, 'mips', and 'cosine' with
 ///     ``normalize=True``. See :meth:`query_quantized` for the search widths.
+///     'sq4_rotated' applies a seeded orthogonal transform to SQ4 search
+///     codes and queries only. It supports cosine and Euclidean metrics
+///     without PCA. Exact reranking still uses the original coordinates.
 /// quantization_dims : int or float, optional
 ///     With ``quantization``, code a PCA projection of the data rather than
 ///     every feature: an integer gives the number of components, a float in
@@ -172,8 +175,8 @@ fn install_in_pool<R: Send>(
 /// quantization_clip : float, optional
 ///     With ``quantization``, each feature's codes span its
 ///     ``quantization_clip`` to ``1 - quantization_clip`` quantiles. Must be
-///     in [0, 0.5). By default 0.003 for 'sq4' and 0 (the full range) for
-///     'sq8'.
+///     in [0, 0.5). By default 0.003 for 'sq4' and 'sq4_rotated', and 0
+///     (the full range) for 'sq8'.
 /// query_sample : numpy.ndarray of float32, shape (n_sample_queries, n_features), optional
 ///     A sample of the queries the index will be searched with. When queries
 ///     are distributed differently from the data, the search index adapts to
@@ -417,6 +420,14 @@ trait AnyIndex: Send + Sync {
     fn is_mips(&self) -> bool {
         false
     }
+    /// The dispatch choice stored on the fitted SQ search codes.
+    fn sq_kernel(&self) -> Option<rinnd_core::distance::int_dot::Kernel> {
+        None
+    }
+    /// Whether query scoring requires a saved SQ4 transform.
+    fn has_rotation(&self) -> bool {
+        false
+    }
     fn prepare(&self);
     fn is_prepared(&self) -> bool;
     fn search_enabled(&self) -> bool;
@@ -443,7 +454,7 @@ trait AnyIndex: Send + Sync {
         _expansion_budget: Option<NonZeroUsize>,
     ) -> PyResult<(Vec<i32>, Vec<f32>)> {
         Err(PyValueError::new_err(
-            "query-time quantized widths require an index built with quantization='sq8' or 'sq4'",
+            "query-time quantized widths require an index built with quantization='sq8', 'sq4' or 'sq4_rotated'",
         ))
     }
     /// Whether this index was built from sparse data and takes sparse queries.
@@ -471,7 +482,7 @@ trait AnyIndex: Send + Sync {
         _expansion_budget: Option<NonZeroUsize>,
     ) -> PyResult<(Vec<i32>, Vec<f32>)> {
         Err(PyValueError::new_err(
-            "query-time quantized widths require an index built with quantization='sq8' or 'sq4'",
+            "query-time quantized widths require an index built with quantization='sq8', 'sq4' or 'sq4_rotated'",
         ))
     }
     fn query_one_quantized_indices(
@@ -480,6 +491,12 @@ trait AnyIndex: Send + Sync {
     ) -> PyResult<Vec<i32>> {
         self.query_one_quantized_widths(query, k, epsilon, candidate_width, rerank_width, expansion_budget)
             .map(|result| result.0)
+    }
+    fn query_one_unordered_fp16(
+        &self, _query: &[f32], _k: usize, _epsilon: f32, _candidate_width: usize,
+        _keep_approximate: usize, _expansion_budget: Option<NonZeroUsize>,
+    ) -> PyResult<Vec<i32>> {
+        Err(PyValueError::new_err("unordered FP16 reranking requires a dense SQ index"))
     }
     fn neighbor_graph(&self) -> (Vec<i32>, Vec<f32>);
     fn build_stats(&self) -> BuildStats;
@@ -1142,12 +1159,13 @@ fn prepare_index<D: Distance<f32>>(index: &mut NNDescentIndex<D>, sample: Option
     }
 }
 
-/// How a `quantization="sq8"` / `"sq4"` index is encoded.
+/// Encoding options for affine scalar quantization.
 #[derive(Clone, Copy, Debug)]
 struct SqOptions {
     bits: u32,
     clip_quantile: Option<f32>,
     rerank_half: bool,
+    rotated: bool,
     dims: Option<ProjectionDims>,
     mips_entry_points: usize,
 }
@@ -1182,6 +1200,7 @@ struct QuantizedSqIndex<D: Distance<f32> + Send + Sync> {
     /// When set, the codes are of the data projected onto its top principal
     /// axes (`quantization_dims`); reranking still uses every feature.
     projection: Option<PcaProjection>,
+    rotation: Option<HadamardRotation>,
     /// Float16 rows for reranking.
     half: Option<HalfRows>,
     /// Leading features of each indexed point that are coded (all but the
@@ -1214,8 +1233,10 @@ impl<D: Distance<f32> + Send + Sync> QuantizedSqIndex<D> {
             .dims
             .filter(|_| !mips)
             .and_then(|dims| PcaProjection::fit(&index.data, index.dim, dims, 20_000, seed));
-        let mut codes = match &projection {
-            Some(projection) => {
+        let rotation = options.rotated.then(|| HadamardRotation::new(features, seed));
+        let mut codes = match (&projection, &rotation) {
+            (_, Some(rotation)) => rotation.encode(&index.data, kind, options.clip_quantile),
+            (Some(projection), None) => {
                 let projected = projection.project_rows(&index.data);
                 AffineCodes::encode_bits(
                     &projected,
@@ -1225,7 +1246,7 @@ impl<D: Distance<f32> + Send + Sync> QuantizedSqIndex<D> {
                     options.clip_quantile,
                 )
             }
-            None => {
+            (None, None) => {
                 let ordinary = || AffineCodes::encode_columns(
                     &index.data, index.dim, features, kind, options.bits, options.clip_quantile,
                 );
@@ -1264,6 +1285,7 @@ impl<D: Distance<f32> + Send + Sync> QuantizedSqIndex<D> {
             distance,
             codes,
             projection,
+            rotation,
             half,
             features,
             scratch: Mutex::new(SqScratch::new(n_points, initial_k)),
@@ -1339,17 +1361,10 @@ impl<D: Distance<f32> + Send + Sync> QuantizedSqIndex<D> {
         (all_indices, all_distances)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn query_one_with_scratch<const DISTANCES: bool>(
-        &self,
-        scratch: &mut SqScratch,
-        query: &[f32],
-        k: usize,
-        epsilon: f32,
-        candidate_width: usize,
-        rerank_width: usize,
-        expansion_budget: Option<NonZeroUsize>,
-    ) -> (Vec<i32>, Vec<f32>) {
+    #[inline]
+    fn prepare_sq_query(
+        &self, scratch: &mut SqScratch, query: &[f32], expansion_budget: Option<NonZeroUsize>,
+    ) {
         let SqScratch { workspace, prepared, projected, half_query } = scratch;
         // Always set the option under the same lock as the search. No
         // budget carries over to a subsequent caller, including query().
@@ -1361,15 +1376,35 @@ impl<D: Distance<f32> + Send + Sync> QuantizedSqIndex<D> {
                 self.codes.prepare_query(projected, prepared);
                 prepared.add_to_dot(shift);
             }
-            None => self.codes.prepare_query(features, prepared),
-        }
-        let half = match &self.half {
-            Some(rows) => {
-                rows.prepare_query(features, half_query);
-                Some((rows, &*half_query))
+            None => {
+                if let Some(rotation) = &self.rotation {
+                    projected.resize(features.len(), 0.0);
+                    rotation.apply(features, projected);
+                    self.codes.prepare_query(projected, prepared);
+                } else {
+                    self.codes.prepare_query(features, prepared);
+                }
             }
-            None => None,
-        };
+        }
+        if let Some(rows) = &self.half {
+            rows.prepare_query(features, half_query);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn query_one_with_scratch<const DISTANCES: bool>(
+        &self,
+        scratch: &mut SqScratch,
+        query: &[f32],
+        k: usize,
+        epsilon: f32,
+        candidate_width: usize,
+        rerank_width: usize,
+        expansion_budget: Option<NonZeroUsize>,
+    ) -> (Vec<i32>, Vec<f32>) {
+        self.prepare_sq_query(scratch, query, expansion_budget);
+        let SqScratch { workspace, prepared, half_query, .. } = scratch;
+        let half = self.half.as_ref().map(|rows| (rows, &*half_query));
         if DISTANCES {
             self.index.query_one_codes(
                 query, prepared, &self.codes, half, k, candidate_width, rerank_width, epsilon, workspace,
@@ -1455,6 +1490,22 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for QuantizedSqIndex<D> {
         Ok(self.query_one_widths::<false>(query, k, epsilon, candidate_width, rerank_width, expansion_budget).0)
     }
 
+    fn query_one_unordered_fp16(
+        &self, query: &[f32], k: usize, epsilon: f32, candidate_width: usize,
+        keep_approximate: usize, expansion_budget: Option<NonZeroUsize>,
+    ) -> PyResult<Vec<i32>> {
+        let rows = self.half.as_ref().ok_or_else(|| {
+            PyValueError::new_err("unordered FP16 reranking requires rerank_precision='float16'")
+        })?;
+        let mut scratch = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
+        self.prepare_sq_query(&mut scratch, query, expansion_budget);
+        let SqScratch { workspace, prepared, half_query, .. } = &mut *scratch;
+        Ok(self.index.query_one_unordered_fp16(
+            query, prepared, &self.codes, (rows, half_query), k, candidate_width,
+            keep_approximate, epsilon, workspace,
+        ))
+    }
+
     fn neighbor_graph(&self) -> (Vec<i32>, Vec<f32>) {
         (
             self.index.neighbor_indices.clone(),
@@ -1530,6 +1581,14 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for QuantizedSqIndex<D> {
         self.codes.set_mips_entry_points(&index.data, index.dim, entries);
         Ok((encode, started.elapsed().as_secs_f64()))
     }
+    fn sq_kernel(&self) -> Option<rinnd_core::distance::int_dot::Kernel> {
+        Some(self.codes.kernel())
+    }
+
+    fn has_rotation(&self) -> bool {
+        self.rotation.is_some()
+    }
+
     fn storage_info(&self) -> (&'static str, usize, usize, usize, f64) {
         let projection_bytes = self.projection.as_ref().map_or(0, |projection| {
             projection.projection8.len()
@@ -1538,6 +1597,7 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for QuantizedSqIndex<D> {
         let encoding = match (self.codes.bits, self.projection.is_some()) {
             (8, false) => "sq8_affine",
             (8, true) => "sq8_affine_pca",
+            (4, false) if self.rotation.is_some() => "sq4_affine_rotated",
             (_, false) => "sq4_affine",
             (_, true) => "sq4_affine_pca",
         };
@@ -1547,6 +1607,7 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for QuantizedSqIndex<D> {
             (self.codes.offsets.len() + self.codes.scales.len()) * std::mem::size_of::<f32>()
                 + std::mem::size_of_val(self.codes.mips_entry_points())
                 + projection_bytes
+                + self.rotation.as_ref().map_or(0, HadamardRotation::storage_bytes)
                 + self.half.as_ref().map_or(0, HalfRows::storage_bytes),
             self.index.retained_fp32_bytes(),
             self.encode_seconds,
@@ -1561,13 +1622,20 @@ impl<D: Distance<f32> + Send + Sync> AnyIndex for QuantizedSqIndex<D> {
             &QuantizedSqSaved {
                 codes: &self.codes,
                 projection: &self.projection,
+                rotated: &self.rotation.is_some(),
                 half: &self.half,
                 features: &self.features,
                 candidate_width: &self.candidate_width,
                 rerank_width: &self.rerank_width,
                 encode_seconds: &self.encode_seconds,
             },
-        )
+        )?;
+        // A separate required record makes older readers reject rotated
+        // indexes as trailing data rather than silently skipping the signs.
+        if let Some(rotation) = &self.rotation {
+            put(out, rotation)?;
+        }
+        Ok(())
     }
 }
 
@@ -1615,6 +1683,9 @@ impl AnyIndex for MipsIndex {
         (self.inner.shape().0, Some(self.dim))
     }
 
+    fn sq_kernel(&self) -> Option<rinnd_core::distance::int_dot::Kernel> {
+        self.inner.sq_kernel()
+    }
     fn is_mips(&self) -> bool {
         true
     }
@@ -2305,13 +2376,19 @@ impl PyNNDescent {
         let bits = match quantization {
             None => None,
             Some("sq8") => Some(8),
-            Some("sq4") => Some(4),
+            Some("sq4" | "sq4_rotated") => Some(4),
             Some(other) => {
                 return Err(PyValueError::new_err(format!(
-                    "Unknown quantization: {other}; expected None, 'sq8' or 'sq4'"
+                    "Unknown quantization: {other}; expected None, 'sq8', 'sq4' or 'sq4_rotated'"
                 )))
             }
         };
+        let rotated = quantization == Some("sq4_rotated");
+        if rotated && (mips || quantization_dims.is_some()) {
+            return Err(PyValueError::new_err(
+                "sq4_rotated requires cosine or Euclidean search without quantization_dims",
+            ));
+        }
         let sq = bits.is_some();
         let rerank_half = match rerank_precision {
             "float32" => false,
@@ -2324,13 +2401,13 @@ impl PyNNDescent {
         };
         if rerank_half && !sq {
             return Err(PyValueError::new_err(
-                "rerank_precision='float16' requires quantization='sq8' or 'sq4'",
+                "rerank_precision='float16' requires quantization='sq8', 'sq4' or 'sq4_rotated'",
             ));
         }
         let clip_quantile = match (bits, quantization_clip) {
             (None, Some(_)) => {
                 return Err(PyValueError::new_err(
-                    "quantization_clip requires quantization='sq8' or 'sq4'",
+                    "quantization_clip requires quantization='sq8', 'sq4' or 'sq4_rotated'",
                 ))
             }
             (_, Some(value)) if !(0.0..0.5).contains(&value) => {
@@ -2371,12 +2448,12 @@ impl PyNNDescent {
             ) || normalize_cosine;
             if !supported {
                 return Err(PyValueError::new_err(
-                    "quantization='sq8'/'sq4' supports euclidean metrics and metric='cosine' with normalize=True",
+                    "SQ quantization supports euclidean metrics and metric='cosine' with normalize=True",
                 ));
             }
             if quantized_encoding.is_some() || quantize_trees || graph_only {
                 return Err(PyValueError::new_err(
-                    "quantization='sq8'/'sq4' is incompatible with quantized cosine modes, tree_quantization and graph_only",
+                    "SQ quantization is incompatible with quantized cosine modes, tree_quantization and graph_only",
                 ));
             }
         }
@@ -2390,6 +2467,7 @@ impl PyNNDescent {
             bits,
             clip_quantile,
             rerank_half,
+            rotated,
             dims: projection_dims,
         });
 
@@ -2734,7 +2812,7 @@ impl PyNNDescent {
     /// Find approximate nearest neighbors with a quantized index, choosing the
     /// search widths per call.
     ///
-    /// An index built with ``quantization='sq8'`` or ``'sq4'`` searches with
+    /// An index built with SQ8, SQ4 or rotated SQ4 searches with
     /// compact codes of the data, keeping the ``candidate_width`` best
     /// candidates it finds; the best ``rerank_width`` of those are then
     /// rescored with exact distances, and the nearest ``k`` returned.
@@ -2767,8 +2845,8 @@ impl PyNNDescent {
     ///     is reranked when ``candidate_width`` is given. 0 skips reranking
     ///     (see above).
     /// expansion_budget : int, optional
-    ///     Keyword only, for ``metric='mips'`` indexes: stop each search after
-    ///     expanding this many graph vertices, instead of by ``epsilon``.
+    ///     For SQ4 and SQ8, expand at most this many graph vertices per
+    ///     query. This positive keyword-only limit replaces ``epsilon``.
     ///     Very small budgets can find fewer than ``k`` neighbors, leaving
     ///     indices of -1. Reranking is not affected.
     ///
@@ -2940,8 +3018,8 @@ impl PyNNDescent {
     /// rerank_width : int, optional
     ///     How many candidates to rerank, as in :meth:`query_quantized`.
     /// expansion_budget : int, optional
-    ///     Keyword only, for ``metric='mips'`` indexes: stop each search after
-    ///     expanding this many graph vertices, instead of by ``epsilon``.
+    ///     For SQ4 and SQ8, expand at most this many graph vertices per
+    ///     query. This positive keyword-only limit replaces ``epsilon``.
     ///     Very small budgets can find fewer than ``k`` neighbors, leaving
     ///     indices of -1. Reranking is not affected.
     ///
@@ -2970,6 +3048,39 @@ impl PyNNDescent {
         Ok(PyArray1::from_vec(py, indices))
     }
 
+    /// Return an unordered set of IDs from a dense SQ index with FP16 rows.
+    ///
+    /// Search for ``candidate_width`` candidates. Keep the best ``keep_approximate``
+    /// SQ matches without reranking them, then fill the remaining slots by FP16
+    /// distance. Zero reranks the full shortlist. A positive value can change
+    /// membership. Values up to ``k`` are allowed. Missing IDs are padded with -1.
+    /// Use ``query_one_indices_quantized`` when nearest-first order matters.
+    #[pyo3(signature = (query, k, candidate_width, *, keep_approximate=0, epsilon=0.1, expansion_budget=None))]
+    fn query_one_indices_quantized_unordered<'py>(
+        &self,
+        py: Python<'py>,
+        query: numpy::PyReadonlyArray1<f32>,
+        k: usize,
+        candidate_width: usize,
+        keep_approximate: usize,
+        epsilon: f32,
+        expansion_budget: Option<usize>,
+    ) -> PyResult<Bound<'py, PyArray1<i32>>> {
+        self.ensure_search_enabled()?;
+        if k == 0 || candidate_width < k || keep_approximate > k {
+            return Err(PyValueError::new_err(
+                "require k > 0 and keep_approximate <= k <= candidate_width",
+            ));
+        }
+        let budget = self.validate_expansion_budget(expansion_budget)?;
+        let indices = self.run_single_query(py, query, |q| {
+            self.index_data.query_one_unordered_fp16(
+                q, k, epsilon, candidate_width, keep_approximate, budget,
+            )
+        })??;
+        Ok(PyArray1::from_vec(py, indices))
+    }
+
     /// Find the approximate nearest neighbors of a single query point with a
     /// quantized index, on the calling thread.
     ///
@@ -2990,8 +3101,8 @@ impl PyNNDescent {
     /// rerank_width : int, optional
     ///     How many candidates to rerank, as in :meth:`query_quantized`.
     /// expansion_budget : int, optional
-    ///     Keyword only, for ``metric='mips'`` indexes: stop each search after
-    ///     expanding this many graph vertices, instead of by ``epsilon``.
+    ///     For SQ4 and SQ8, expand at most this many graph vertices per
+    ///     query. This positive keyword-only limit replaces ``epsilon``.
     ///     Very small budgets can find fewer than ``k`` neighbors, leaving
     ///     indices of -1. Reranking is not affected.
     ///
@@ -3055,6 +3166,7 @@ impl PyNNDescent {
     /// -------
     /// info : dict
     ///     Includes ``'encoding'`` (such as 'fp32' or 'sq8_affine'),
+    ///     ``'sq_kernel'`` (the detected dot product kernel on SQ indexes),
     ///     ``'allocated_bytes'`` (the search data and graph) and
     ///     ``'bytes_per_vector'``, along with a breakdown by component.
     fn storage_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -3062,6 +3174,9 @@ impl PyNNDescent {
             self.index_data.storage_info();
         let info = PyDict::new(py);
         info.set_item("encoding", encoding)?;
+        if let Some(kernel) = self.index_data.sq_kernel() {
+            info.set_item("sq_kernel", format!("{kernel:?}"))?;
+        }
         info.set_item("graph_only", !self.index_data.search_enabled())?;
         info.set_item("graph_bytes", code_bytes + metadata_bytes)?;
         info.set_item("code_bytes", code_bytes)?;
@@ -3739,8 +3854,8 @@ impl PyNNDescent {
         match budget {
             None => Ok(None),
             Some(0) => Err(PyValueError::new_err("expansion_budget must be positive")),
-            Some(_) if !self.mips => Err(PyValueError::new_err(
-                "expansion_budget requires metric='mips' and SQ4 or SQ8 search",
+            Some(_) if self.args.quantization.is_none() => Err(PyValueError::new_err(
+                "expansion_budget requires SQ4 or SQ8 search",
             )),
             Some(n) => Ok(NonZeroUsize::new(n)),
         }
@@ -4029,7 +4144,7 @@ fn fp32_index<D: Distance<f32> + Default + 'static>(
     Box::new(AnyIndexWithWorkspace::new(index, distance, None))
 }
 
-/// A `quantization="sq8"` / `"sq4"` search index (see `dispatch_distance`).
+/// An affine scalar quantization search index (see `dispatch_distance`).
 #[allow(clippy::too_many_arguments)]
 fn sq_index<D: Distance<f32> + Default + 'static>(
     builder: NNDescentBuilder<'_>,
@@ -4161,6 +4276,8 @@ pickled_record!(QuantizedI8Saved, QuantizedI8Loaded {
 pickled_record!(QuantizedSqSaved, QuantizedSqLoaded {
     codes: AffineCodes,
     projection: Option<PcaProjection>,
+    #[serde(default)]
+    rotated: bool,
     half: Option<HalfRows>,
     features: usize,
     candidate_width: usize,
@@ -4242,7 +4359,7 @@ fn load_sq<D: Distance<f32> + Default + 'static>(
     check_index(&index, false)?;
     index.distance_correction = correction;
     let (n_points, initial_k) = (index.n_points, index.n_neighbors.max(1));
-    let QuantizedSqLoaded { codes, projection, half, features, candidate_width, rerank_width, encode_seconds } =
+    let QuantizedSqLoaded { codes, projection, rotated, half, features, candidate_width, rerank_width, encode_seconds } =
         reader.get()?;
     // Queries have `index.dim` features (mips appends one), of which the first
     // `features` are coded, possibly after a projection.
@@ -4266,11 +4383,24 @@ fn load_sq<D: Distance<f32> + Default + 'static>(
             return Err(corrupt("float16 rows do not match the index shape"));
         }
     }
+    let rotation = if rotated {
+        if codes.bits != 4 || projection.is_some() || features != index.dim
+            || !matches!(codes.kind(), AffineKind::Dot | AffineKind::SquaredEuclidean)
+        {
+            return Err(corrupt("rotation does not match SQ4 codes"));
+        }
+        let transform: HadamardRotation = reader.get()?;
+        transform.validate(features).map_err(corrupt)?;
+        Some(transform)
+    } else {
+        None
+    };
     Ok(Box::new(QuantizedSqIndex {
         index,
         distance,
         codes,
         projection,
+        rotation,
         half,
         features,
         scratch: Mutex::new(SqScratch::new(n_points, initial_k)),
@@ -4399,6 +4529,9 @@ impl PyNNDescent {
         let Header { n_points, dim, normalize, mips, n_neighbors, n_jobs, args } = reader.get()?;
         let index_data = load_index(&mut reader)?;
         reader.finish()?;
+        if (args.quantization.as_deref() == Some("sq4_rotated")) != index_data.has_rotation() {
+            return Err(corrupt("SQ4 rotation does not match the header"));
+        }
         // Queries are checked against the header's shape, so it must be the index's.
         let (index_points, index_dim) = index_data.shape();
         if n_points != index_points || index_dim.is_some_and(|index_dim| index_dim != dim) || mips != index_data.is_mips() {

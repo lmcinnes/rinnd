@@ -75,9 +75,9 @@ pub struct SearchWorkspace {
 }
 
 impl SearchWorkspace {
-    /// Cap the vertices expanded per quantized MIPS query. This replaces
+    /// Cap the vertices expanded per affine SQ4 or SQ8 query. This replaces
     /// epsilon stopping while retaining the requested shortlist width.
-    /// Pass None to restore ordinary search. Other metrics ignore the cap.
+    /// Pass None to restore ordinary search. A tiny cap can yield a short list.
     pub fn set_expansion_budget(&mut self, limit: Option<std::num::NonZeroUsize>) {
         self.expansion_budget = limit;
     }
@@ -924,10 +924,8 @@ pub fn greedy_search_affine_into(
         k, &workspace.result_heap, codes.kind(), tree_query, min_distance,
     );
     if let Some(limit) = workspace.expansion_budget {
-        if matches!(codes.kind(), crate::distance::affine::AffineKind::Mips { .. }) {
-            visits::traverse(query, codes, graph, workspace, limit.get(), 4);
-            return;
-        }
+        visits::traverse(query, codes, graph, workspace, limit.get(), 4);
+        return;
     }
     #[cfg(feature = "bench-internals")]
     if let Some((limit, batch)) = workspace.mips_bound.visits() {

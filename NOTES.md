@@ -475,6 +475,17 @@ and searches start from a tree over the sample queries.
 `query_sample_options` (a dict of `edges`, `pivots`, `candidates`,
 `tree_leaf_size`, `tree_entries`, `tree_ranks`) tunes both.
 
+### Limiting graph expansions
+
+On SQ4 and SQ8 indexes for cosine, Euclidean and MIPS searches, pass
+`expansion_budget` to `query_one_indices_quantized`, `query_one_quantized`
+or `query_quantized` to limit the number of vertices expanded for each
+query. The budget replaces epsilon stopping for that
+call. Omit it or use `None` to restore the usual epsilon search. A vertex
+can expose many neighbors, so distance counts and elapsed time can vary.
+Very small budgets can leave missing matches (ID `-1`). Each single-vector
+call runs on the calling thread.
+
 ### Maximum inner product search
 
 `metric="mips"` appends `sqrt(M^2 - |x|^2)` to each point (`M` the largest
@@ -482,14 +493,6 @@ norm) and pads queries with a zero, so that euclidean order is inner-product
 order; distances are returned as negative inner products. It supports
 quantization (the codes hold the original features) and query samples, but
 not `quantization_dims`, `graph_only` or `neighbor_graph`.
-
-For SQ4 and SQ8, pass `expansion_budget` to `query_one_indices_quantized`,
-`query_one_quantized` or `query_quantized` to limit the number of vertices
-expanded for each query. The budget replaces epsilon stopping for that
-call. Omit it or use `None` to restore the usual epsilon search. A vertex
-can expose many neighbors, so this controls expansions, not distance
-computations or elapsed time. Very small budgets can leave missing matches
-(ID `-1`). Each single-vector call runs on the calling thread.
 
 `query_aware_sq4=True` fits the rounding of MIPS search codes to a
 representative `query_sample` of finite vectors. It uses up to 4,096

@@ -402,21 +402,77 @@ impl<D: Distance<f32>> NNDescentIndex<D> {
         ).0
     }
 
-    #[inline]
-    fn query_codes_impl<const DISTANCES: bool>(
+    /// Return an unordered set of k IDs. Accept the best `keep_approximate`
+    /// SQ matches without a second score, then fill the remaining slots by
+    /// FP16 distance. Unlike `query_one_code_indices`, this may keep SQ
+    /// matches that would have been evicted by a full rerank.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_one_unordered_fp16(
         &self,
         tree_query: &[f32],
         query: &AffineQuery,
         codes: &AffineCodes,
-        half: Option<(&HalfRows, &HalfQuery)>,
+        half: (&HalfRows, &HalfQuery),
         k: usize,
         candidate_width: usize,
-        rerank_width: usize,
+        keep_approximate: usize,
         epsilon: f32,
         workspace: &mut SearchWorkspace,
-    ) -> (Vec<i32>, Vec<f32>) {
+    ) -> Vec<i32> {
+        assert!(keep_approximate <= k && k > 0 && k <= candidate_width);
+        self.search_codes_into(tree_query, query, codes, candidate_width, epsilon, workspace);
+        workspace.select_for_rerank(candidate_width);
+        let entries = &mut workspace.results;
+        if entries.len() > k {
+            let order = |a: &(f32, i32), b: &(f32, i32)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+            // Match the SQ order (including ties) without sorting the whole
+            // list. No locked row is prefetched or read from FP16 storage.
+            if keep_approximate > 0 {
+                entries.select_nth_unstable_by(keep_approximate, order);
+            }
+            if keep_approximate < k {
+                let suffix = &mut entries[keep_approximate..];
+                let (rows, prepared) = half;
+                for &(_, id) in suffix.iter() {
+                    rows.prefetch(id);
+                }
+                let mut chunks = suffix.chunks_exact_mut(4);
+                for chunk in &mut chunks {
+                    let ids = [chunk[0].1, chunk[1].1, chunk[2].1, chunk[3].1];
+                    for (entry, d) in chunk.iter_mut().zip(rows.distance_four(prepared, ids)) {
+                        entry.0 = d;
+                    }
+                }
+                // The single-row kernel repeats the same row four times.
+                // Use at most one vector call for the entire remainder.
+                let tail = chunks.into_remainder();
+                if !tail.is_empty() {
+                    let ids = std::array::from_fn(|i| tail[i.min(tail.len() - 1)].1);
+                    for (entry, d) in tail.iter_mut().zip(rows.distance_four(prepared, ids)) {
+                        entry.0 = d;
+                    }
+                }
+                suffix.select_nth_unstable_by(k - keep_approximate - 1, order);
+            }
+            entries.truncate(k);
+        }
+        let mut ids = Vec::with_capacity(k);
+        ids.extend(entries.iter().map(|&(_, id)| self.vertex_order[id as usize] as i32));
+        ids.resize(k, -1);
+        ids
+    }
+
+    #[inline]
+    fn search_codes_into(
+        &self,
+        tree_query: &[f32],
+        query: &AffineQuery,
+        codes: &AffineCodes,
+        search_k: usize,
+        epsilon: f32,
+        workspace: &mut SearchWorkspace,
+    ) {
         let mut rng = FastRng::new(self.rng_seed);
-        let (search_k, rerank_width) = resolve_quantized_widths(k, candidate_width, rerank_width);
         greedy_search_affine_into(
             tree_query,
             query,
@@ -430,6 +486,23 @@ impl<D: Distance<f32>> NNDescentIndex<D> {
             &mut rng,
             workspace,
         );
+    }
+
+    #[inline]
+    fn query_codes_impl<const DISTANCES: bool>(
+        &self,
+        tree_query: &[f32],
+        query: &AffineQuery,
+        codes: &AffineCodes,
+        half: Option<(&HalfRows, &HalfQuery)>,
+        k: usize,
+        candidate_width: usize,
+        rerank_width: usize,
+        epsilon: f32,
+        workspace: &mut SearchWorkspace,
+    ) -> (Vec<i32>, Vec<f32>) {
+        let (search_k, rerank_width) = resolve_quantized_widths(k, candidate_width, rerank_width);
+        self.search_codes_into(tree_query, query, codes, search_k, epsilon, workspace);
         self.finish_codes::<DISTANCES>(tree_query, half, k, candidate_width, rerank_width, workspace)
     }
 

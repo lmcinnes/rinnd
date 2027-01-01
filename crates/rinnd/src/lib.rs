@@ -496,7 +496,11 @@ trait AnyIndex: Send + Sync {
         &self, _query: &[f32], _k: usize, _epsilon: f32, _candidate_width: usize,
         _keep_approximate: usize, _expansion_budget: Option<NonZeroUsize>,
     ) -> PyResult<Vec<i32>> {
-        Err(PyValueError::new_err("unordered FP16 reranking requires a dense SQ index"))
+        Err(PyValueError::new_err(
+            "unordered FP16 reranking requires a dense index built with \
+             quantization='sq8', 'sq4' or 'sq4_rotated' and rerank_precision='float16'; \
+             it does not support metric='mips'",
+        ))
     }
     fn neighbor_graph(&self) -> (Vec<i32>, Vec<f32>);
     fn build_stats(&self) -> BuildStats;

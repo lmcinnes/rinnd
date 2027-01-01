@@ -48,6 +48,15 @@ jobs:
       matrix:
         image-name: [ubuntu-latest, windows-latest, macos-latest, ubuntu-26.04-arm, windows-11-arm]
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        # Hosted macOS arm64 runners are scarce and queued jobs get cancelled;
+        # test the ends of the supported range there.
+        exclude:
+        - image-name: macos-latest
+          python-version: "3.12"
+        - image-name: macos-latest
+          python-version: "3.13"
+        - image-name: macos-latest
+          python-version: "3.14"
     steps:
     - name: checkout
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

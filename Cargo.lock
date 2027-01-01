@@ -915,7 +915,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "rinnd"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "numpy",
  "pyo3",
@@ -928,7 +928,7 @@ dependencies = [
 
 [[package]]
 name = "rinnd-core"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "approx",
  "bincode",
@@ -949,7 +949,7 @@ dependencies = [
 
 [[package]]
 name = "rinnd-ooc"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -971,7 +971,7 @@ dependencies = [
 
 [[package]]
 name = "rinnd-simd"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "approx",
  "criterion",

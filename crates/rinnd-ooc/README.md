@@ -1111,8 +1111,10 @@ or infer spare cache from host memory. It checks the complete footprint,
 rounding each search file up to a page. If it fits, `mincore` checks up to
 1,024 pages at a time. Fully resident windows need no read. Other windows
 are streamed synchronously before open returns. Residency is advisory and
-can change under pressure. If the probe is unavailable, including on other
-platforms, the remaining files stay lazy.
+can change under pressure. If the probe is unavailable, including on
+platforms other than Linux and macOS (such as Windows), the status is
+`probe_unavailable` and the remaining files stay lazy; use an explicit
+`prewarm` mode below to warm them regardless.
 
 **Short-lived clients and known warm indexes.** Use
 `ooc.GlobalIndex.open(path)` or Rust's `OpenOptions::default()` to skip

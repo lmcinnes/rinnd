@@ -124,7 +124,7 @@ the CCNews fixture. Run each command in a fresh directory. Allow about
 5.6 GiB per distributed run for the workspace and both indexes.
 
 ```sh
-python -m pip install './crates/rinnd-ooc[dask,ray]' psutil
+python -m pip install './crates/rinnd[dask,ray]' psutil
 export RAY_USAGE_STATS_ENABLED=0 RAY_DATA_DISABLE_PROGRESS_BARS=1
 export RAYON_NUM_THREADS=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
 python benchmarks/ooc_distributed.py local .data/d-local

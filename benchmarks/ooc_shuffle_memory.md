@@ -135,7 +135,7 @@ commands sequentially with fresh directories. Allow about 5.1 GiB
 per run plus scheduler spill space.
 
 ```sh
-python -m pip install './crates/rinnd-ooc[dask,ray]' psutil grpcio
+python -m pip install './crates/rinnd[dask,ray]' psutil grpcio
 python benchmarks/ooc_distributed.py ray .data/eager-ray --shuffle --shuffle-layout eager --spill-stats
 python benchmarks/ooc_distributed.py ray .data/gather-ray --shuffle --shuffle-layout gather --spill-stats --check-against .data/eager-ray
 python benchmarks/ooc_distributed.py ray .data/auto-ray --shuffle --spill-stats --check-against .data/eager-ray

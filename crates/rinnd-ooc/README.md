@@ -15,22 +15,25 @@ A greedy walk gathers unvisited neighbors, prefetches code rows on x86-64
 and Arm64, and scores groups of four with a scalar tail. The closest candidates are rescored using FP32 rows from
 positioned reads or a read-only mapping.
 
-This is a separate Rust crate with an optional Python wheel. The existing
-`rinnd` package and in-memory query code have no dependency on it.
+This is a separate Rust crate. The in-memory `rinnd-core` crate has no
+dependency on it. Its Python API ships in the `rinnd` package as `rinnd.ooc`.
 
 ## Python
 
-From the repository root, with Rust and Python 3.11 or newer installed, run
+Install `rinnd`, or build it from the repository root with Rust and
+Python 3.11 or newer installed:
 
 ```sh
-python -m pip install ./crates/rinnd-ooc
+python -m pip install rinnd
+# or, from a checkout
+python -m pip install ./crates/rinnd
 ```
 
 ### Build and search a local index
 
 ```python
 import numpy as np
-import rinnd_ooc as ooc
+import rinnd.ooc as ooc
 
 info = ooc.build(
     "train.npy", "work", "search-sq4",
@@ -167,12 +170,12 @@ Continuous refill and deeper batches remain benchmark-only.
 ### Build from Dask or Ray
 
 Install the same wheel on the coordinator and every worker. Add the extra
-for your scheduler. Importing `rinnd_ooc` and querying an exported index
+for your scheduler. Importing `rinnd.ooc` and querying an exported index
 only require the base wheel.
 
 ```sh
-python -m pip install './crates/rinnd-ooc[dask]'
-python -m pip install './crates/rinnd-ooc[ray]'
+python -m pip install 'rinnd[dask]'
+python -m pip install 'rinnd[ray]'
 ```
 
 Start with an existing two-dimensional float32 Dask Array and a synchronous
@@ -180,7 +183,7 @@ Start with an existing two-dimensional float32 Dask Array and a synchronous
 `work` and `output` are private directories on the coordinator's local disk.
 
 ```python
-import rinnd_ooc as ooc
+import rinnd.ooc as ooc
 
 options = dict(cap_rows=130_000, spill=3, n_neighbors=30, threads=8,
                shard_threads=4, max_in_flight=2, quantization="sq4")
@@ -372,7 +375,7 @@ Install only the adapters you need. The base wheel needs NumPy and
 loads no optional storage libraries when you import it.
 
 ```sh
-python -m pip install './crates/rinnd-ooc[storage]'
+python -m pip install 'rinnd[storage]'
 # Individual extras are zarr, hdf5, arrow (including Parquet), and lance.
 ```
 
@@ -380,7 +383,7 @@ Choose a source and give it a private staging directory separate from
 your work and index directories. The call returns a `StagedRows` handle.
 
 ```python
-import rinnd_ooc as ooc
+import rinnd.ooc as ooc
 
 rows = ooc.stage_parquet("train.parquet", "snapshot", column="embedding",
                          block_rows=2048)
@@ -445,7 +448,7 @@ whole row-major FP32 blocks to `append`, then call `finish`. Use
 ### Partition a local dataset
 
 ```python
-import rinnd_ooc as ooc
+import rinnd.ooc as ooc
 
 report = ooc.partition(
     "train.npy", "partitions", metric="sqeuclidean",
@@ -659,7 +662,7 @@ latency-sensitive workloads when its graph and codes fit in cache.
 
 ```python
 import numpy as np
-import rinnd_ooc as ooc
+import rinnd.ooc as ooc
 
 # ID-only B1 input. For replicated shards, omit source.
 info = ooc.prepare_partitions(
@@ -848,7 +851,7 @@ without reopening the original FP32 vectors.
 
 ```python
 import numpy as np
-import rinnd_ooc as ooc
+import rinnd.ooc as ooc
 
 info = ooc.merge_shard_graphs(
     "partitions", "graphs", "global", threads=8, memory_budget_bytes=64 << 20,
@@ -1023,7 +1026,7 @@ Use a different output directory per quantization and generation.
 
 ```python
 import numpy as np
-import rinnd_ooc as ooc
+import rinnd.ooc as ooc
 
 report = ooc.import_pynndescent(
     "build", "search-sq4", quantization="sq4", threads=4,
@@ -1108,8 +1111,10 @@ or infer spare cache from host memory. It checks the complete footprint,
 rounding each search file up to a page. If it fits, `mincore` checks up to
 1,024 pages at a time. Fully resident windows need no read. Other windows
 are streamed synchronously before open returns. Residency is advisory and
-can change under pressure. If the probe is unavailable, including on other
-platforms, the remaining files stay lazy.
+can change under pressure. If the probe is unavailable, including on
+platforms other than Linux and macOS (such as Windows), the status is
+`probe_unavailable` and the remaining files stay lazy; use an explicit
+`prewarm` mode below to warm them regardless.
 
 **Short-lived clients and known warm indexes.** Use
 `ooc.GlobalIndex.open(path)` or Rust's `OpenOptions::default()` to skip

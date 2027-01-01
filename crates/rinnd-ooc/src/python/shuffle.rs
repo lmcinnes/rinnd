@@ -9,7 +9,7 @@ use numpy::PyReadonlyArray1;
 type Pair<'py, T, U> = (Bound<'py, PyArray1<T>>, Bound<'py, PyArray1<U>>);
 type Routed<'py> = (Bound<'py, PyArray2<f32>>, Bound<'py, PyArray2<u32>>);
 
-#[pyclass(name = "_RoutingPlan", module = "rinnd_ooc")]
+#[pyclass(name = "_RoutingPlan", module = "rinnd.ooc")]
 pub(super) struct PyRoutingPlan(RoutingPlan);
 
 #[pymethods]
@@ -116,7 +116,7 @@ pub(super) fn _worker_merge<'py>(
     ))
 }
 
-#[pyclass(name = "_MergeWriter", module = "rinnd_ooc")]
+#[pyclass(name = "_MergeWriter", module = "rinnd.ooc")]
 pub(super) struct PyMergeWriter(Option<MergeWriter>);
 
 #[pymethods]

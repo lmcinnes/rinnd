@@ -152,7 +152,7 @@ Use the [CCNews fixture](ooc_rerank.md#reproduction) and the existing
 run from the repository root on macOS/APFS with a new work directory.
 
 ```sh
-python -m pip install ./crates/rinnd-ooc
+python -m pip install ./crates/rinnd
 cargo build --release --locked -p rinnd-ooc --example ccnews
 python benchmarks/ooc_native.py .data/ooc-ccnews .data/native-run > native.jsonl
 # Optional larger-than-RAM run with at least 195 GiB free

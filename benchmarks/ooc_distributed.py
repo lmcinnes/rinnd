@@ -11,7 +11,7 @@ from time import perf_counter
 import numpy as np
 import psutil
 
-import rinnd_ooc as ooc
+import rinnd.ooc as ooc
 
 DIM = 768
 PARTITION = dict(n_clusters=16, cap_rows=130000, sample_size=100000, spill=3)

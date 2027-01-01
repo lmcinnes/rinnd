@@ -154,7 +154,7 @@ in a root containing `neighbor_chain-sq4/index` and `neighbor_chain-sq8/index`.
 Use a fresh output path.
 
 ```sh
-python -m pip install ./crates/rinnd-ooc
+python -m pip install ./crates/rinnd
 cargo build --release --locked -p rinnd-ooc --example ccnews
 python benchmarks/ooc_prewarm.py --collect .data/ooc-ccnews \
     --root .data/ooc-ccnews/order-b4 --results /tmp/prewarm.jsonl > /tmp/prewarm-new.csv

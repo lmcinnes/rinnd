@@ -27,7 +27,7 @@ def root(fixture, bits, order):
 
 
 def prepare(fixture):
-    import rinnd_ooc as ooc
+    import rinnd.ooc as ooc
     work = fixture / "b4/work"
     for b in (4, 8):
         dest = root(fixture, b, "neighbor_chain")

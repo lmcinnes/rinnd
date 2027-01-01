@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-ooc = pytest.importorskip("rinnd_ooc")
+import rinnd.ooc as ooc
 pytestmark = pytest.mark.skipif(
     not hasattr(ooc.PartitionedIndex, "_open_experiment"),
     reason="requires the bench-cold feature",

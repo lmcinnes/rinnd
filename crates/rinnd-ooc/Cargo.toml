@@ -9,10 +9,9 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
-[lib]
-crate-type = ["rlib", "cdylib"]
-
 [features]
+default = ["rinnd-core/default"]
+# Python bindings, compiled into the rinnd extension module as rinnd.ooc.
 python = ["dep:pyo3", "dep:numpy"]
 # Force individual traversal variants for the CCNews example only.
 bench-traversal = []
@@ -28,7 +27,7 @@ name = "shard_layouts"
 required-features = ["bench-shards"]
 
 [dependencies]
-rinnd-core = { path = "../rinnd-core" }
+rinnd-core = { path = "../rinnd-core", default-features = false, features = ["std", "rayon"] }
 bytemuck.workspace = true
 memmap2.workspace = true
 ordered-float.workspace = true

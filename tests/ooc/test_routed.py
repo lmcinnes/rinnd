@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pytest
 
-ooc = pytest.importorskip("rinnd_ooc")
+import rinnd.ooc as ooc
 
 
 def shards(tmp_path, x, *, ids=True, metric="sqeuclidean", spill=2, clusters=5):

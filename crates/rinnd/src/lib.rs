@@ -496,7 +496,11 @@ trait AnyIndex: Send + Sync {
         &self, _query: &[f32], _k: usize, _epsilon: f32, _candidate_width: usize,
         _keep_approximate: usize, _expansion_budget: Option<NonZeroUsize>,
     ) -> PyResult<Vec<i32>> {
-        Err(PyValueError::new_err("unordered FP16 reranking requires a dense SQ index"))
+        Err(PyValueError::new_err(
+            "unordered FP16 reranking requires a dense index built with \
+             quantization='sq8', 'sq4' or 'sq4_rotated' and rerank_precision='float16'; \
+             it does not support metric='mips'",
+        ))
     }
     fn neighbor_graph(&self) -> (Vec<i32>, Vec<f32>);
     fn build_stats(&self) -> BuildStats;
@@ -4990,6 +4994,11 @@ fn rinnd(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(benchmark_distances, m)?)?;
     m.add_function(wrap_pyfunction!(benchmark_quantized_distances_u8, m)?)?;
     m.add_function(wrap_pyfunction!(benchmark_quantized_angular_i8, m)?)?;
+    // The out-of-core API, re-exported by the Python package as rinnd.ooc.
+    // An attribute rather than an `add`, so `from rinnd.rinnd import *` skips it.
+    let ooc = PyModule::new(_py, "rinnd.ooc._native")?;
+    rinnd_ooc::python::register(&ooc)?;
+    m.setattr("_ooc", ooc)?;
     Ok(())
 }
 

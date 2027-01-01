@@ -7,7 +7,7 @@ import sys
 import numpy as np
 import pytest
 
-ooc = pytest.importorskip("rinnd_ooc")
+import rinnd.ooc as ooc
 PAGE = mmap.PAGESIZE
 
 
@@ -80,6 +80,11 @@ def test_shared_cache_and_prefill(built):
             if allowance < required:
                 assert index.prewarm_report["status"] == "over_budget"
                 assert stats["bytes"] == 0
+            elif sys.platform not in ("linux", "darwin"):
+                # No mincore residency probe: the files stay lazy.
+                assert index.prewarm_report["status"] == "probe_unavailable"
+                assert stats["bytes"] == 0
+                check(query(index, queries), expected)
             else:
                 assert stats["bytes"] == size
                 check(query(index, queries), expected)

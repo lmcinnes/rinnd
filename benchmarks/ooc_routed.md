@@ -178,7 +178,7 @@ and `c1/sq8` under the same fixture. Skip that command to reuse already
 prepared shards.
 
 ```sh
-python -m pip install ./crates/rinnd-ooc
+python -m pip install ./crates/rinnd
 python benchmarks/ooc_routed.py --prepare > /tmp/routed-build.jsonl
 python benchmarks/ooc_routed.py --calibrate > /tmp/routed-cal.jsonl
 python benchmarks/ooc_routed.py --run /tmp/routed-cal.jsonl > /tmp/routed-passes.jsonl

@@ -11,7 +11,7 @@ from threading import Lock
 
 import numpy as np
 
-from .rinnd_ooc import StagedRows, _stage_rows
+from ._native import StagedRows, _stage_rows
 
 
 def _dependency(name, extra):

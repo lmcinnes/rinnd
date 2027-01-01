@@ -19,7 +19,7 @@ def emit(**row):
 
 
 def construct(fixture, root, bits, mode, destination=None):
-    import rinnd_ooc as ooc
+    import rinnd.ooc as ooc
 
     src, out, work = fixture / "train.f32", root / f"native-sq{bits}", root / "work"
     if destination is not None:
@@ -48,7 +48,7 @@ def construct(fixture, root, bits, mode, destination=None):
 
 
 def calibrate(fixture, path, bits):
-    import rinnd_ooc as ooc
+    import rinnd.ooc as ooc
 
     queries = np.fromfile(fixture / "queries.f32", "<f4").reshape(-1, DIM)[:300]
     truth = np.fromfile(fixture / "truth.i32", "<i4").reshape(-1, 10)[:300]
@@ -67,7 +67,7 @@ def calibrate(fixture, path, bits):
 
 
 def recover(fixture, root, scratch=None):
-    import rinnd_ooc as ooc
+    import rinnd.ooc as ooc
 
     def stop(phase, written, total):
         if phase == "diversify" and written < total:

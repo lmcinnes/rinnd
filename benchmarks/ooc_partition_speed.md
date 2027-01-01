@@ -118,7 +118,7 @@ the active environment. Omit `--baseline` to run just the current native
 implementations and PyNNDescent.
 
 ```sh
-python -m pip install ./crates/rinnd-ooc
+python -m pip install ./crates/rinnd
 PYTHONPATH=../pynndescent python benchmarks/ooc_partition.py .data/ooc-ccnews \
     --seeds 42 43 44 45 --baseline target/ooc-b1-installed --interrupt \
     > benchmarks/ooc_partition_speed_results.jsonl

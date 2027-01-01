@@ -7,7 +7,7 @@ import sys
 import numpy as np
 import pytest
 
-ooc = pytest.importorskip("rinnd_ooc")
+import rinnd.ooc as ooc
 
 
 def vectors():
@@ -92,7 +92,7 @@ def test_source_roundtrip_and_build(tmp_path, kind):
 def test_no_optional_imports():
     subprocess.run([sys.executable, "-c", """
 import sys
-import rinnd_ooc
+import rinnd.ooc
 assert not set(sys.modules) & {"h5py", "zarr", "zarrs", "lance", "pyarrow", "dask", "ray", "distributed"}
 """], check=True)
 

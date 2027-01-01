@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/rinnd_logo.png" width="600" alt="RINND Logo">
+  <img src="https://raw.githubusercontent.com/lmcinnes/rinnd/main/docs/rinnd_logo.png" width="600" alt="RINND Logo">
 </p>
 
 # RINND
@@ -23,17 +23,17 @@ graph. It adds quantized searches with 8-bit and 4-bit codes, progressive builds
 that use 8-bit codes for the early stages of high dimensional builds, and
 indexes that adapt to a sample of the queries they will see.
 
-The experimental [rinnd-ooc crate and Python package](crates/rinnd-ooc/README.md)
-supports resumable out-of-core builds, PyNNDescent graph import and
-[distributed builds with Dask or Ray](crates/rinnd-ooc/README.md#build-from-dask-or-ray).
-It accepts local FP32 data and [Zarr, HDF5, Arrow, Parquet and Lance inputs](crates/rinnd-ooc/README.md#stage-a-local-row-source).
+The experimental [out-of-core module, `rinnd.ooc`](https://github.com/lmcinnes/rinnd/blob/main/crates/rinnd-ooc/README.md)
+(the `rinnd-ooc` crate) supports resumable out-of-core builds, PyNNDescent graph import and
+[distributed builds with Dask or Ray](https://github.com/lmcinnes/rinnd/blob/main/crates/rinnd-ooc/README.md#build-from-dask-or-ray).
+It accepts local FP32 data and [Zarr, HDF5, Arrow, Parquet and Lance inputs](https://github.com/lmcinnes/rinnd/blob/main/crates/rinnd-ooc/README.md#stage-a-local-row-source).
 
-Search a global graph with SQ4, SQ8 or [product quantization](crates/rinnd-ooc/README.md#product-quantization)
-and optional [paged 64-bit neighbors](crates/rinnd-ooc/README.md#paged-global-csr).
-Alternatively, [search the shards directly](crates/rinnd-ooc/README.md#search-retained-shards)
+Search a global graph with SQ4, SQ8 or [product quantization](https://github.com/lmcinnes/rinnd/blob/main/crates/rinnd-ooc/README.md#product-quantization)
+and optional [paged 64-bit neighbors](https://github.com/lmcinnes/rinnd/blob/main/crates/rinnd-ooc/README.md#paged-global-csr).
+Alternatively, [search the shards directly](https://github.com/lmcinnes/rinnd/blob/main/crates/rinnd-ooc/README.md#search-retained-shards)
 and skip the global merge. Both paths support concurrent FP32 reranking,
-lazy opening and [service prewarming](crates/rinnd-ooc/README.md#prewarm-search-files).
-See the [CCNews benchmarks](benchmarks/README.md#out-of-core-search-on-ccnews)
+lazy opening and [service prewarming](https://github.com/lmcinnes/rinnd/blob/main/crates/rinnd-ooc/README.md#prewarm-search-files).
+See the [CCNews benchmarks](https://github.com/lmcinnes/rinnd/blob/main/benchmarks/README.md#out-of-core-search-on-ccnews)
 for recall, latency and memory tradeoffs.
 
 ## Why use RINND?
@@ -44,7 +44,7 @@ answers several times as many queries per second as PyNNDescent at the same
 accuracy, and builds indexes in about the same time:
 
 <p align="center">
-  <img src="docs/images/performance_queries.png" width="800" alt="Queries per second against recall for RINND and PyNNDescent on four VIBE datasets">
+  <img src="https://raw.githubusercontent.com/lmcinnes/rinnd/main/docs/images/performance_queries.png" width="800" alt="Queries per second against recall for RINND and PyNNDescent on four VIBE datasets">
 </p>
 
 It is compiled ahead of time, with hand-tuned SIMD distance computations (AVX2
@@ -143,7 +143,7 @@ index = RINND(sparse_data, metric="cosine")
 index = pickle.loads(pickle.dumps(index))
 ```
 
-You can find much more in the [documentation](docs/), including tutorials on
+You can find much more in the [documentation](https://rinnd.readthedocs.io), including tutorials on
 distances, building k-nearest neighbor graphs, quantization,
 out-of-distribution queries, sparse data and saving indexes, and a guide for
 those coming from PyNNDescent.
@@ -180,7 +180,7 @@ The core library is available as the `rinnd-core` crate:
 
 ```toml
 [dependencies]
-rinnd-core = "0.5.3"
+rinnd-core = "0.5.4"
 ```
 
 ```rust
@@ -202,13 +202,13 @@ provide any help and guidance that I can. Please also check the docstrings,
 which describe the parameters.
 
 Notes on building and testing RINND, the Cargo features behind its default
-optimizations, and the details of its options are in [NOTES.md](NOTES.md); the
+optimizations, and the details of its options are in [NOTES.md](https://github.com/lmcinnes/rinnd/blob/main/NOTES.md); the
 benchmarks behind its design decisions are in
-[benchmarks/README.md](benchmarks/README.md).
+[benchmarks/README.md](https://github.com/lmcinnes/rinnd/blob/main/benchmarks/README.md).
 
 ## License
 
-The rinnd package is 2-clause BSD licensed. See [LICENSE](LICENSE) for details.
+The rinnd package is 2-clause BSD licensed. See [LICENSE](https://github.com/lmcinnes/rinnd/blob/main/LICENSE) for details.
 
 ## Contributing
 

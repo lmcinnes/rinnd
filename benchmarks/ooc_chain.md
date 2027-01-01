@@ -188,7 +188,7 @@ use the [CCNews fixture](ooc_rerank.md#reproduction) and a completed
 [native merge](ooc_native.md#reproduction). Supply fresh output paths.
 
 ```sh
-python -m pip install ./crates/rinnd-ooc
+python -m pip install ./crates/rinnd
 cargo build --release --locked -p rinnd-ooc --example ccnews
 RAYON_NUM_THREADS=8 python benchmarks/ooc_chain.py --collect .data/ooc-ccnews \
     --merged .data/ooc-ccnews/b4/work/global --root .data/chain-run \

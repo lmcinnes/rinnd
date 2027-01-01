@@ -2,7 +2,7 @@ use super::*;
 use std::collections::BTreeMap;
 
 /// Immutable local FP32 snapshot, accepted directly by all build stages.
-#[pyclass(name = "StagedRows", module = "rinnd_ooc", frozen)]
+#[pyclass(name = "StagedRows", module = "rinnd.ooc", frozen)]
 pub(super) struct PyStagedRows(pub(super) crate::StagedRows);
 
 #[pymethods]

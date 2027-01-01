@@ -139,7 +139,7 @@ def prepare(b4, work):
 
 
 def calibrate(fixture, work):
-    import rinnd_ooc as ooc
+    import rinnd.ooc as ooc
     q = np.fromfile(fixture / "queries.f32", "<f4").reshape(-1, DIM)[:300]
     truth = np.fromfile(fixture / "truth.i32", "<i4").reshape(-1, 10)[:300]
     for bits in BITS:

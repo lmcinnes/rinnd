@@ -14,7 +14,7 @@ from zlib import crc32
 import numpy as np
 
 from .distributed import _aligned, _blocks, _compute, _dask_chunks, _ray_column
-from .rinnd_ooc import (
+from ._native import (
     StagedRows, _MergeWriter, _RoutingPlan, _stage_rows, _worker_merge, _worker_route, partition,
 )
 

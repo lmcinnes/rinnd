@@ -531,7 +531,7 @@ fn import_pynndescent<'py>(
     describe(py, &info)
 }
 
-#[pyclass(name = "GlobalIndex", module = "rinnd_ooc")]
+#[pyclass(name = "GlobalIndex", module = "rinnd.ooc")]
 struct PyIndex(Option<GlobalIndex>);
 
 impl PyIndex {
@@ -751,8 +751,9 @@ impl PyIndex {
     }
 }
 
-#[pymodule]
-fn rinnd_ooc(m: &Bound<'_, PyModule>) -> PyResult<()> {
+/// Add the out-of-core classes and functions to `m` (the native module
+/// behind `rinnd.ooc`).
+pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<shuffle::PyRoutingPlan>()?;
     m.add_class::<shuffle::PyMergeWriter>()?;
     m.add_function(wrap_pyfunction!(shuffle::_worker_route, m)?)?;

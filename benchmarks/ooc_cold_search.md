@@ -252,7 +252,7 @@ directly. Reuse the preparation records when repeating a run on those
 same files.
 
 ```sh
-maturin develop --release --manifest-path crates/rinnd-ooc/Cargo.toml --features python,bench-cold
+maturin develop --release --manifest-path crates/rinnd/Cargo.toml --features ooc-bench-cold
 python benchmarks/ooc_cold_search.py --prepare > /tmp/cold-build.jsonl
 python benchmarks/ooc_cold_search.py --calibrate > /tmp/cold-cal.jsonl
 cat /tmp/cold-build.jsonl /tmp/cold-cal.jsonl > /tmp/cold-refs.jsonl

@@ -239,7 +239,7 @@ alongside C1. Skip preparation for indexes already present. The
 when `--shared --calibrate` is selected.
 
 ```sh
-python -m pip install ./crates/rinnd-ooc
+python -m pip install ./crates/rinnd
 python benchmarks/ooc_routed.py --shared --prepare > /tmp/shared-build.jsonl
 python benchmarks/ooc_routed.py --shared --calibrate > /tmp/shared-checks.jsonl
 python benchmarks/ooc_routed.py --shared --run /tmp/shared-checks.jsonl > /tmp/shared-passes.jsonl

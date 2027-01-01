@@ -5,7 +5,7 @@ import json
 import numpy as np
 import pytest
 
-ooc = pytest.importorskip("rinnd_ooc")
+import rinnd.ooc as ooc
 
 
 def read_graph(root, j, rows, k):

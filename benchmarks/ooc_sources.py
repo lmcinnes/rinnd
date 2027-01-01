@@ -63,7 +63,7 @@ def write_source(kind, path, source, rows, dim):
 
 
 def worker(fixture, kind, tmp):
-    import rinnd_ooc as ooc
+    import rinnd.ooc as ooc
     names = dict(zarr=["zarr", "zarrs"], hdf5=["h5py"], arrow=["pyarrow"],
                  parquet=["pyarrow", "pyarrow.parquet"], lance=["pyarrow", "lance"])
     for name in names[kind]:

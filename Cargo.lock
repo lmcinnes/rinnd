@@ -921,6 +921,7 @@ dependencies = [
  "pyo3",
  "rayon",
  "rinnd-core",
+ "rinnd-ooc",
  "rinnd-simd",
  "rmp-serde",
  "serde",

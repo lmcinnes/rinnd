@@ -11,7 +11,7 @@ from time import perf_counter
 
 import numpy as np
 
-from .rinnd_ooc import (
+from ._native import (
     StagedRows, _GraphJobs, _stage_rows, _worker_graph, merge_shard_graphs,
     partition, prepare_index,
 )

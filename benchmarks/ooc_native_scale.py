@@ -8,7 +8,7 @@ import tempfile
 import time
 
 import numpy as np
-import rinnd_ooc as ooc
+import rinnd.ooc as ooc
 
 
 def run(root, gib):

@@ -62,7 +62,7 @@ def pynn(root, out, limit):
 def worker(case, root, out, limit):
     native = case.startswith("native")
     if native:
-        from rinnd_ooc import merge_shard_graphs
+        from rinnd.ooc import merge_shard_graphs
     else:
         import numba
         from pynndescent.out_of_core import _push_rows, make_heap, deheap_sort
@@ -111,7 +111,7 @@ def worker(case, root, out, limit):
 
 
 def prepare(fixture, native, converted):
-    from rinnd_ooc import partition, build_shard_graphs
+    from rinnd.ooc import partition, build_shard_graphs
 
     source = fixture / "train.f32"
     b1 = partition(

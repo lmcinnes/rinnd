@@ -91,13 +91,13 @@ Use macOS with 16 KiB pages for the saved I/O checks. From the repository root, 
 
 ```python
 from pathlib import Path
-import rinnd_ooc
+import rinnd.ooc
 
 root = Path(".data/ooc-ccnews")
 for quantization in ("sq4", "sq8"):
     output = root / f"mapped-{quantization}"
     if not output.exists():
-        rinnd_ooc.import_pynndescent(
+        rinnd.ooc.import_pynndescent(
             root / "pynn", output, quantization=quantization,
             unit_cosine=True, threads=8,
         )

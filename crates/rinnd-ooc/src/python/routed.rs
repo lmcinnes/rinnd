@@ -159,7 +159,7 @@ pub(super) fn prepare_partitions<'py>(
     describe_partitions(py, &result?)
 }
 
-#[pyclass(name = "PartitionedIndex", module = "rinnd_ooc")]
+#[pyclass(name = "PartitionedIndex", module = "rinnd.ooc")]
 pub(super) struct PyPartitioned(Option<PartitionedIndex>);
 
 impl PyPartitioned {

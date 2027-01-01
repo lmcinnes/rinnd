@@ -6,7 +6,7 @@ import json
 import numpy as np
 import pytest
 
-ooc = pytest.importorskip("rinnd_ooc")
+import rinnd.ooc as ooc
 
 
 @pytest.mark.parametrize("metric", ["cosine", "euclidean", "sqeuclidean"])

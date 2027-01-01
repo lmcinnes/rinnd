@@ -52,7 +52,7 @@ def build(degree):
 
 
 def chain():
-    import rinnd_ooc as ooc
+    import rinnd.ooc as ooc
     work = ROOT / "d2/work"
     source = ooc.StagedRows.open(work / "source")
     times = {}

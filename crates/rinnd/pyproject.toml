@@ -33,7 +33,16 @@ dev = [
     "msgpack",
     "pynndescent",
 ]
+# Inputs and distributed builds for rinnd.ooc.
+dask = ["dask[array,distributed]>=2025.1"]
+ray = ["ray[data]>=2.61,<3"]
+zarr = ["zarr>=3.1,<4", "zarrs>=0.2,<0.3"]
+hdf5 = ["h5py>=3.9"]
+arrow = ["pyarrow>=16"]
+lance = ["pylance>=1", "pyarrow>=16"]
+storage = ["zarr>=3.1,<4", "zarrs>=0.2,<0.3", "h5py>=3.9", "pyarrow>=16", "pylance>=1"]
 
 [tool.maturin]
 features = ["pyo3/extension-module"]
-module-name = "rinnd"
+python-source = "python"
+module-name = "rinnd.rinnd"

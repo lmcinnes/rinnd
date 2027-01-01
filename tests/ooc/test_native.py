@@ -8,7 +8,7 @@ import zlib
 import numpy as np
 import pytest
 
-ooc = pytest.importorskip("rinnd_ooc")
+import rinnd.ooc as ooc
 
 
 def data(n=211):

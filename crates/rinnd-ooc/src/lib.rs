@@ -12,7 +12,7 @@ mod import;
 mod partition;
 mod prepare;
 #[cfg(feature = "python")]
-mod python;
+pub mod python;
 mod quantize;
 mod rerank;
 mod search;

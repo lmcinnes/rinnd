@@ -144,7 +144,7 @@ Generate the [CCNews fixture](ooc_rerank.md#reproduction) with PyNNDescent
 repository root run
 
 ```sh
-python -m pip install ./crates/rinnd-ooc
+python -m pip install ./crates/rinnd
 export PYTHONPATH="$PWD/../pynndescent"
 export NUMBA_CACHE_DIR="$PWD/.data/ooc-numba"
 export NUMBA_NUM_THREADS=8 OMP_NUM_THREADS=8 OPENBLAS_NUM_THREADS=8 VECLIB_MAXIMUM_THREADS=8

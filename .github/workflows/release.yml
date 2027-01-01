@@ -115,7 +115,8 @@ jobs:
         index = rinnd.RINND(data, n_neighbors=6, n_trees=2, n_iters=3, random_state=42);
         indices, distances = index.query(data[:3], k=4);
         assert indices.shape == distances.shape == (3, 4);
-        assert np.isfinite(distances).all()"
+        assert np.isfinite(distances).all();
+        import rinnd.ooc; assert rinnd.ooc.GlobalIndex.__module__ == 'rinnd.ooc'"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

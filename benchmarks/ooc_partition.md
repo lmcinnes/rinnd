@@ -119,7 +119,7 @@ Use the [CCNews fixture](ooc_rerank.md), the separate release wheel and a
 PyNNDescent checkout at revision `e8db8ee`. Run from the repository root.
 
 ```sh
-python -m pip install ./crates/rinnd-ooc
+python -m pip install ./crates/rinnd
 PYTHONPATH=../pynndescent python benchmarks/ooc_partition.py .data/ooc-ccnews \
     --interrupt > benchmarks/ooc_partition_results.jsonl
 ```

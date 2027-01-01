@@ -84,7 +84,7 @@ def widen(src, dest):
 
 def prepare(fixture):
     """Construct private sidecars, without changing either serving generation."""
-    import rinnd_ooc as ooc
+    import rinnd.ooc as ooc
     for b in (4, 8):
         src = root(fixture, b, "neighbor_chain")
         with ooc.PartitionedIndex.open(src, verify=True) as index:
@@ -198,7 +198,7 @@ def copy_layout(fixture, b, variant, dst):
 
 
 def open_layout(dst, variant, mapped):
-    import rinnd_ooc as ooc
+    import rinnd.ooc as ooc
     compact, shared = flags(variant)
     layout = "replicated" if variant == "control" else ("shared" if shared else "local")
     return ooc.PartitionedIndex._open_experiment(
@@ -385,7 +385,7 @@ def preload(parts, state):
 
 
 def worker(fixture, directory, ref, state, sweep):
-    import rinnd_ooc  # noqa: F401
+    import rinnd.ooc  # noqa: F401
     q, truth = data(fixture)
     b, variant = ref["bits"], ref["variant"]
     kw = options(b, ref["probes"], ref["eps"])

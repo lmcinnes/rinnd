@@ -28,7 +28,7 @@ def index_path(root, bits, order):
 
 
 def build(fixture, root, merged, bits, order):
-    import rinnd_ooc as ooc
+    import rinnd.ooc as ooc
 
     out = index_path(root, bits, order)
     if out.exists():
@@ -73,7 +73,7 @@ def build(fixture, root, merged, bits, order):
 
 def check(fixture, root):
     """The benchmark oracle can materialize permutations. B4 uses scratch files."""
-    import rinnd_ooc as ooc
+    import rinnd.ooc as ooc
 
     q = np.fromfile(fixture / "queries.f32", "<f4").reshape(1000, DIM)
     truth = np.fromfile(fixture / "truth.i32", "<i4").reshape(1000, 10)
@@ -211,7 +211,7 @@ def audit_map(records):
 
 def probe(fixture, root, audits):
     """Independent, untimed cache population measurements with the same queries."""
-    import rinnd_ooc as ooc
+    import rinnd.ooc as ooc
     from ooc_shard_layouts import residency
 
     queries = np.fromfile(fixture / "queries.f32", "<f4").reshape(1000, DIM)[300:]
@@ -249,7 +249,7 @@ def read(path):
 
 def recovery(fixture, root, merged):
     """Exercise the disk-backed permutation with a small owned workspace."""
-    import rinnd_ooc as ooc
+    import rinnd.ooc as ooc
 
     class Pause(Exception):
         pass

@@ -56,7 +56,7 @@ Each temporary input, snapshot and test partition is released before
 generating the next format.
 
 ```sh
-python -m pip install './crates/rinnd-ooc[storage]'
+python -m pip install './crates/rinnd[storage]'
 python benchmarks/ooc_sources.py --run > /tmp/ooc-sources.jsonl
 python benchmarks/ooc_sources.py --summarize /tmp/ooc-sources.jsonl
 ```

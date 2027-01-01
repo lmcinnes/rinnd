@@ -3,7 +3,7 @@ use super::*;
 use crate::partition::shards::build::{worker_graph, GraphJobs};
 use crate::StagedRows;
 
-#[pyclass(name = "_GraphJobs", module = "rinnd_ooc")]
+#[pyclass(name = "_GraphJobs", module = "rinnd.ooc")]
 pub(super) struct PyGraphJobs {
     jobs: Option<GraphJobs>,
     source: StagedRows,

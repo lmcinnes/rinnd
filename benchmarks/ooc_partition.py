@@ -67,7 +67,7 @@ def measure(args, shape):
             reference(np.random.default_rng(5).normal(size=(2048, 32)).astype("f"), Path(warm), 5)
         train = np.memmap(path, mode="r", dtype="<f4", shape=shape)
     else:
-        import rinnd_ooc
+        import rinnd.ooc
 
         if args.worker == "native-mmap":
             train = np.memmap(path, mode="r", dtype="<f4", shape=shape)
@@ -79,7 +79,7 @@ def measure(args, shape):
         report = {}
     else:
         mapped = args.worker == "native-mmap"
-        report = rinnd_ooc.partition(
+        report = rinnd.ooc.partition(
             train if mapped else path,
             out,
             dim=None if mapped else shape[1],
@@ -273,7 +273,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--baseline",
         type=Path,
-        help="directory containing a previously installed rinnd_ooc package for paired file runs",
+        help="directory containing a previously installed rinnd package (with rinnd.ooc) for paired file runs",
     )
     parser.add_argument(
         "--worker", choices=["native", "native-mmap", "pynn"], help=argparse.SUPPRESS
@@ -282,7 +282,7 @@ if __name__ == "__main__":
     parser.add_argument("--work", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--mib", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.baseline and not (args.baseline / "rinnd_ooc").is_dir():
-        parser.error("--baseline must contain the rinnd_ooc package")
+    if args.baseline and not (args.baseline / "rinnd" / "ooc").is_dir():
+        parser.error("--baseline must contain the rinnd package with rinnd.ooc")
     n, dim, _, _ = map(int, (args.fixture / "shape.txt").read_text().split())
     (measure if args.worker else run)(args, (n, dim))

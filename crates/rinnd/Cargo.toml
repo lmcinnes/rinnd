@@ -25,10 +25,13 @@ hybrid-forest = ["rinnd-core/hybrid-forest"]
 tiled-leaves = ["rinnd-core/tiled-leaves"]
 x86-tiles = ["rinnd-core/x86-tiles"]
 generation-prefetch = ["rinnd-core/generation-prefetch"]
+# Private rinnd.ooc benchmark reader (benchmarks/ooc_cold_search.py).
+ooc-bench-cold = ["rinnd-ooc/bench-cold"]
 
 [dependencies]
 rinnd-core = { path = "../rinnd-core", default-features = false, features = ["std", "rayon", "serde"] }
 rinnd-simd = { path = "../rinnd-simd" }
+rinnd-ooc = { path = "../rinnd-ooc", default-features = false, features = ["python"] }
 pyo3 = { workspace = true }
 numpy = { workspace = true }
 rayon = { workspace = true }

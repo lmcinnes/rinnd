@@ -23,8 +23,8 @@ graph. It adds quantized searches with 8-bit and 4-bit codes, progressive builds
 that use 8-bit codes for the early stages of high dimensional builds, and
 indexes that adapt to a sample of the queries they will see.
 
-The experimental [rinnd-ooc crate and Python package](https://github.com/lmcinnes/rinnd/blob/main/crates/rinnd-ooc/README.md)
-supports resumable out-of-core builds, PyNNDescent graph import and
+The experimental [out-of-core module, `rinnd.ooc`](https://github.com/lmcinnes/rinnd/blob/main/crates/rinnd-ooc/README.md)
+(the `rinnd-ooc` crate) supports resumable out-of-core builds, PyNNDescent graph import and
 [distributed builds with Dask or Ray](https://github.com/lmcinnes/rinnd/blob/main/crates/rinnd-ooc/README.md#build-from-dask-or-ray).
 It accepts local FP32 data and [Zarr, HDF5, Arrow, Parquet and Lance inputs](https://github.com/lmcinnes/rinnd/blob/main/crates/rinnd-ooc/README.md#stage-a-local-row-source).
 

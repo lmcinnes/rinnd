@@ -5,7 +5,7 @@ import time
 import numpy as np
 import pytest
 
-ooc = pytest.importorskip("rinnd_ooc")
+import rinnd.ooc as ooc
 OPTIONS = dict(n_clusters=4, cap_rows=100, spill=2, threads=1, metric="cosine",
                n_neighbors=7, quantization="sq8")
 
@@ -127,7 +127,7 @@ def test_dask_retry_and_spilled_input(client, tmp_path):
 
 
 def test_graph_result_validation(tmp_path):
-    from rinnd_ooc.rinnd_ooc import _GraphJobs, _stage_rows, _worker_graph
+    from rinnd.ooc._native import _GraphJobs, _stage_rows, _worker_graph
     x = vectors()
     source = _stage_rows(tmp_path / "source", iter([x]), 17, len(x), {"format": "test"})
     part, graphs = tmp_path / "partition", tmp_path / "graphs"
@@ -238,7 +238,7 @@ def test_ray_gather_reuses_refs(ray, tmp_path):
 
 def test_ray_projected_shards(ray, tmp_path, monkeypatch):
     # Exercise the multi-node task dependency structure on a local scheduler.
-    from rinnd_ooc.shuffle import _Exchange
+    from rinnd.ooc.shuffle import _Exchange
     monkeypatch.setattr(_Exchange, "layout", lambda *args: ("project", False))
     x = vectors()
     refs = [ray.put(block) for block in np.array_split(x, 5)]
@@ -286,7 +286,7 @@ def test_shuffle_merge_recovery(engine, request, tmp_path):
 
 
 def test_shuffle_offset_width_and_order():
-    from rinnd_ooc.shuffle import _route, _select
+    from rinnd.ooc.shuffle import _route, _select
     from hashlib import sha256
     # A source block with offsets wider than u8 and an empty destination.
     x = np.ones((257, 2), dtype="f4")
@@ -307,7 +307,7 @@ def test_shuffle_offset_width_and_order():
 
 def test_ray_layout_selection():
     from types import SimpleNamespace
-    from rinnd_ooc.shuffle import _Exchange
+    from rinnd.ooc.shuffle import _Exchange
 
     nodes = [{"Alive": True, "Resources": {"object_store_memory": 2 << 30}}]
     exchange = SimpleNamespace(client=None, ray=SimpleNamespace(nodes=lambda: nodes))
@@ -325,7 +325,7 @@ def test_ray_layout_selection():
 
 @pytest.mark.parametrize("normalize", [False, True])
 def test_ray_early_release(ray, normalize):
-    from rinnd_ooc.shuffle import _GraphSettings, _gather_ray, _graph, _split
+    from rinnd.ooc.shuffle import _GraphSettings, _gather_ray, _graph, _split
 
     # Rows 0 and 2 are exclusive to shards 0 and 1. Each other row still
     # has a consumer after the first pair of shards has been submitted.
@@ -351,7 +351,7 @@ def test_ray_early_release(ray, normalize):
 
 @pytest.mark.parametrize("total,dtype", [(2**31, np.int32), (2**31+1, np.int64)])
 def test_shuffle_wide_ids_and_padding(total, dtype):
-    from rinnd_ooc.shuffle import _graph, _merge
+    from rinnd.ooc.shuffle import _graph, _merge
 
     rows = np.arange(total-3, total, dtype=np.int64)
     x = np.arange(6, dtype="f4").reshape(3, 2)
@@ -368,7 +368,7 @@ def test_shuffle_wide_ids_and_padding(total, dtype):
 
 
 def test_worker_merge_rejects_bad_ranges():
-    from rinnd_ooc.rinnd_ooc import _worker_merge
+    from rinnd.ooc._native import _worker_merge
     ids = np.array([[3], [3], [3], [3]], dtype="i8")
     ds = np.ones_like(ids, dtype="f4")
     with pytest.raises(ValueError, match="outside"):

@@ -147,7 +147,7 @@ Skip preparation when reusing them. Run from the repository root on
 macOS with APFS.
 
 ```sh
-python -m pip install ./crates/rinnd-ooc
+python -m pip install ./crates/rinnd
 python benchmarks/ooc_routed_storage.py --prepare > /tmp/storage-build.jsonl
 python benchmarks/ooc_routed_storage.py --verify > /tmp/storage-verify.jsonl
 python benchmarks/ooc_routed_storage.py --run /tmp/storage-verify.jsonl > /tmp/storage-passes.jsonl

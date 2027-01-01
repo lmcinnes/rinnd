@@ -81,3 +81,29 @@ jobs:
         name: test-results-${{ matrix.image-name }}-py${{ matrix.python-version }}
         path: test-results/test-results.xml
         if-no-files-found: warn
+
+  ooc-extras-tests:
+    # The rinnd.ooc tests with its optional storage and Dask inputs installed;
+    # python-tests above runs them with the base package on every platform.
+    name: rinnd.ooc with storage and Dask extras
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - name: checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Install uv and set python version to "3.13"
+      uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+      with:
+        python-version: "3.13"
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@599c45df1a24c1c63ae1129a7e59f46654b8fb66 # 1.89.0
+    - name: Install package and dependencies
+      run: |-
+        uv venv
+        uv pip install pytest -e './crates/rinnd[storage,dask]'
+    - name: Run tests
+      run: uv run --no-project python -m pytest tests/ooc -v -rs

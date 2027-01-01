@@ -4994,6 +4994,11 @@ fn rinnd(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(benchmark_distances, m)?)?;
     m.add_function(wrap_pyfunction!(benchmark_quantized_distances_u8, m)?)?;
     m.add_function(wrap_pyfunction!(benchmark_quantized_angular_i8, m)?)?;
+    // The out-of-core API, re-exported by the Python package as rinnd.ooc.
+    // An attribute rather than an `add`, so `from rinnd.rinnd import *` skips it.
+    let ooc = PyModule::new(_py, "rinnd.ooc._native")?;
+    rinnd_ooc::python::register(&ooc)?;
+    m.setattr("_ooc", ooc)?;
     Ok(())
 }
 

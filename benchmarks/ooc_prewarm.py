@@ -21,7 +21,7 @@ MIB = 1 << 20
 
 
 def audit(fixture, root):
-    import rinnd_ooc as ooc
+    import rinnd.ooc as ooc
 
     q = np.fromfile(fixture / "queries.f32", "<f4").reshape(1000, DIM)
     truth = np.fromfile(fixture / "truth.i32", "<i4").reshape(1000, 10)
@@ -78,7 +78,7 @@ def staged(root, bits, state):
 
 def check_service(fixture, root):
     """Check cache admission, cold residency, warm reuse and held-out recall on APFS."""
-    import rinnd_ooc as ooc
+    import rinnd.ooc as ooc
 
     queries = np.fromfile(fixture / "queries.f32", "<f4").reshape(1000, DIM)[300:]
     truth = np.fromfile(fixture / "truth.i32", "<i4").reshape(1000, 10)[300:]
@@ -123,7 +123,7 @@ def check_service(fixture, root):
 
 def probe(root):
     """Observe residency on independent copies, outside the startup and query timers."""
-    import rinnd_ooc as ooc
+    import rinnd.ooc as ooc
 
     for b in BITS:
         for mode in MODES:

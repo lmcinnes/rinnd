@@ -256,7 +256,7 @@ python benchmarks/ooc_bplus.py > /tmp/bplus.csv
 ```
 
 To collect new measurements on macOS/APFS, use the [CCNews fixture](ooc_rerank.md#reproduction)
-and the local `rinnd_ooc` wheel. Supply the [B4 directory](ooc_native.md#reproduction)
+and the local `rinnd` wheel. Supply the [B4 directory](ooc_native.md#reproduction)
 containing `work/global`, `native-sq4/index` and `native-sq8/index`.
 The example and its private index reader require `bench-traversal`.
 Use a fresh results path. The driver removes its scratch clones on exit.

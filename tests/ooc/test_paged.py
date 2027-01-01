@@ -7,7 +7,7 @@ import sys
 import numpy as np
 import pytest
 
-ooc = pytest.importorskip("rinnd_ooc")
+import rinnd.ooc as ooc
 PAGE = mmap.PAGESIZE
 
 

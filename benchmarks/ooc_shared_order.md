@@ -165,7 +165,7 @@ The [driver](ooc_shared_order.py) writes `c1-shared-chain/sq4` and
 to reuse these outputs.
 
 ```sh
-python -m pip install ./crates/rinnd-ooc
+python -m pip install ./crates/rinnd
 python benchmarks/ooc_shared_order.py --prepare > /tmp/order-build.jsonl
 python benchmarks/ooc_shared_order.py --verify > /tmp/order-checks.jsonl
 python benchmarks/ooc_shared_order.py --run /tmp/order-checks.jsonl > /tmp/order-passes.jsonl

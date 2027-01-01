@@ -1,5 +1,5 @@
-"""Build and query immutable out-of-core RINND indexes."""
-from .rinnd_ooc import (
+"""Build and query immutable out-of-core RINND indexes (``rinnd.ooc``)."""
+from ._native import (
     GlobalIndex, PartitionedIndex, StagedRows, build, build_shard_graphs,
     estimate_preparation, import_pynndescent, merge_shard_graphs, partition,
     prepare_index, prepare_partitions,

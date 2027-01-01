@@ -1,4 +1,4 @@
-"""Partition-routed vs global CCNews search. Use the local rinnd_ooc wheel."""
+"""Partition-routed vs global CCNews search. Use the local rinnd wheel."""
 import argparse
 from collections import defaultdict
 import json
@@ -33,7 +33,7 @@ def path(fixture, bits, probes, store="per_shard"):
 
 
 def prepare(fixture, shared=False):
-    import rinnd_ooc as ooc
+    import rinnd.ooc as ooc
     work = fixture / "b4/work"
     for bits in (4, 8):
         store = "shared" if shared else "per_shard"
@@ -49,7 +49,7 @@ def prepare(fixture, shared=False):
 
 
 def opened(root, probes, cache=16, **opts):
-    import rinnd_ooc as ooc
+    import rinnd.ooc as ooc
     if probes:
         return ooc.PartitionedIndex.open(root, cache_shards=cache, **opts)
     return ooc.GlobalIndex.open(root, **opts)
@@ -153,7 +153,7 @@ def measure(fixture, root, ref, cache, state, reader, sweep, *, sample_rows=None
     kw = options(bits, probes, ref["eps"])
     # Import the extension before measuring open time. Both engines use
     # the public Python API, with workspace construction inside query().
-    import rinnd_ooc  # noqa: F401
+    import rinnd.ooc  # noqa: F401
     before = counters()
     start = time.perf_counter_ns()
     with opened(root, probes, cache, mmap_rows=reader == "mmap") as index:

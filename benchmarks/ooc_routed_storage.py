@@ -31,7 +31,7 @@ def directory(fixture, bits, variant):
 
 
 def prepare(fixture):
-    import rinnd_ooc as ooc
+    import rinnd.ooc as ooc
     work = fixture / "b4/work"
     for bits in (4, 8):
         for variant in ("compact", "shared"):
@@ -57,7 +57,7 @@ def references():
 
 def validate(fixture):
     """Check persisted layouts and frozen two-probe operating points before timing."""
-    import rinnd_ooc as ooc
+    import rinnd.ooc as ooc
     q, truth = data(fixture)
     for (bits, variant), ref in references().items():
         path = directory(fixture, bits, variant)
@@ -114,7 +114,7 @@ def run(fixture, checks):
 
 
 def worker(fixture, directory, state, sweep, ref):
-    import rinnd_ooc as ooc
+    import rinnd.ooc as ooc
     q, truth = data(fixture)
     bits = ref["bits"]
     kwargs = options(bits, 2, ref["eps"])
